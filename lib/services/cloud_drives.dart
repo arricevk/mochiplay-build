@@ -1,0 +1,3131 @@
+/// Domestic cloud-drive drivers (v0.9; UC / 哔哩哔哩 / 光鸭 v0.22).
+///
+/// Browsing/streaming talk to each drive's public web API with a
+/// refresh_token / Cookie / token credential. Login itself is
+/// phone-first (see cloud_sms.dart): Aliyun SMS direct, 123 password
+/// direct, the rest via the official login page in a native WebView,
+/// with token/Cookie paste kept as an advanced fallback. No developer
+/// keys are embedded. Credentials live only in local storage and are
+/// excluded from config export by default.
+///
+/// 哔哩哔哩 is not a drive: its "folders" are 收藏夹 / 历史记录 and its
+/// files are videos resolved to a playurl direct link at play time.
+///
+/// 一号盘 / 盘链 / 挂载直链 / 蜗牛4K (v0.23) are spider-source account
+/// slots, not drives: there is no browsing API we can honestly wire,
+/// so the user pastes a Cookie, it is stored with the same Keystore
+/// encryption as every other credential, and it is injected only
+/// into requests that conservatively match that slot (see
+/// [SpiderSlotCredentials]) — matching site requests and loopback
+/// spider/go proxy play URLs. Nothing else ever sees it.
+library;
+
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:http/http.dart' as http;
+
+enum CloudKind {
+  aliyun,
+  quark,
+  pan115,
+  tianyi,
+  baidu,
+  pan123,
+  mobile139,
+  xunlei,
+  uc,
+  bilibili,
+  guangya,
+  // Spider-source account slots (v0.23): paste-Cookie only, no
+  // browsing; see SpiderSlotCredentials.
+  yihaopan,
+  panlian,
+  guazai,
+  woniu4k,
+}
+
+extension CloudKindInfo on CloudKind {
+  String get label => switch (this) {
+    CloudKind.aliyun => '阿里云盘',
+    CloudKind.quark => '夸克网盘',
+    CloudKind.pan115 => '115 网盘',
+    CloudKind.tianyi => '天翼云盘',
+    CloudKind.baidu => '百度网盘',
+    CloudKind.pan123 => '123 云盘',
+    CloudKind.mobile139 => '移动云盘',
+    CloudKind.xunlei => '迅雷云盘',
+    CloudKind.uc => 'UC 网盘',
+    CloudKind.bilibili => '哔哩哔哩',
+    CloudKind.guangya => '光鸭云盘',
+    CloudKind.yihaopan => '一号盘',
+    CloudKind.panlian => '盘链',
+    CloudKind.guazai => '挂载直链',
+    CloudKind.woniu4k => '蜗牛4K',
+  };
+
+  /// True for the paste-Cookie spider-source slots (no drive
+  /// browsing API; the Cookie only feeds matching spider sources).
+  bool get isSpiderSlot => switch (this) {
+    CloudKind.yihaopan ||
+    CloudKind.panlian ||
+    CloudKind.guazai ||
+    CloudKind.woniu4k => true,
+    _ => false,
+  };
+
+  /// What the user pastes in the advanced fallback.
+  String get credentialLabel => switch (this) {
+    CloudKind.aliyun => 'refresh_token',
+    CloudKind.pan123 => '账号（手机号/邮箱）',
+    CloudKind.xunlei => 'Cookie / token JSON',
+    CloudKind.guangya => 'Cookie / token JSON',
+    _ => 'Cookie',
+  };
+
+  bool get needsPassword => this == CloudKind.pan123;
+
+  /// Advanced-fallback paste instructions.
+  String get loginHint => switch (this) {
+    CloudKind.aliyun =>
+      '在电脑浏览器登录 aliyundrive.com 后，按 F12 打开控制台，'
+          '执行 JSON.parse(localStorage.getItem("token")).refresh_token '
+          '复制结果粘贴到这里。扫码登录需官方开放平台应用，暂用 token 方式。',
+    CloudKind.quark =>
+      '在电脑浏览器登录 pan.quark.cn 后，按 F12 → 网络，'
+          '任意请求里复制完整的 Cookie 粘贴到这里。',
+    CloudKind.pan115 =>
+      '在电脑浏览器登录 115.com 后，按 F12 → 网络，'
+          '复制完整 Cookie（需含 UID/CID/SEID）粘贴到这里。',
+    CloudKind.tianyi =>
+      '在电脑浏览器登录 cloud.189.cn 后，按 F12 → 网络，'
+          '复制完整 Cookie 粘贴到这里。',
+    CloudKind.baidu =>
+      '百度官方开放平台需开发者 app key，本应用不内置；'
+          '请粘贴登录 pan.baidu.com 后的完整 Cookie（需含 BDUSS 与 STOKEN）。'
+          '原画直链受百度限速策略影响。',
+    CloudKind.pan123 => '输入 123 云盘账号与密码，应用直接调用其登录接口换取 token（只存本机）。',
+    CloudKind.mobile139 =>
+      '实验性：在电脑浏览器登录 yun.139.com 后复制完整 Cookie 粘贴。'
+          '移动云盘接口变动频繁，可能失效。',
+    CloudKind.xunlei =>
+      '推荐用上方官方登录页。在电脑浏览器登录 pan.xunlei.com 后，'
+          '按 F12 → 网络，复制任意 api-pan 请求的完整 Cookie 与 '
+          'Authorization 请求头一起粘贴；或粘贴含 access_token / '
+          'refresh_token / captcha_token / device_id 的 JSON。'
+          '只有 sessionid 的 Cookie 无法调用云盘接口。',
+    CloudKind.uc =>
+      '在电脑浏览器登录 drive.uc.cn 后，按 F12 → 网络，'
+          '任意 file/sort 请求里复制完整的 Cookie 粘贴到这里。',
+    CloudKind.bilibili =>
+      '在电脑浏览器登录 bilibili.com 后，按 F12 → 网络，'
+          '复制完整 Cookie（需含 SESSDATA）粘贴到这里。'
+          '哔哩哔哩不是网盘：登录后可浏览收藏夹/历史记录、搜索视频并播放。',
+    CloudKind.guangya =>
+      '实验性：推荐用上方官方登录页。手动粘贴时可贴含 access_token / '
+          'refresh_token / client_id 的 JSON，或单独的 access_token；'
+          '只有 Cookie 时光鸭接口可能不认，会给出可读错误。',
+    CloudKind.yihaopan =>
+      '蜘蛛源取流账户槽位：没有可浏览的网盘接口。在电脑浏览器登录一号盘后，'
+          '按 F12 → 网络，复制完整 Cookie 粘贴到这里保存。'
+          '之后站点名/线路名含「一号盘」的蜘蛛源取流时会自动带上；'
+          '保存时不联网验证，Cookie 是否有效以实际播放为准。',
+    CloudKind.panlian =>
+      '蜘蛛源取流账户槽位：没有可浏览的网盘接口。在电脑浏览器登录盘链后，'
+          '按 F12 → 网络，复制完整 Cookie 粘贴到这里保存。'
+          '之后站点名/线路名含「盘链」的蜘蛛源取流时会自动带上；'
+          '保存时不联网验证，Cookie 是否有效以实际播放为准。',
+    CloudKind.guazai =>
+      '蜘蛛源取流账户槽位：没有可浏览的网盘接口。把挂载直链服务登录后的'
+          '完整 Cookie 粘贴到这里保存（浏览器 F12 → 网络里复制）。'
+          '之后站点名/线路名含「挂载」的蜘蛛源取流时会自动带上；'
+          '保存时不联网验证，Cookie 是否有效以实际播放为准。',
+    CloudKind.woniu4k =>
+      '蜘蛛源取流账户槽位：没有可浏览的网盘接口。在电脑浏览器登录蜗牛4K后，'
+          '按 F12 → 网络，复制完整 Cookie 粘贴到这里保存。'
+          '之后站点名/线路名含「蜗牛」的蜘蛛源取流时会自动带上；'
+          '保存时不联网验证，Cookie 是否有效以实际播放为准。',
+  };
+}
+
+class CloudAccount {
+  const CloudAccount({
+    required this.kind,
+    required this.credential,
+    this.password = '',
+    this.displayName = '',
+    this.extra = const {},
+  });
+
+  final CloudKind kind;
+
+  /// refresh_token / cookie / username, depending on [kind].
+  final String credential;
+  final String password;
+  final String displayName;
+
+  /// Cached session bits (access token, drive id, …), local only.
+  final Map<String, String> extra;
+
+  String get id => kind.name;
+  String get title =>
+      displayName.isEmpty ? kind.label : '${kind.label} · $displayName';
+
+  CloudAccount copyWith({
+    String? credential,
+    String? displayName,
+    Map<String, String>? extra,
+  }) => CloudAccount(
+    kind: kind,
+    credential: credential ?? this.credential,
+    password: password,
+    displayName: displayName ?? this.displayName,
+    extra: extra ?? this.extra,
+  );
+
+  Map<String, dynamic> toJson({bool includeCredential = false}) => {
+    'kind': kind.name,
+    if (includeCredential) 'credential': credential,
+    if (includeCredential && password.isNotEmpty) 'password': password,
+    'displayName': displayName,
+    if (includeCredential) 'extra': extra,
+  };
+
+  factory CloudAccount.fromJson(Map<String, dynamic> j) => CloudAccount(
+    kind: CloudKind.values.firstWhere(
+      (k) => k.name == j['kind'],
+      orElse: () => CloudKind.aliyun,
+    ),
+    credential: j['credential']?.toString() ?? '',
+    password: j['password']?.toString() ?? '',
+    displayName: j['displayName']?.toString() ?? '',
+    extra: j['extra'] is Map
+        ? (j['extra'] as Map).map(
+            (k, v) => MapEntry(k.toString(), v.toString()),
+          )
+        : const {},
+  );
+}
+
+class CloudFile {
+  const CloudFile({
+    required this.id,
+    required this.name,
+    required this.isDirectory,
+    this.size = 0,
+    this.path = '',
+    this.pickCode = '',
+  });
+
+  final String id;
+  final String name;
+  final bool isDirectory;
+  final int size;
+
+  /// Full path when the drive addresses files by path (Baidu).
+  final String path;
+  final String pickCode;
+
+  static const _videoExts = [
+    '.mp4',
+    '.mkv',
+    '.avi',
+    '.mov',
+    '.flv',
+    '.wmv',
+    '.ts',
+    '.m2ts',
+    '.webm',
+    '.rmvb',
+    '.mpg',
+    '.mpeg',
+    '.m4v',
+    '.3gp',
+    '.iso',
+  ];
+  static const _subExts = ['.srt', '.ass', '.ssa', '.vtt'];
+
+  bool get isVideo => _videoExts.any((e) => name.toLowerCase().endsWith(e));
+  bool get isSubtitle => _subExts.any((e) => name.toLowerCase().endsWith(e));
+
+  String get sizeLabel {
+    if (size <= 0) return '';
+    if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(0)} KB';
+    if (size < 1024 * 1024 * 1024) {
+      return '${(size / 1024 / 1024).toStringAsFixed(1)} MB';
+    }
+    return '${(size / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
+  }
+}
+
+class CloudStream {
+  const CloudStream(this.url, [this.headers = const {}]);
+  final String url;
+  final Map<String, String> headers;
+}
+
+const _ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+/// One driver instance per account. [login] verifies the credential
+/// and returns an updated account (fresh tokens cached in extra).
+abstract class CloudDriver {
+  CloudDriver(this.account, [http.Client? client])
+    : _client = client ?? http.Client();
+
+  CloudAccount account;
+  final http.Client _client;
+
+  Future<CloudAccount> login();
+  Future<List<CloudFile>> list(String parentId);
+  Future<List<CloudFile>> search(String keyword);
+  Future<CloudStream> streamUrl(CloudFile file);
+
+  String get rootId => 'root';
+
+  Future<http.Response> req(
+    String method,
+    Uri uri, {
+    Map<String, String>? headers,
+    Object? body,
+  }) async {
+    final h = {'User-Agent': _ua, ...?headers};
+    final r = switch (method) {
+      'POST' =>
+        await _client
+            .post(uri, headers: h, body: body)
+            .timeout(const Duration(seconds: 20)),
+      _ =>
+        await _client.get(uri, headers: h).timeout(const Duration(seconds: 20)),
+    };
+    return r;
+  }
+
+  Map<String, dynamic> jsonOf(http.Response r, String what) {
+    if (r.statusCode >= 400) {
+      throw Exception('$what失败：HTTP ${r.statusCode}，凭据可能已过期，请重新登录');
+    }
+    final decoded = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+    if (decoded is! Map) throw Exception('$what失败：返回格式异常');
+    return decoded.cast<String, dynamic>();
+  }
+
+  Map<String, String> get cookieHeaders => {'Cookie': account.credential};
+
+  static CloudDriver of(CloudAccount account) => switch (account.kind) {
+    CloudKind.aliyun => AliyunDriver(account),
+    CloudKind.quark => QuarkDriver(account),
+    CloudKind.pan115 => Pan115Driver(account),
+    CloudKind.tianyi => TianyiDriver(account),
+    CloudKind.baidu => BaiduDriver(account),
+    CloudKind.pan123 => Pan123Driver(account),
+    CloudKind.mobile139 => Mobile139Driver(account),
+    CloudKind.xunlei => XunleiDriver(account),
+    CloudKind.uc => UcDriver(account),
+    CloudKind.bilibili => BilibiliDriver(account),
+    CloudKind.guangya => GuangyaDriver(account),
+    CloudKind.yihaopan ||
+    CloudKind.panlian ||
+    CloudKind.guazai ||
+    CloudKind.woniu4k => SpiderSlotDriver(account),
+  };
+}
+
+// ---------------------------------------------------------------- 阿里
+class AliyunDriver extends CloudDriver {
+  AliyunDriver(super.account);
+
+  String get _access => account.extra['accessToken'] ?? '';
+  String get _driveId => account.extra['driveId'] ?? '';
+
+  @override
+  Future<CloudAccount> login() async {
+    final r = await req(
+      'POST',
+      Uri.parse('https://auth.aliyundrive.com/v2/account/token'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'grant_type': 'refresh_token',
+        'refresh_token': account.credential.trim(),
+      }),
+    );
+    final j = jsonOf(r, '阿里云盘登录');
+    final access = j['access_token']?.toString() ?? '';
+    if (access.isEmpty) {
+      throw Exception('阿里云盘登录失败：${j['message'] ?? 'refresh_token 无效'}');
+    }
+    account = account.copyWith(
+      credential: j['refresh_token']?.toString() ?? account.credential,
+      displayName: j['nick_name']?.toString() ?? account.displayName,
+      extra: {...account.extra, 'accessToken': access},
+    );
+    final info = await req(
+      'POST',
+      Uri.parse('https://api.aliyundrive.com/adrive/v1.0/user/getDriveInfo'),
+      headers: _auth,
+      body: '{}',
+    );
+    final ij = jsonOf(info, '获取云盘信息');
+    final driveId = (ij['default_drive_id'] ?? ij['resource_drive_id'] ?? '')
+        .toString();
+    account = account.copyWith(extra: {...account.extra, 'driveId': driveId});
+    return account;
+  }
+
+  Map<String, String> get _auth => {
+    'Authorization': 'Bearer $_access',
+    'Content-Type': 'application/json',
+  };
+
+  Future<void> _ensure() async {
+    if (_access.isEmpty || _driveId.isEmpty) await login();
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    await _ensure();
+    final files = <CloudFile>[];
+    var marker = '';
+    for (var page = 0; page < 10; page++) {
+      final r = await req(
+        'POST',
+        Uri.parse('https://api.aliyundrive.com/adrive/v3/file/list'),
+        headers: _auth,
+        body: jsonEncode({
+          'drive_id': _driveId,
+          'parent_file_id': parentId,
+          'limit': 200,
+          'order_by': 'name',
+          'order_direction': 'ASC',
+          if (marker.isNotEmpty) 'marker': marker,
+        }),
+      );
+      final j = jsonOf(r, '读取目录');
+      for (final e in (j['items'] as List? ?? const [])) {
+        if (e is! Map) continue;
+        files.add(
+          CloudFile(
+            id: e['file_id'].toString(),
+            name: e['name'].toString(),
+            isDirectory: e['type'] == 'folder',
+            size: (e['size'] as num?)?.toInt() ?? 0,
+          ),
+        );
+      }
+      marker = j['next_marker']?.toString() ?? '';
+      if (marker.isEmpty) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    await _ensure();
+    final r = await req(
+      'POST',
+      Uri.parse('https://api.aliyundrive.com/adrive/v3/file/search'),
+      headers: _auth,
+      body: jsonEncode({
+        'drive_id': _driveId,
+        'query': 'name match "$keyword"',
+        'limit': 100,
+      }),
+    );
+    final j = jsonOf(r, '搜索');
+    return [
+      for (final e in (j['items'] as List? ?? const []))
+        if (e is Map)
+          CloudFile(
+            id: e['file_id'].toString(),
+            name: e['name'].toString(),
+            isDirectory: e['type'] == 'folder',
+            size: (e['size'] as num?)?.toInt() ?? 0,
+          ),
+    ];
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    await _ensure();
+    final r = await req(
+      'POST',
+      Uri.parse('https://api.aliyundrive.com/v2/file/get_download_url'),
+      headers: _auth,
+      body: jsonEncode({'drive_id': _driveId, 'file_id': file.id}),
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final url = j['url']?.toString() ?? '';
+    if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Referer': 'https://www.aliyundrive.com/',
+    });
+  }
+}
+
+// ---------------------------------------------------------------- 夸克
+class QuarkDriver extends CloudDriver {
+  QuarkDriver(super.account);
+
+  static const _base = 'https://drive-pc.quark.cn/1/clouddrive';
+  static const _q = 'pr=ucpro&fr=pc';
+
+  @override
+  String get rootId => '0';
+
+  @override
+  Future<CloudAccount> login() async {
+    final r = await req(
+      'GET',
+      Uri.parse('$_base/config?$_q'),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '夸克网盘登录');
+    if (j['status'] != 200 && j['code'] != 0) {
+      throw Exception('夸克网盘登录失败：Cookie 无效或已过期');
+    }
+    final data = j['data'];
+    final nick = data is Map ? data['nickname']?.toString() ?? '' : '';
+    account = account.copyWith(displayName: nick);
+    return account;
+  }
+
+  CloudFile _file(Map e) => CloudFile(
+    id: e['fid'].toString(),
+    name: e['file_name'].toString(),
+    isDirectory: e['dir'] == true || e['file_type'] == 0,
+    size: (e['size'] as num?)?.toInt() ?? 0,
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final files = <CloudFile>[];
+    for (var page = 1; page <= 10; page++) {
+      final r = await req(
+        'GET',
+        Uri.parse(
+          '$_base/file/sort?$_q&pdir_fid=$parentId&_page=$page&_size=100'
+          '&_sort=file_type:asc,updated_at:desc',
+        ),
+        headers: cookieHeaders,
+      );
+      final j = jsonOf(r, '读取目录');
+      final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+      files.addAll(list.whereType<Map>().map(_file));
+      if (list.length < 100) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        '$_base/file/search?$_q&q=${Uri.encodeQueryComponent(keyword)}'
+        '&_page=1&_size=100',
+      ),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '搜索');
+    final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+    return list.whereType<Map>().map(_file).toList();
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final r = await req(
+      'POST',
+      Uri.parse('$_base/file/download?$_q'),
+      headers: {...cookieHeaders, 'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'fids': [file.id],
+      }),
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final data = j['data'] as List? ?? const [];
+    final url = data.isNotEmpty && data.first is Map
+        ? (data.first as Map)['download_url']?.toString() ?? ''
+        : '';
+    if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
+    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+}
+
+// ---------------------------------------------------------------- 115
+class Pan115Driver extends CloudDriver {
+  Pan115Driver(super.account);
+
+  @override
+  String get rootId => '0';
+
+  @override
+  Future<CloudAccount> login() async {
+    final r = await req(
+      'GET',
+      Uri.parse('https://webapi.115.com/files?cid=0&limit=1&offset=0'),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '115 登录');
+    if (j['state'] != true) throw Exception('115 登录失败：Cookie 无效或已过期');
+    return account;
+  }
+
+  CloudFile _file(Map e) => CloudFile(
+    id: (e['cid'] ?? e['fid'] ?? '').toString(),
+    name: (e['n'] ?? '').toString(),
+    isDirectory: e['cid'] != null && e['fid'] == null,
+    size: int.tryParse(e['s']?.toString() ?? '') ?? 0,
+    pickCode: (e['pc'] ?? '').toString(),
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final files = <CloudFile>[];
+    for (var offset = 0; offset < 1000; offset += 200) {
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://webapi.115.com/files?cid=$parentId&limit=200&offset=$offset'
+          '&show_dir=1&format=json',
+        ),
+        headers: cookieHeaders,
+      );
+      final j = jsonOf(r, '读取目录');
+      final data = j['data'] as List? ?? const [];
+      files.addAll(data.whereType<Map>().map(_file));
+      if (data.length < 200) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://webapi.115.com/files/search?search_value='
+        '${Uri.encodeQueryComponent(keyword)}&limit=100&offset=0&format=json',
+      ),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '搜索');
+    final data = j['data'] as List? ?? const [];
+    return data.whereType<Map>().map(_file).toList();
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    if (file.pickCode.isEmpty) throw Exception('该文件缺少 pickcode，无法取流');
+    // 115's own video endpoint returns an HLS transcode; the file
+    // download endpoint returns the original. Prefer original.
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://webapi.115.com/files/download?pickcode=${file.pickCode}',
+      ),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final url = (j['file_url'] ?? j['url'] ?? '').toString();
+    if (url.isNotEmpty) {
+      return CloudStream(url, {
+        'User-Agent': _ua,
+        'Cookie': account.credential,
+      });
+    }
+    final v = await req(
+      'GET',
+      Uri.parse('https://webapi.115.com/files/video?pickcode=${file.pickCode}'),
+      headers: cookieHeaders,
+    );
+    final vj = jsonOf(v, '获取播放地址');
+    final vurl = (vj['video_url'] ?? '').toString();
+    if (vurl.isEmpty) throw Exception('获取播放地址失败，115 可能要求验证');
+    return CloudStream(vurl, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+}
+
+// ---------------------------------------------------------------- 天翼
+class TianyiDriver extends CloudDriver {
+  TianyiDriver(super.account);
+
+  @override
+  String get rootId => '-11';
+
+  Map<String, String> get _h => {
+    ...cookieHeaders,
+    'Accept': 'application/json;charset=UTF-8',
+  };
+
+  @override
+  Future<CloudAccount> login() async {
+    await list(rootId);
+    return account;
+  }
+
+  CloudFile _file(Map e, bool dir) => CloudFile(
+    id: e['id'].toString(),
+    name: e['name'].toString(),
+    isDirectory: dir,
+    size: (e['size'] as num?)?.toInt() ?? 0,
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final files = <CloudFile>[];
+    for (var page = 1; page <= 10; page++) {
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://cloud.189.cn/api/portal/listFiles.action'
+          '?fileId=$parentId&pageNum=$page&pageSize=100'
+          '&mediaType=0&iconOption=5&orderBy=filename&descending=false',
+        ),
+        headers: _h,
+      );
+      final j = jsonOf(r, '天翼云盘读取目录');
+      final ao = j['fileListAO'] as Map?;
+      if (ao == null) throw Exception('天翼云盘登录失效：Cookie 已过期');
+      final folders = ao['folderList'] as List? ?? const [];
+      final fileList = ao['fileList'] as List? ?? const [];
+      files.addAll(folders.whereType<Map>().map((e) => _file(e, true)));
+      files.addAll(fileList.whereType<Map>().map((e) => _file(e, false)));
+      if (folders.length + fileList.length < 100) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://cloud.189.cn/api/portal/searchFiles.action'
+        '?filename=${Uri.encodeQueryComponent(keyword)}&pageNum=1&pageSize=100'
+        '&mediaType=0&iconOption=5',
+      ),
+      headers: _h,
+    );
+    final j = jsonOf(r, '搜索');
+    final ao = j['fileListAO'] as Map?;
+    if (ao == null) return const [];
+    return [
+      ...(ao['folderList'] as List? ?? const []).whereType<Map>().map(
+        (e) => _file(e, true),
+      ),
+      ...(ao['fileList'] as List? ?? const []).whereType<Map>().map(
+        (e) => _file(e, false),
+      ),
+    ];
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://cloud.189.cn/api/portal/getFileDownloadUrl.action'
+        '?fileId=${file.id}&dt=3&flag=1',
+      ),
+      headers: _h,
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final url = (j['fileDownloadUrl'] ?? '').toString();
+    if (url.isEmpty) throw Exception('获取播放地址失败：${j['res_message'] ?? ''}');
+    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+}
+
+// ---------------------------------------------------------------- 百度
+class BaiduDriver extends CloudDriver {
+  BaiduDriver(super.account);
+
+  @override
+  String get rootId => '/';
+
+  @override
+  Future<CloudAccount> login() async {
+    await list(rootId);
+    return account;
+  }
+
+  CloudFile _file(Map e) => CloudFile(
+    id: e['fs_id'].toString(),
+    name: e['server_filename'].toString(),
+    isDirectory: e['isdir'] == 1,
+    size: (e['size'] as num?)?.toInt() ?? 0,
+    path: e['path']?.toString() ?? '',
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://pan.baidu.com/api/list?dir=${Uri.encodeQueryComponent(parentId)}'
+        '&num=500&order=name&desc=0&showempty=0&web=1&page=1',
+      ),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '百度网盘读取目录');
+    if (j['errno'] != 0) {
+      throw Exception('百度网盘登录失效（errno ${j['errno']}），请退出后重新登录');
+    }
+    return (j['list'] as List? ?? const [])
+        .whereType<Map>()
+        .map(_file)
+        .toList();
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://pan.baidu.com/api/search?key=${Uri.encodeQueryComponent(keyword)}'
+        '&recursion=1&num=100&page=1&order=time&desc=1&showempty=0&web=1',
+      ),
+      headers: cookieHeaders,
+    );
+    final j = jsonOf(r, '搜索');
+    if (j['errno'] != 0) throw Exception('搜索失败（errno ${j['errno']}）');
+    return (j['list'] as List? ?? const [])
+        .whereType<Map>()
+        .map(_file)
+        .toList();
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    // PCS download route with the login cookie. Baidu throttles
+    // non-member direct links; the URL itself is the original file.
+    final url =
+        'https://pcs.baidu.com/rest/2.0/pcs/file?method=download'
+        '&app_id=250528&path=${Uri.encodeQueryComponent(file.path)}';
+    return CloudStream(url, {
+      'User-Agent': 'netdisk;7.0.0;PC;PC-Windows;10.0.19045',
+      'Cookie': account.credential,
+    });
+  }
+}
+
+// ---------------------------------------------------------------- 123
+class Pan123Driver extends CloudDriver {
+  Pan123Driver(super.account);
+
+  String get _token => account.extra['token'] ?? '';
+
+  @override
+  String get rootId => '0';
+
+  Map<String, String> get _h => {
+    'Authorization': 'Bearer $_token',
+    'platform': 'web',
+    'Content-Type': 'application/json',
+  };
+
+  @override
+  Future<CloudAccount> login() async {
+    if (_token.isNotEmpty && account.password.isEmpty) {
+      await list(rootId); // throws if the token is dead
+      return account;
+    }
+    final r = await req(
+      'POST',
+      Uri.parse('https://www.123pan.com/b/api/user/sign_in'),
+      headers: {'Content-Type': 'application/json', 'platform': 'web'},
+      body: jsonEncode({
+        'passport': account.credential.trim(),
+        'password': account.password,
+        'remember': true,
+      }),
+    );
+    final j = jsonOf(r, '123 云盘登录');
+    final token = (j['data'] as Map?)?['token']?.toString() ?? '';
+    if (token.isEmpty) {
+      throw Exception('123 云盘登录失败：${j['message'] ?? '账号或密码错误'}');
+    }
+    account = account.copyWith(extra: {...account.extra, 'token': token});
+    return account;
+  }
+
+  Future<void> _ensure() async {
+    if (_token.isEmpty) await login();
+  }
+
+  CloudFile _file(Map e) => CloudFile(
+    id: e['FileId'].toString(),
+    name: e['FileName'].toString(),
+    isDirectory: e['Type'] == 1,
+    size: (e['Size'] as num?)?.toInt() ?? 0,
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    await _ensure();
+    final files = <CloudFile>[];
+    for (var page = 1; page <= 10; page++) {
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+          '&next=0&orderBy=file_id&orderDirection=desc'
+          '&parentFileId=$parentId&trashed=false&Page=$page',
+        ),
+        headers: _h,
+      );
+      final j = jsonOf(r, '读取目录');
+      final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
+      files.addAll(list.whereType<Map>().map(_file));
+      if (list.length < 100) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    await _ensure();
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+        '&next=0&orderBy=file_id&orderDirection=desc&parentFileId=0'
+        '&trashed=false&SearchData=${Uri.encodeQueryComponent(keyword)}',
+      ),
+      headers: _h,
+    );
+    final j = jsonOf(r, '搜索');
+    final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
+    return list.whereType<Map>().map(_file).toList();
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    await _ensure();
+    final r = await req(
+      'POST',
+      Uri.parse('https://www.123pan.com/b/api/file/download_info'),
+      headers: _h,
+      body: jsonEncode({
+        'driveId': 0,
+        'fileId': int.tryParse(file.id) ?? file.id,
+        'type': 0,
+        'fileName': file.name,
+        'etag': '',
+        's3keyFlag': '',
+        'size': file.size,
+      }),
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final url = (j['data'] as Map?)?['DownloadUrl']?.toString() ?? '';
+    if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
+    return CloudStream(url, {'User-Agent': _ua});
+  }
+}
+
+// ---------------------------------------------------------------- 移动
+class Mobile139Driver extends CloudDriver {
+  Mobile139Driver(super.account);
+
+  @override
+  String get rootId => 'root';
+
+  Map<String, String> get _h => {
+    ...cookieHeaders,
+    'Content-Type': 'application/json;charset=UTF-8',
+  };
+
+  @override
+  Future<CloudAccount> login() async {
+    await list(rootId);
+    return account;
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final r = await req(
+      'POST',
+      Uri.parse(
+        'https://yun.139.com/orchestration/personalCloud/catalog/v1.0/'
+        'queryContentList',
+      ),
+      headers: _h,
+      body: jsonEncode({
+        'catalogID': parentId,
+        'contentSortType': 0,
+        'startNumber': 1,
+        'endNumber': 200,
+        'filterType': 0,
+        'catalogSortType': 0,
+        'contentType': 0,
+      }),
+    );
+    final j = jsonOf(r, '移动云盘读取目录');
+    final data = j['data'] as Map?;
+    if (data == null) {
+      throw Exception('移动云盘接口返回异常（实验性支持），Cookie 可能已过期');
+    }
+    CloudFile f(Map e, bool dir) => CloudFile(
+      id: (e['catalogID'] ?? e['contentID'] ?? '').toString(),
+      name: (e['catalogName'] ?? e['contentName'] ?? '').toString(),
+      isDirectory: dir,
+      size: int.tryParse(e['contentSize']?.toString() ?? '') ?? 0,
+    );
+    return [
+      ...(data['getCatalogResult'] as Map?)?['catalogList'] is List
+          ? ((data['getCatalogResult'] as Map)['catalogList'] as List)
+                .whereType<Map>()
+                .map((e) => f(e, true))
+          : const <CloudFile>[],
+      ...(data['getContentResult'] as Map?)?['contentList'] is List
+          ? ((data['getContentResult'] as Map)['contentList'] as List)
+                .whereType<Map>()
+                .map((e) => f(e, false))
+          : const <CloudFile>[],
+    ];
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    throw Exception('移动云盘暂不支持搜索（接口限制），请逐级浏览目录');
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final r = await req(
+      'POST',
+      Uri.parse(
+        'https://yun.139.com/orchestration/personalCloud/uploadAndDownload/'
+        'v1.0/downloadRequest',
+      ),
+      headers: _h,
+      body: jsonEncode({
+        'contentID': file.id,
+        'commonAccountInfo': {'account': '', 'accountType': 1},
+      }),
+    );
+    final j = jsonOf(r, '获取播放地址');
+    final url = ((j['data'] as Map?)?['downloadURL'] ?? '').toString();
+    if (url.isEmpty) throw Exception('获取播放地址失败（实验性支持）');
+    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+}
+
+// ---------------------------------------------------------------- 迅雷
+/// 迅雷云盘 (pan.xunlei.com) web API.
+///
+/// Public shape (web client + AList/OpenList thunder driver docs):
+/// - `GET https://api-pan.xunlei.com/drive/v1/files?parent_id=&page_token=`
+///   `&limit=&filters={"phase":{"eq":"PHASE_TYPE_COMPLETE"},`
+///   `"trashed":{"eq":false}}&with_audit=true`
+///   → `{files:[{id,name,kind:"drive#folder|drive#file",size,…}],`
+///   `next_page_token}`; root parent_id is empty.
+/// - `GET /drive/v1/files/{id}` → file detail with `web_content_link`
+///   and/or `links:{"application/octet-stream":{url,…}}`.
+/// - `GET /drive/v1/about` → account/quota info.
+/// - `POST https://xluser-ssl.xunlei.com/v1/auth/token`
+///   `{client_id, grant_type:"refresh_token", refresh_token}` (the web
+///   client has no client_secret) rotates access/refresh tokens.
+/// Auth headers: `Authorization: Bearer …`, `x-captcha-token`,
+/// `x-device-id`. The web page keeps these in localStorage
+/// (`credentials_<clientId>`, `captcha_<…>`, `deviceid`), which the
+/// official-page login extracts (see cloud_sms.dart); cookies alone
+/// (sessionid/userid) do not authorize the drive API unless they carry
+/// an `authorization` field. We never mint captcha signs/tokens: when
+/// the server answers captcha_required the user re-logs-in on the
+/// official page, where any human check is theirs to complete.
+class XunleiCredential {
+  const XunleiCredential({
+    this.accessToken = '',
+    this.refreshToken = '',
+    this.captchaToken = '',
+    this.deviceId = '',
+    this.clientId = '',
+    this.userId = '',
+    this.cookie = '',
+  });
+
+  final String accessToken;
+  final String refreshToken;
+  final String captchaToken;
+  final String deviceId;
+  final String clientId;
+  final String userId;
+  final String cookie;
+
+  bool get canCallApi => accessToken.isNotEmpty;
+  bool get canRefresh => refreshToken.isNotEmpty && clientId.isNotEmpty;
+
+  XunleiCredential copyWith({
+    String? accessToken,
+    String? refreshToken,
+    String? captchaToken,
+    String? deviceId,
+    String? clientId,
+    String? userId,
+    String? cookie,
+  }) => XunleiCredential(
+    accessToken: accessToken ?? this.accessToken,
+    refreshToken: refreshToken ?? this.refreshToken,
+    captchaToken: captchaToken ?? this.captchaToken,
+    deviceId: deviceId ?? this.deviceId,
+    clientId: clientId ?? this.clientId,
+    userId: userId ?? this.userId,
+    cookie: cookie ?? this.cookie,
+  );
+
+  /// Normalized JSON stored as the account credential (local only).
+  String encode() => jsonEncode({
+    if (accessToken.isNotEmpty) 'access_token': accessToken,
+    if (refreshToken.isNotEmpty) 'refresh_token': refreshToken,
+    if (captchaToken.isNotEmpty) 'captcha_token': captchaToken,
+    if (deviceId.isNotEmpty) 'device_id': deviceId,
+    if (clientId.isNotEmpty) 'client_id': clientId,
+    if (userId.isNotEmpty) 'user_id': userId,
+    if (cookie.isNotEmpty) 'cookie': cookie,
+  });
+}
+
+String _xlStr(Object? v) => v?.toString().trim() ?? '';
+
+String _xlStripBearer(String v) {
+  var t = v.trim().trimQuotes();
+  if (t.toLowerCase().startsWith('bearer ')) t = t.substring(7).trim();
+  return t.trimQuotes();
+}
+
+extension on String {
+  String trimQuotes() {
+    var t = trim();
+    while (t.length >= 2 &&
+        ((t.startsWith('"') && t.endsWith('"')) ||
+            (t.startsWith("'") && t.endsWith("'")))) {
+      t = t.substring(1, t.length - 1).trim();
+    }
+    return t;
+  }
+}
+
+/// Parses whatever the user pasted / the official page handed back:
+/// our normalized JSON, a raw `credentials` object, a
+/// `{credentials, captcha, deviceid}` bundle, a Cookie string
+/// (extracting `authorization` / `sessionid` / `userid` / token
+/// fields), `Authorization:`/`Cookie:` header lines, or a bare token
+/// (JWT-shaped → access token, other opaque → refresh token).
+XunleiCredential parseXunleiCredential(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return const XunleiCredential();
+
+  // JSON forms.
+  if (text.startsWith('{')) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is Map) return _xunleiFromJson(decoded);
+    } catch (_) {
+      // Fall through to header/cookie parsing.
+    }
+  }
+
+  var access = '';
+  var cookie = '';
+  final rest = <String>[];
+  for (final line in text.split(RegExp(r'[\r\n]+'))) {
+    final l = line.trim();
+    final lower = l.toLowerCase();
+    if (lower.startsWith('authorization:')) {
+      access = _xlStripBearer(l.substring('authorization:'.length));
+    } else if (lower.startsWith('cookie:')) {
+      cookie = l.substring('cookie:'.length).trim();
+    } else if (l.isNotEmpty) {
+      rest.add(l);
+    }
+  }
+  final joined = rest.join(' ');
+  if (cookie.isEmpty && joined.contains('=')) cookie = joined;
+
+  if (cookie.isNotEmpty) {
+    final fields = parseXunleiCookieFields(cookie);
+    return XunleiCredential(
+      accessToken: access.isNotEmpty ? access : (fields['authorization'] ?? ''),
+      refreshToken: fields['refresh_token'] ?? '',
+      captchaToken: fields['captcha_token'] ?? '',
+      deviceId: fields['device_id'] ?? '',
+      clientId: fields['client_id'] ?? '',
+      userId: fields['user_id'] ?? '',
+      cookie: cookie,
+    );
+  }
+  if (access.isNotEmpty) return XunleiCredential(accessToken: access);
+
+  // Bare token.
+  final token = _xlStripBearer(joined);
+  if (token.isEmpty || token.contains(' ')) return const XunleiCredential();
+  return token.startsWith('eyJ')
+      ? XunleiCredential(accessToken: token)
+      : XunleiCredential(refreshToken: token);
+}
+
+XunleiCredential _xunleiFromJson(Map j) {
+  final cred = j['credentials'] is Map ? j['credentials'] as Map : j;
+  final captcha = j['captcha'] is Map ? j['captcha'] as Map : const {};
+  var cookie = _xlStr(j['cookie'] ?? cred['cookie']);
+  var access = _xlStripBearer(
+    _xlStr(
+      cred['access_token'] ?? cred['accessToken'] ?? cred['authorization'],
+    ),
+  );
+  var userId = _xlStr(
+    cred['user_id'] ?? cred['userId'] ?? cred['userid'] ?? j['user_id'],
+  );
+  if (cookie.isNotEmpty) {
+    final fields = parseXunleiCookieFields(cookie);
+    if (access.isEmpty) access = fields['authorization'] ?? '';
+    if (userId.isEmpty) userId = fields['user_id'] ?? '';
+  }
+  return XunleiCredential(
+    accessToken: access,
+    refreshToken: _xlStr(cred['refresh_token'] ?? cred['refreshToken']),
+    captchaToken: _xlStr(
+      j['captcha_token'] ??
+          j['captchaToken'] ??
+          captcha['token'] ??
+          cred['captcha_token'],
+    ),
+    deviceId: _xlStr(
+      j['device_id'] ?? j['deviceId'] ?? j['deviceid'] ?? cred['device_id'],
+    ),
+    clientId: _xlStr(j['client_id'] ?? j['clientId'] ?? cred['client_id']),
+    userId: userId,
+    cookie: cookie,
+  );
+}
+
+/// Extracts the fields we care about from a Cookie string, keyed by
+/// canonical name. Values are URL-decoded when possible; an
+/// `authorization` value has any `Bearer ` prefix stripped.
+Map<String, String> parseXunleiCookieFields(String cookie) {
+  const aliases = {
+    'authorization': 'authorization',
+    'access_token': 'authorization',
+    'refresh_token': 'refresh_token',
+    'captcha_token': 'captcha_token',
+    'x-captcha-token': 'captcha_token',
+    'device_id': 'device_id',
+    'deviceid': 'device_id',
+    'client_id': 'client_id',
+    'userid': 'user_id',
+    'user_id': 'user_id',
+    'sessionid': 'session_id',
+  };
+  final out = <String, String>{};
+  for (final part in cookie.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    final name = part.substring(0, eq).trim().toLowerCase();
+    final canonical = aliases[name];
+    if (canonical == null) continue;
+    var value = part.substring(eq + 1).trim().trimQuotes();
+    try {
+      value = Uri.decodeComponent(value);
+    } catch (_) {}
+    if (canonical == 'authorization') value = _xlStripBearer(value);
+    if (value.isNotEmpty) out[canonical] = value;
+  }
+  return out;
+}
+
+/// One page of `GET /drive/v1/files`. Tolerant of field drift:
+/// kind `drive#folder`, size as string, missing names/ids skipped.
+({List<CloudFile> files, String nextPageToken}) parseXunleiFilePage(
+  Map<String, dynamic> j,
+) {
+  final raw = j['files'] ?? j['data'] ?? j['list'];
+  final files = <CloudFile>[];
+  if (raw is List) {
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final id = _xlStr(e['id'] ?? e['file_id']);
+      final name = _xlStr(e['name'] ?? e['file_name']);
+      if (id.isEmpty || name.isEmpty) continue;
+      if (e['trashed'] == true) continue;
+      final kind = _xlStr(e['kind'] ?? e['type']);
+      files.add(
+        CloudFile(
+          id: id,
+          name: name,
+          isDirectory:
+              kind == 'drive#folder' || kind == 'folder' || e['is_dir'] == true,
+          size: e['size'] is num
+              ? (e['size'] as num).toInt()
+              : int.tryParse(_xlStr(e['size'])) ?? 0,
+          path: _xlStr(e['parent_id']),
+        ),
+      );
+    }
+  }
+  return (
+    files: files,
+    nextPageToken: _xlStr(j['next_page_token'] ?? j['nextPageToken']),
+  );
+}
+
+/// Download URL from a file-detail response: prefer the original
+/// `web_content_link`, then `links["application/octet-stream"].url`,
+/// then any other link entry with a url. '' when none.
+String parseXunleiStreamUrl(Map<String, dynamic> j) {
+  final direct = _xlStr(j['web_content_link'] ?? j['webContentLink']);
+  if (direct.isNotEmpty) return direct;
+  final links = j['links'];
+  if (links is Map) {
+    String urlOf(Object? v) =>
+        v is Map ? _xlStr(v['url'] ?? v['link']) : _xlStr(v);
+    final octet = urlOf(links['application/octet-stream']);
+    if (octet.isNotEmpty) return octet;
+    for (final v in links.values) {
+      final url = urlOf(v);
+      if (url.startsWith('http')) return url;
+    }
+  }
+  return _xlStr(j['url'] ?? j['download_url']);
+}
+
+/// True when an error body says the captcha token is missing/expired
+/// or a human check is required.
+bool xunleiNeedsCaptcha(Map<String, dynamic> j) {
+  final text =
+      '${j['error'] ?? ''} ${j['error_code'] ?? ''} ${j['code'] ?? ''} '
+              '${j['error_description'] ?? ''} ${j['message'] ?? ''}'
+          .toLowerCase();
+  return text.contains('captcha');
+}
+
+String xunleiErrorMessage(Map<String, dynamic> j, int statusCode, String what) {
+  if (xunleiNeedsCaptcha(j)) {
+    return '$what失败：迅雷要求完成人机验证（captcha），'
+        '请退出后重新用官方登录页登录再试';
+  }
+  final detail = _xlStr(
+    j['error_description'] ?? j['message'] ?? j['error'] ?? j['msg'],
+  );
+  if (statusCode == 401 || statusCode == 403) {
+    return '$what失败：登录凭据已过期，请重新登录迅雷云盘'
+        '${detail.isEmpty ? '' : '（$detail）'}';
+  }
+  return '$what失败：HTTP $statusCode${detail.isEmpty ? '' : '，$detail'}';
+}
+
+class XunleiDriver extends CloudDriver {
+  XunleiDriver(super.account);
+
+  static const _api = 'https://api-pan.xunlei.com/drive/v1';
+  static const _filters =
+      '{"phase":{"eq":"PHASE_TYPE_COMPLETE"},"trashed":{"eq":false}}';
+
+  XunleiCredential _cred = const XunleiCredential();
+  bool _credLoaded = false;
+
+  @override
+  String get rootId => '';
+
+  XunleiCredential get _credential {
+    if (!_credLoaded) {
+      _cred = parseXunleiCredential(account.credential);
+      // extra mirrors (older saves / paste flow) fill gaps.
+      _cred = _cred.copyWith(
+        captchaToken: _cred.captchaToken.isNotEmpty
+            ? _cred.captchaToken
+            : account.extra['captchaToken'],
+        deviceId: _cred.deviceId.isNotEmpty
+            ? _cred.deviceId
+            : account.extra['deviceId'],
+      );
+      if (_cred.deviceId.isEmpty) {
+        final rnd = Random.secure();
+        _cred = _cred.copyWith(
+          deviceId: List.generate(
+            32,
+            (_) => rnd.nextInt(16).toRadixString(16),
+          ).join(),
+        );
+      }
+      _credLoaded = true;
+    }
+    return _cred;
+  }
+
+  void _persist() {
+    account = account.copyWith(
+      credential: _credential.encode(),
+      extra: {
+        ...account.extra,
+        'captchaToken': _credential.captchaToken,
+        'deviceId': _credential.deviceId,
+        if (_credential.userId.isNotEmpty) 'userId': _credential.userId,
+      },
+    );
+  }
+
+  Map<String, String> get _headers => {
+    'Authorization': 'Bearer ${_credential.accessToken}',
+    if (_credential.captchaToken.isNotEmpty)
+      'x-captcha-token': _credential.captchaToken,
+    'x-device-id': _credential.deviceId,
+    if (_credential.clientId.isNotEmpty) 'x-client-id': _credential.clientId,
+    if (_credential.cookie.isNotEmpty) 'Cookie': _credential.cookie,
+    'Referer': 'https://pan.xunlei.com/',
+    'Origin': 'https://pan.xunlei.com',
+    'Content-Type': 'application/json',
+  };
+
+  Future<Map<String, dynamic>> _getJson(Uri uri, String what) async {
+    var r = await req('GET', uri, headers: _headers);
+    if (r.statusCode == 401 && _credential.canRefresh) {
+      await _refresh();
+      r = await req('GET', uri, headers: _headers);
+    }
+    Map<String, dynamic> j;
+    try {
+      final decoded = jsonDecode(
+        utf8.decode(r.bodyBytes, allowMalformed: true),
+      );
+      j = decoded is Map ? decoded.cast<String, dynamic>() : {};
+    } catch (_) {
+      throw Exception('$what失败：迅雷返回格式异常（HTTP ${r.statusCode}）');
+    }
+    if (r.statusCode >= 400 || xunleiNeedsCaptcha(j)) {
+      throw Exception(xunleiErrorMessage(j, r.statusCode, what));
+    }
+    return j;
+  }
+
+  Future<void> _refresh() async {
+    final r = await req(
+      'POST',
+      Uri.parse('https://xluser-ssl.xunlei.com/v1/auth/token'),
+      headers: {
+        'Content-Type': 'application/json',
+        if (_credential.captchaToken.isNotEmpty)
+          'x-captcha-token': _credential.captchaToken,
+        'x-device-id': _credential.deviceId,
+      },
+      body: jsonEncode({
+        'client_id': _credential.clientId,
+        'grant_type': 'refresh_token',
+        'refresh_token': _credential.refreshToken,
+      }),
+    );
+    Map<String, dynamic> j = {};
+    try {
+      final decoded = jsonDecode(
+        utf8.decode(r.bodyBytes, allowMalformed: true),
+      );
+      if (decoded is Map) j = decoded.cast<String, dynamic>();
+    } catch (_) {}
+    final access = _xlStr(j['access_token']);
+    if (access.isEmpty) {
+      throw Exception(
+        xunleiNeedsCaptcha(j)
+            ? '迅雷登录已过期且要求人机验证，请重新用官方登录页登录'
+            : '迅雷登录已过期，刷新 token 失败，请重新登录',
+      );
+    }
+    _cred = _credential.copyWith(
+      accessToken: access,
+      refreshToken: _xlStr(j['refresh_token']).isNotEmpty
+          ? _xlStr(j['refresh_token'])
+          : _credential.refreshToken,
+      userId: _xlStr(j['user_id'] ?? j['sub']).isNotEmpty
+          ? _xlStr(j['user_id'] ?? j['sub'])
+          : _credential.userId,
+    );
+    _persist();
+  }
+
+  Future<void> _ensure() async {
+    if (_credential.canCallApi) return;
+    if (_credential.canRefresh) {
+      await _refresh();
+      return;
+    }
+    throw Exception(
+      _credential.cookie.isNotEmpty
+          ? '迅雷 Cookie 里没有 authorization，无法调用云盘接口。'
+                '请用官方登录页登录，或粘贴完整 Cookie + Authorization 请求头'
+          : '迅雷凭据不完整：缺少 access_token（单独粘贴 refresh_token '
+                '时还需 client_id，请粘贴完整 JSON 或用官方登录页登录）',
+    );
+  }
+
+  @override
+  Future<CloudAccount> login() async {
+    await _ensure();
+    // Verify against /about; fall back to listing the root when the
+    // about shape/route drifts, but never swallow auth/captcha errors.
+    try {
+      final j = await _getJson(Uri.parse('$_api/about'), '迅雷云盘登录');
+      final name = _xlStr(
+        j['nickname'] ?? j['nick_name'] ?? j['name'] ?? j['username'],
+      );
+      final userId = _xlStr(j['user_id'] ?? j['userid'] ?? j['id']);
+      if (userId.isNotEmpty) {
+        _cred = _credential.copyWith(userId: userId);
+      }
+      _persist();
+      if (name.isNotEmpty) {
+        account = account.copyWith(displayName: name);
+      }
+      return account;
+    } on Exception catch (e) {
+      final s = e.toString();
+      if (s.contains('人机验证') || s.contains('已过期')) rethrow;
+      await list(rootId);
+      _persist();
+      return account;
+    }
+  }
+
+  Uri _filesUri({
+    required String parentId,
+    String pageToken = '',
+    String filters = _filters,
+    int limit = 100,
+  }) => Uri.parse('$_api/files').replace(
+    queryParameters: {
+      'parent_id': parentId,
+      'page_token': pageToken,
+      'limit': '$limit',
+      'filters': filters,
+      'with_audit': 'true',
+    },
+  );
+
+  Future<List<CloudFile>> _listPage(String parentId, {String? filters}) async {
+    final files = <CloudFile>[];
+    var pageToken = '';
+    for (var page = 0; page < 10; page++) {
+      final j = await _getJson(
+        _filesUri(
+          parentId: parentId,
+          pageToken: pageToken,
+          filters: filters ?? _filters,
+        ),
+        '读取目录',
+      );
+      final parsed = parseXunleiFilePage(j);
+      files.addAll(parsed.files);
+      pageToken = parsed.nextPageToken;
+      if (pageToken.isEmpty) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    await _ensure();
+    return _listPage(parentId);
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    await _ensure();
+    final kw = keyword.trim();
+    if (kw.isEmpty) return const [];
+    // Server-side name filter (same filters grammar as listing);
+    // parent_id "*" searches across folders on this API family.
+    try {
+      final filters = jsonEncode({
+        'phase': {'eq': 'PHASE_TYPE_COMPLETE'},
+        'trashed': {'eq': false},
+        'name': {'contains': kw},
+      });
+      final hits = await _listPage('*', filters: filters);
+      if (hits.isNotEmpty) return hits;
+    } catch (_) {
+      // Fall through to the bounded local walk.
+    }
+    // Bounded BFS fallback (depth ≤3, ≤24 folders) filtering locally,
+    // so search still works if the name filter is rejected/ignored.
+    final lower = kw.toLowerCase();
+    final results = <CloudFile>[];
+    var queue = <(String, int)>[(rootId, 0)];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 24 && results.length < 100) {
+      final (dirId, depth) = queue.removeAt(0);
+      visited++;
+      final entries = await _listPage(dirId);
+      for (final f in entries) {
+        if (f.name.toLowerCase().contains(lower)) results.add(f);
+        if (f.isDirectory && depth < 3) queue.add((f.id, depth + 1));
+      }
+    }
+    return results;
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    await _ensure();
+    final j = await _getJson(
+      Uri.parse('$_api/files/${Uri.encodeComponent(file.id)}'),
+      '获取播放地址',
+    );
+    final url = parseXunleiStreamUrl(j);
+    if (url.isEmpty) {
+      throw Exception('获取播放地址失败：迅雷未返回直链（文件可能未转存完成或受会员限制）');
+    }
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Referer': 'https://pan.xunlei.com/',
+    });
+  }
+}
+
+// ---------------------------------------------------------------- UC
+/// UC 网盘 (drive.uc.cn) web API — same clouddrive family as Quark.
+///
+/// Public shape (PC web client; OpenList/AList uc driver and recent
+/// quark-uc tooling): base `https://pc-api.uc.cn/1/clouddrive`
+/// (older host `drive.uc.cn/1/clouddrive` kept as fallback), query
+/// `pr=UCBrowser&fr=pc`, Cookie auth (`__puus`/`__pus` session).
+/// - `GET /config` → `{status:200, data:{nickname,…}}`
+/// - `GET /file/sort?pdir_fid=&_page=&_size=&_sort=…`
+///   → `{data:{list:[{fid,file_name,dir,file_type,size}]}}`, root `0`
+/// - `GET /file/search?q=&_page=&_size=`
+/// - `POST /file/download {fids:[…]}` → `{data:[{download_url}]}`
+/// Share links: `https://drive.uc.cn/s/<id>` (see pan_share.dart).
+/// Unverified against a live account; failures surface readably.
+List<CloudFile> parseUcFiles(Map<String, dynamic> j) {
+  final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+  return [
+    for (final e in list.whereType<Map>())
+      if (_xlStr(e['fid']).isNotEmpty)
+        CloudFile(
+          id: _xlStr(e['fid']),
+          name: _xlStr(e['file_name']),
+          isDirectory: e['dir'] == true || e['file_type'] == 0,
+          size: e['size'] is num
+              ? (e['size'] as num).toInt()
+              : int.tryParse(_xlStr(e['size'])) ?? 0,
+        ),
+  ];
+}
+
+class UcDriver extends CloudDriver {
+  UcDriver(super.account, [super.client]);
+
+  static const _bases = [
+    'https://pc-api.uc.cn/1/clouddrive',
+    'https://drive.uc.cn/1/clouddrive',
+  ];
+  static const _q = 'pr=UCBrowser&fr=pc';
+
+  @override
+  String get rootId => '0';
+
+  Map<String, String> get _h => {
+    ...cookieHeaders,
+    'Referer': 'https://drive.uc.cn/',
+    'Origin': 'https://drive.uc.cn',
+  };
+
+  /// Tries the current PC API host, then the older drive host.
+  /// A host only falls through on transport/HTTP failure; a parsed
+  /// business error from the last host is reported, never hidden.
+  Future<Map<String, dynamic>> _call(
+    String method,
+    String path,
+    String what, {
+    Object? body,
+  }) async {
+    Object? lastError;
+    for (final base in _bases) {
+      try {
+        final r = await req(
+          method,
+          Uri.parse('$base$path'),
+          headers: {
+            ..._h,
+            if (body != null) 'Content-Type': 'application/json',
+          },
+          body: body,
+        );
+        Map<String, dynamic> j = {};
+        try {
+          final decoded = jsonDecode(
+            utf8.decode(r.bodyBytes, allowMalformed: true),
+          );
+          if (decoded is Map) j = decoded.cast<String, dynamic>();
+        } catch (_) {}
+        if (r.statusCode < 400 && j.isNotEmpty) return j;
+        final detail = _xlStr(j['message'] ?? j['msg']);
+        lastError = Exception(
+          r.statusCode == 401 || r.statusCode == 403
+              ? '$what失败：UC 网盘 Cookie 无效或已过期，请重新登录'
+                    '${detail.isEmpty ? '' : '（$detail）'}'
+              : '$what失败：HTTP ${r.statusCode}'
+                    '${detail.isEmpty ? '' : '，$detail'}',
+        );
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError ?? Exception('$what失败：UC 网盘接口无响应');
+  }
+
+  void _checkOk(Map<String, dynamic> j, String what) {
+    if (j['status'] == 200 || j['code'] == 0) return;
+    final detail = _xlStr(j['message'] ?? j['msg']);
+    throw Exception(
+      '$what失败：${detail.isEmpty ? 'UC 网盘 Cookie 无效或已过期，请重新登录' : detail}',
+    );
+  }
+
+  @override
+  Future<CloudAccount> login() async {
+    final j = await _call('GET', '/config?$_q', 'UC 网盘登录');
+    _checkOk(j, 'UC 网盘登录');
+    final data = j['data'];
+    final nick = data is Map
+        ? _xlStr(data['nickname'] ?? data['nick_name'])
+        : '';
+    if (nick.isNotEmpty) account = account.copyWith(displayName: nick);
+    return account;
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    final files = <CloudFile>[];
+    for (var page = 1; page <= 10; page++) {
+      final j = await _call(
+        'GET',
+        '/file/sort?$_q&pdir_fid=$parentId&_page=$page&_size=100'
+            '&_sort=file_type:asc,updated_at:desc',
+        '读取目录',
+      );
+      _checkOk(j, '读取目录');
+      final pageFiles = parseUcFiles(j);
+      files.addAll(pageFiles);
+      if (pageFiles.length < 100) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final j = await _call(
+      'GET',
+      '/file/search?$_q&q=${Uri.encodeQueryComponent(keyword)}'
+          '&_page=1&_size=100',
+      '搜索',
+    );
+    _checkOk(j, '搜索');
+    return parseUcFiles(j);
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final j = await _call(
+      'POST',
+      '/file/download?$_q',
+      '获取播放地址',
+      body: jsonEncode({
+        'fids': [file.id],
+      }),
+    );
+    _checkOk(j, '获取播放地址');
+    final data = j['data'] as List? ?? const [];
+    final url = data.isNotEmpty && data.first is Map
+        ? _xlStr((data.first as Map)['download_url'])
+        : '';
+    if (url.isEmpty) {
+      throw Exception(
+        '获取播放地址失败：UC 未返回直链（文件可能受会员/风控限制）'
+        '${_xlStr(j['message']).isEmpty ? '' : '：${_xlStr(j['message'])}'}',
+      );
+    }
+    // No Referer: UC's dl-c CDN rejects site referers on some links.
+    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+}
+
+// ---------------------------------------------------------------- 哔哩哔哩
+/// 哔哩哔哩 (bilibili.com) — not a drive. Cookie login (SESSDATA),
+/// then: root = 收藏夹 / 历史记录 folders, search = video search,
+/// streamUrl = playurl direct link (mp4 `durl`, single file).
+///
+/// Public web API shape (bilibili-API-collect docs):
+/// - `GET api.bilibili.com/x/web-interface/nav`
+///   → `{code:0,data:{isLogin,uname,mid,wbi_img:{img_url,sub_url}}}`
+/// - `GET /x/v3/fav/folder/created/list-all?up_mid=`
+///   → `{data:{list:[{id,title,media_count}]}}`
+/// - `GET /x/v3/fav/resource/list?media_id=&pn=&ps=&platform=web`
+///   → `{data:{medias:[{title,bvid/duration,upper:{name}}]}}`
+/// - `GET /x/web-interface/history/cursor?ps=&type=archive`
+///   → `{data:{list:[{title,history:{bvid,cid,business}}]}}`
+/// - WBI-signed `GET /x/web-interface/wbi/search/type`
+///   `?search_type=video&keyword=` → `{data:{result:[{bvid,title}]}}`
+/// - `GET /x/web-interface/view?bvid=` → `{data:{cid,pages:[…]}}`
+/// - WBI-signed `GET /x/player/wbi/playurl?bvid=&cid=&qn=&fnval=1`
+///   → `{data:{durl:[{url,backup_url}]}}` (fnval=1 = mp4 single file;
+///   DASH fnval=16 splits audio/video, which we don't mux).
+/// Limits, honestly: 番剧/影视 (PGC) not supported; multi-P videos
+/// play the recorded/first P only; mp4 quality is whatever the
+/// account is entitled to (大会员画质需大会员); search/playurl may
+/// hit -412 风控, surfaced as a readable error.
+
+/// Pure-Dart MD5 (no crypto dependency in pubspec), for WBI signing.
+String md5Hex(String input) {
+  const s = [
+    7,
+    12,
+    17,
+    22,
+    7,
+    12,
+    17,
+    22,
+    7,
+    12,
+    17,
+    22,
+    7,
+    12,
+    17,
+    22,
+    5,
+    9,
+    14,
+    20,
+    5,
+    9,
+    14,
+    20,
+    5,
+    9,
+    14,
+    20,
+    5,
+    9,
+    14,
+    20,
+    4,
+    11,
+    16,
+    23,
+    4,
+    11,
+    16,
+    23,
+    4,
+    11,
+    16,
+    23,
+    4,
+    11,
+    16,
+    23,
+    6,
+    10,
+    15,
+    21,
+    6,
+    10,
+    15,
+    21,
+    6,
+    10,
+    15,
+    21,
+    6,
+    10,
+    15,
+    21,
+  ];
+  const k = [
+    0xd76aa478,
+    0xe8c7b756,
+    0x242070db,
+    0xc1bdceee,
+    0xf57c0faf,
+    0x4787c62a,
+    0xa8304613,
+    0xfd469501,
+    0x698098d8,
+    0x8b44f7af,
+    0xffff5bb1,
+    0x895cd7be,
+    0x6b901122,
+    0xfd987193,
+    0xa679438e,
+    0x49b40821,
+    0xf61e2562,
+    0xc040b340,
+    0x265e5a51,
+    0xe9b6c7aa,
+    0xd62f105d,
+    0x02441453,
+    0xd8a1e681,
+    0xe7d3fbc8,
+    0x21e1cde6,
+    0xc33707d6,
+    0xf4d50d87,
+    0x455a14ed,
+    0xa9e3e905,
+    0xfcefa3f8,
+    0x676f02d9,
+    0x8d2a4c8a,
+    0xfffa3942,
+    0x8771f681,
+    0x6d9d6122,
+    0xfde5380c,
+    0xa4beea44,
+    0x4bdecfa9,
+    0xf6bb4b60,
+    0xbebfbc70,
+    0x289b7ec6,
+    0xeaa127fa,
+    0xd4ef3085,
+    0x04881d05,
+    0xd9d4d039,
+    0xe6db99e5,
+    0x1fa27cf8,
+    0xc4ac5665,
+    0xf4292244,
+    0x432aff97,
+    0xab9423a7,
+    0xfc93a039,
+    0x655b59c3,
+    0x8f0ccc92,
+    0xffeff47d,
+    0x85845dd1,
+    0x6fa87e4f,
+    0xfe2ce6e0,
+    0xa3014314,
+    0x4e0811a1,
+    0xf7537e82,
+    0xbd3af235,
+    0x2ad7d2bb,
+    0xeb86d391,
+  ];
+  final bytes = <int>[...utf8.encode(input), 0x80];
+  while (bytes.length % 64 != 56) {
+    bytes.add(0);
+  }
+  final bitLen = utf8.encode(input).length * 8;
+  for (var i = 0; i < 8; i++) {
+    bytes.add((bitLen >> (8 * i)) & 0xff);
+  }
+  var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  int rot(int x, int n) => ((x << n) | (x >> (32 - n))) & 0xffffffff;
+  for (var chunk = 0; chunk < bytes.length; chunk += 64) {
+    final m = List<int>.generate(16, (i) {
+      final o = chunk + i * 4;
+      return bytes[o] |
+          (bytes[o + 1] << 8) |
+          (bytes[o + 2] << 16) |
+          (bytes[o + 3] << 24);
+    });
+    var a = a0, b = b0, c = c0, d = d0;
+    for (var i = 0; i < 64; i++) {
+      final int f;
+      final int g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      final tmp = d;
+      d = c;
+      c = b;
+      b = (b + rot((a + f + k[i] + m[g]) & 0xffffffff, s[i])) & 0xffffffff;
+      a = tmp;
+    }
+    a0 = (a0 + a) & 0xffffffff;
+    b0 = (b0 + b) & 0xffffffff;
+    c0 = (c0 + c) & 0xffffffff;
+    d0 = (d0 + d) & 0xffffffff;
+  }
+  String hex(int v) => [
+    for (var i = 0; i < 4; i++)
+      ((v >> (8 * i)) & 0xff).toRadixString(16).padLeft(2, '0'),
+  ].join();
+  return '${hex(a0)}${hex(b0)}${hex(c0)}${hex(d0)}';
+}
+
+/// WBI mixin key from nav's img/sub keys (fixed permutation table
+/// from the public WBI signing scheme).
+String biliMixinKey(String imgKey, String subKey) {
+  const perm = [
+    46,
+    47,
+    18,
+    2,
+    53,
+    8,
+    23,
+    32,
+    15,
+    50,
+    10,
+    31,
+    58,
+    3,
+    45,
+    35,
+    27,
+    43,
+    5,
+    49,
+    33,
+    9,
+    42,
+    19,
+    29,
+    28,
+    14,
+    39,
+    12,
+    38,
+    41,
+    13,
+    37,
+    48,
+    7,
+    16,
+    24,
+    55,
+    40,
+    61,
+    26,
+    17,
+    0,
+    1,
+    60,
+    51,
+    30,
+    4,
+    22,
+    25,
+    54,
+    21,
+    56,
+    59,
+    6,
+    63,
+    57,
+    62,
+    11,
+    36,
+    20,
+    34,
+    44,
+    52,
+  ];
+  final raw = imgKey + subKey;
+  if (raw.length < 64) return '';
+  return [for (final i in perm) raw[i]].join().substring(0, 32);
+}
+
+/// Signs [params] per WBI: adds wts, sorts keys, strips `!'()*`
+/// from values, md5(query + mixinKey) as w_rid.
+Map<String, String> biliWbiSign(
+  Map<String, String> params,
+  String mixinKey, {
+  int? wts,
+}) {
+  final signed = {
+    ...params,
+    'wts': '${wts ?? DateTime.now().millisecondsSinceEpoch ~/ 1000}',
+  };
+  final keys = signed.keys.toList()..sort();
+  final query = keys
+      .map(
+        (key) =>
+            '$key=${Uri.encodeQueryComponent(signed[key]!.replaceAll(RegExp(r"[!\'()*]"), ''))}',
+      )
+      .join('&');
+  return {...signed, 'w_rid': md5Hex('$query$mixinKey')};
+}
+
+String biliCleanTitle(String raw) => raw
+    .replaceAll(RegExp(r'<[^>]+>'), '')
+    .replaceAll('&amp;', '&')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .trim();
+
+/// Video file id: `BV…` / `BV…:cid` / `av<aid>` / `av<aid>:cid`.
+CloudFile _biliVideo(String id, String title) =>
+    CloudFile(id: id, name: biliCleanTitle(title), isDirectory: false);
+
+List<CloudFile> parseBiliHistory(Map<String, dynamic> j) {
+  final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+  final out = <CloudFile>[];
+  for (final e in list.whereType<Map>()) {
+    final history = e['history'] is Map ? e['history'] as Map : const {};
+    final bvid = _xlStr(history['bvid']);
+    if (bvid.isEmpty) continue; // 番剧/直播/专栏等非投稿视频跳过
+    final cid = _xlStr(history['cid']);
+    out.add(_biliVideo(cid.isEmpty ? bvid : '$bvid:$cid', _xlStr(e['title'])));
+  }
+  return out;
+}
+
+List<CloudFile> parseBiliFavFolders(Map<String, dynamic> j) {
+  final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+  return [
+    for (final e in list.whereType<Map>())
+      if (_xlStr(e['id']).isNotEmpty)
+        CloudFile(
+          id: 'fav:${_xlStr(e['id'])}',
+          name:
+              '${_xlStr(e['title'])}'
+              '${e['media_count'] is num ? '（${e['media_count']}）' : ''}',
+          isDirectory: true,
+        ),
+  ];
+}
+
+List<CloudFile> parseBiliFavResources(Map<String, dynamic> j) {
+  final medias = (j['data'] as Map?)?['medias'] as List? ?? const [];
+  final out = <CloudFile>[];
+  for (final e in medias.whereType<Map>()) {
+    final bvid = _xlStr(e['bvid'] ?? e['bv_id']);
+    final id = bvid.isNotEmpty
+        ? bvid
+        : (_xlStr(e['id']).isNotEmpty ? 'av${_xlStr(e['id'])}' : '');
+    if (id.isEmpty) continue;
+    out.add(_biliVideo(id, _xlStr(e['title'])));
+  }
+  return out;
+}
+
+List<CloudFile> parseBiliSearchResults(Map<String, dynamic> j) {
+  final result = (j['data'] as Map?)?['result'] as List? ?? const [];
+  return [
+    for (final e in result.whereType<Map>())
+      if (_xlStr(e['bvid']).isNotEmpty)
+        _biliVideo(_xlStr(e['bvid']), _xlStr(e['title'])),
+  ];
+}
+
+/// mp4 direct link from a playurl response; '' when only DASH or
+/// nothing playable came back.
+String parseBiliPlayUrl(Map<String, dynamic> j) {
+  final durl = (j['data'] as Map?)?['durl'] as List? ?? const [];
+  for (final e in durl.whereType<Map>()) {
+    final url = _xlStr(e['url']);
+    if (url.startsWith('http')) return url;
+    final backup = e['backup_url'] as List? ?? const [];
+    for (final b in backup) {
+      if (_xlStr(b).startsWith('http')) return _xlStr(b);
+    }
+  }
+  return '';
+}
+
+class BilibiliDriver extends CloudDriver {
+  BilibiliDriver(super.account, [super.client]);
+
+  static const _api = 'https://api.bilibili.com';
+
+  @override
+  String get rootId => 'root';
+
+  Map<String, String> get _h => {
+    ...cookieHeaders,
+    'Referer': 'https://www.bilibili.com/',
+    'Origin': 'https://www.bilibili.com',
+  };
+
+  Future<Map<String, dynamic>> _get(
+    String path,
+    Map<String, String> params,
+    String what,
+  ) async {
+    final uri = Uri.parse('$_api$path').replace(queryParameters: params);
+    final r = await req('GET', uri, headers: _h);
+    Map<String, dynamic> j = {};
+    try {
+      final decoded = jsonDecode(
+        utf8.decode(r.bodyBytes, allowMalformed: true),
+      );
+      if (decoded is Map) j = decoded.cast<String, dynamic>();
+    } catch (_) {}
+    final code = j['code'];
+    if (r.statusCode >= 400 || (code is num && code != 0)) {
+      final detail = _xlStr(j['message'] ?? j['msg']);
+      throw Exception(switch (code) {
+        -101 => '$what失败：哔哩哔哩未登录或 Cookie 已过期（需含 SESSDATA），请重新登录',
+        -412 => '$what失败：被哔哩哔哩风控拦截（-412），请稍后再试或重新登录',
+        -404 => '$what失败：内容不存在或已失效（-404）',
+        _ =>
+          '$what失败：${detail.isEmpty ? 'HTTP ${r.statusCode}' : detail}'
+              '${code is num ? '（code $code）' : ''}',
+      });
+    }
+    return j;
+  }
+
+  String get _mid {
+    final cached = account.extra['mid'] ?? '';
+    if (cached.isNotEmpty) return cached;
+    final m = RegExp(r'(?:^|;\s*)DedeUserID=([^;]+)')
+        .firstMatch(account.credential);
+    return m?.group(1)?.trim() ?? '';
+  }
+
+  Future<Map<String, dynamic>> _nav() =>
+      _get('/x/web-interface/nav', const {}, '哔哩哔哩登录');
+
+  void _cacheNav(Map<String, dynamic> j) {
+    final data = j['data'] is Map ? j['data'] as Map : const {};
+    final wbi = data['wbi_img'] is Map ? data['wbi_img'] as Map : const {};
+    String keyOf(Object? url) {
+      final name = _xlStr(url).split('/').last;
+      return name.contains('.') ? name.split('.').first : name;
+    }
+
+    account = account.copyWith(
+      displayName: _xlStr(data['uname']).isNotEmpty
+          ? _xlStr(data['uname'])
+          : account.displayName,
+      extra: {
+        ...account.extra,
+        if (_xlStr(data['mid']).isNotEmpty) 'mid': _xlStr(data['mid']),
+        if (keyOf(wbi['img_url']).isNotEmpty)
+          'wbiImgKey': keyOf(wbi['img_url']),
+        if (keyOf(wbi['sub_url']).isNotEmpty)
+          'wbiSubKey': keyOf(wbi['sub_url']),
+      },
+    );
+  }
+
+  @override
+  Future<CloudAccount> login() async {
+    final j = await _nav();
+    final data = j['data'] is Map ? j['data'] as Map : const {};
+    if (data['isLogin'] != true) {
+      throw Exception('哔哩哔哩登录失败：Cookie 无效或已过期（需含 SESSDATA），请重新登录');
+    }
+    _cacheNav(j);
+    return account;
+  }
+
+  Future<String> _mixinKey() async {
+    var img = account.extra['wbiImgKey'] ?? '';
+    var sub = account.extra['wbiSubKey'] ?? '';
+    if (img.isEmpty || sub.isEmpty) {
+      _cacheNav(await _nav());
+      img = account.extra['wbiImgKey'] ?? '';
+      sub = account.extra['wbiSubKey'] ?? '';
+    }
+    return biliMixinKey(img, sub);
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async {
+    switch (parentId) {
+      case 'root':
+        return const [
+          CloudFile(id: 'fav', name: '我的收藏夹', isDirectory: true),
+          CloudFile(id: 'history', name: '历史记录', isDirectory: true),
+        ];
+      case 'fav':
+        if (_mid.isEmpty) await login();
+        final j = await _get('/x/v3/fav/folder/created/list-all', {
+          'up_mid': _mid,
+        }, '读取收藏夹');
+        return parseBiliFavFolders(j);
+      case 'history':
+        final j = await _get('/x/web-interface/history/cursor', {
+          'ps': '30',
+          'type': 'archive',
+        }, '读取历史记录');
+        return parseBiliHistory(j);
+      default:
+        if (parentId.startsWith('fav:')) {
+          final mediaId = parentId.substring(4);
+          final files = <CloudFile>[];
+          for (var pn = 1; pn <= 5; pn++) {
+            final j = await _get('/x/v3/fav/resource/list', {
+              'media_id': mediaId,
+              'pn': '$pn',
+              'ps': '20',
+              'platform': 'web',
+              'order': 'mtime',
+              'type': '0',
+              'tid': '0',
+              'keyword': '',
+            }, '读取收藏夹');
+            final page = parseBiliFavResources(j);
+            files.addAll(page);
+            if (page.length < 20) break;
+          }
+          return files;
+        }
+        throw Exception('未知的哔哩哔哩目录：$parentId');
+    }
+  }
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final kw = keyword.trim();
+    if (kw.isEmpty) return const [];
+    final bv = RegExp(r'BV[0-9A-Za-z]{10}').firstMatch(kw)?.group(0);
+    if (bv != null) return [_biliVideo(bv, bv)];
+    final av = RegExp(r'^(?:av)?(\d{4,})$').firstMatch(kw)?.group(1);
+    if (av != null && kw.toLowerCase().startsWith('av')) {
+      return [_biliVideo('av$av', 'av$av')];
+    }
+    final params = {
+      'search_type': 'video',
+      'keyword': kw,
+      'page': '1',
+      'page_size': '30',
+    };
+    try {
+      final mixin = await _mixinKey();
+      if (mixin.isEmpty) throw Exception('WBI 密钥获取失败');
+      final j = await _get(
+        '/x/web-interface/wbi/search/type',
+        biliWbiSign(params, mixin),
+        '搜索',
+      );
+      return parseBiliSearchResults(j);
+    } catch (wbiError) {
+      // Older unsigned route as a fallback; report the WBI error
+      // if both fail (it is usually the informative one, e.g. -412).
+      try {
+        final j = await _get('/x/web-interface/search/type', params, '搜索');
+        return parseBiliSearchResults(j);
+      } catch (_) {
+        throw wbiError;
+      }
+    }
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final parts = file.id.split(':');
+    final vid = parts.first;
+    var cid = parts.length > 1 ? parts[1] : '';
+    final isAv = vid.toLowerCase().startsWith('av');
+    final idParams = isAv ? {'aid': vid.substring(2)} : {'bvid': vid};
+    if (cid.isEmpty) {
+      final j = await _get('/x/web-interface/view', idParams, '获取视频信息');
+      final data = j['data'] is Map ? j['data'] as Map : const {};
+      cid = _xlStr(data['cid']);
+      if (cid.isEmpty) {
+        final pages = data['pages'] as List? ?? const [];
+        if (pages.isNotEmpty && pages.first is Map) {
+          cid = _xlStr((pages.first as Map)['cid']);
+        }
+      }
+      if (cid.isEmpty) {
+        throw Exception('获取播放地址失败：没拿到视频 cid（可能是番剧/付费内容，暂不支持）');
+      }
+    }
+    Object? lastError;
+    // WBI playurl at descending quality, then the unsigned route.
+    final attempts = <Future<Map<String, dynamic>> Function()>[
+      for (final qn in ['80', '64'])
+        () async => _get(
+          '/x/player/wbi/playurl',
+          biliWbiSign({
+            ...idParams,
+            'cid': cid,
+            'qn': qn,
+            'fnval': '1',
+            'fourk': '1',
+            'platform': 'html5',
+          }, await _mixinKey()),
+          '获取播放地址',
+        ),
+      () => _get('/x/player/playurl', {
+        ...idParams,
+        'cid': cid,
+        'qn': '80',
+        'fnval': '1',
+        'platform': 'html5',
+      }, '获取播放地址'),
+    ];
+    for (final attempt in attempts) {
+      try {
+        final url = parseBiliPlayUrl(await attempt());
+        if (url.isNotEmpty) {
+          return CloudStream(url, {
+            'User-Agent': _ua,
+            'Referer': 'https://www.bilibili.com/',
+            'Cookie': account.credential,
+          });
+        }
+        lastError = Exception('哔哩哔哩未返回 mp4 直链（可能只有 DASH 或需大会员）');
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError ?? Exception('获取播放地址失败');
+  }
+}
+
+// ---------------------------------------------------------------- 光鸭
+/// 光鸭云盘 (guangyapan.com, 迅雷旗下) — EXPERIMENTAL.
+///
+/// Public shape (OpenList guangyapan driver docs + the open-source
+/// `guangyapan` Python client; not verified against a live account):
+/// - Auth is bearer-token based (account.guangyapan.com), SMS login
+///   needs an approved `client_id` + captcha/device-sign headers we
+///   do not mint; login therefore happens on the official web page
+///   (www.guangyapan.com) and the token is read from page storage,
+///   or pasted as token JSON. No client_id is embedded: refresh
+///   only works when the captured/pasted credential carries one.
+/// - `POST api.guangyapan.com/userres/v1/file/get_file_list`
+///   `{parentId,page,pageSize}` → `{code:0,data:{fileList:[…],total}}`
+///   (OpenList's biz identity uses `/nd.bizuserres.s/v1/file/…` with
+///   `data.list`; both response shapes are parsed, both paths tried.)
+/// - `POST /userres/v1/get_res_download_url {fileId}`
+///   → `{data:{signedURL}}`
+/// - File item: `{fileId,name,size,resType}` with resType 2 = folder
+///   (biz shape capitalises: FileID/FileName/ResType).
+/// - No documented search endpoint: bounded local BFS like Xunlei.
+/// Share links: `https://www.guangyapan.com/s/<id>_<token>`
+/// (see pan_share.dart). Note OpenList's warning that distribution
+/// use can get Guangya accounts closed; this is own-account playback.
+class GuangyaCredential {
+  const GuangyaCredential({
+    this.accessToken = '',
+    this.refreshToken = '',
+    this.clientId = '',
+    this.deviceId = '',
+    this.cookie = '',
+  });
+
+  final String accessToken;
+  final String refreshToken;
+  final String clientId;
+  final String deviceId;
+  final String cookie;
+
+  bool get canCallApi => accessToken.isNotEmpty || cookie.isNotEmpty;
+  bool get canRefresh => refreshToken.isNotEmpty && clientId.isNotEmpty;
+
+  GuangyaCredential copyWith({
+    String? accessToken,
+    String? refreshToken,
+    String? clientId,
+    String? deviceId,
+    String? cookie,
+  }) => GuangyaCredential(
+    accessToken: accessToken ?? this.accessToken,
+    refreshToken: refreshToken ?? this.refreshToken,
+    clientId: clientId ?? this.clientId,
+    deviceId: deviceId ?? this.deviceId,
+    cookie: cookie ?? this.cookie,
+  );
+
+  String encode() => jsonEncode({
+    if (accessToken.isNotEmpty) 'access_token': accessToken,
+    if (refreshToken.isNotEmpty) 'refresh_token': refreshToken,
+    if (clientId.isNotEmpty) 'client_id': clientId,
+    if (deviceId.isNotEmpty) 'device_id': deviceId,
+    if (cookie.isNotEmpty) 'cookie': cookie,
+  });
+}
+
+/// Parses pasted / page-extracted Guangya credentials: normalized
+/// JSON, a raw credentials object, `Authorization:`/`Cookie:` header
+/// lines, a Cookie string (token fields extracted when present), or
+/// a bare token (≥100 chars = access_token, shorter = refresh_token,
+/// matching the Python client's heuristic).
+GuangyaCredential parseGuangyaCredential(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return const GuangyaCredential();
+  if (text.startsWith('{')) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is Map) {
+        String pick(List<String> keys) {
+          for (final key in keys) {
+            final v = _xlStr(decoded[key]);
+            if (v.isNotEmpty) return v;
+          }
+          return '';
+        }
+
+        var access = _xlStripBearer(
+          pick(['access_token', 'accessToken', 'authorization']),
+        );
+        final cookie = pick(['cookie']);
+        if (access.isEmpty && cookie.isNotEmpty) {
+          access = _guangyaCookieFields(cookie)['access_token'] ?? '';
+        }
+        return GuangyaCredential(
+          accessToken: access,
+          refreshToken: pick(['refresh_token', 'refreshToken']),
+          clientId: pick(['client_id', 'clientId']),
+          deviceId: pick(['device_id', 'deviceId', 'deviceid']),
+          cookie: cookie,
+        );
+      }
+    } catch (_) {}
+  }
+  var access = '';
+  var cookie = '';
+  final rest = <String>[];
+  for (final line in text.split(RegExp(r'[\r\n]+'))) {
+    final l = line.trim();
+    final lower = l.toLowerCase();
+    if (lower.startsWith('authorization:')) {
+      access = _xlStripBearer(l.substring('authorization:'.length));
+    } else if (lower.startsWith('cookie:')) {
+      cookie = l.substring('cookie:'.length).trim();
+    } else if (l.isNotEmpty) {
+      rest.add(l);
+    }
+  }
+  final joined = rest.join(' ');
+  if (cookie.isEmpty && joined.contains('=')) cookie = joined;
+  if (cookie.isNotEmpty) {
+    final fields = _guangyaCookieFields(cookie);
+    return GuangyaCredential(
+      accessToken: access.isNotEmpty ? access : (fields['access_token'] ?? ''),
+      refreshToken: fields['refresh_token'] ?? '',
+      clientId: fields['client_id'] ?? '',
+      deviceId: fields['device_id'] ?? '',
+      cookie: cookie,
+    );
+  }
+  if (access.isNotEmpty) return GuangyaCredential(accessToken: access);
+  final token = _xlStripBearer(joined);
+  if (token.isEmpty || token.contains(' ')) return const GuangyaCredential();
+  return token.length >= 100
+      ? GuangyaCredential(accessToken: token)
+      : GuangyaCredential(refreshToken: token);
+}
+
+Map<String, String> _guangyaCookieFields(String cookie) {
+  const aliases = {
+    'access_token': 'access_token',
+    'authorization': 'access_token',
+    'refresh_token': 'refresh_token',
+    'client_id': 'client_id',
+    'device_id': 'device_id',
+    'deviceid': 'device_id',
+  };
+  final out = <String, String>{};
+  for (final part in cookie.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    final canonical = aliases[part.substring(0, eq).trim().toLowerCase()];
+    if (canonical == null) continue;
+    var value = part.substring(eq + 1).trim().trimQuotes();
+    try {
+      value = Uri.decodeComponent(value);
+    } catch (_) {}
+    if (canonical == 'access_token') value = _xlStripBearer(value);
+    if (value.isNotEmpty) out[canonical] = value;
+  }
+  return out;
+}
+
+/// One page of get_file_list, tolerant of the web (`data.fileList`,
+/// camelCase) and biz (`data.list`, PascalCase) shapes.
+({List<CloudFile> files, int total}) parseGuangyaFilePage(
+  Map<String, dynamic> j,
+) {
+  final data = j['data'] is Map ? j['data'] as Map : const {};
+  final raw =
+      data['fileList'] ?? data['list'] ?? data['List'] ?? j['list'] ?? const [];
+  final files = <CloudFile>[];
+  if (raw is List) {
+    for (final e in raw.whereType<Map>()) {
+      final id = _xlStr(e['fileId'] ?? e['FileID'] ?? e['id']);
+      final name = _xlStr(e['name'] ?? e['fileName'] ?? e['FileName']);
+      if (id.isEmpty || name.isEmpty) continue;
+      final resType = e['resType'] ?? e['ResType'];
+      files.add(
+        CloudFile(
+          id: id,
+          name: name,
+          isDirectory:
+              resType == 2 ||
+              e['isDir'] == true ||
+              e['dir'] == true ||
+              e['type'] == 'folder',
+          size: e['size'] is num
+              ? (e['size'] as num).toInt()
+              : int.tryParse(_xlStr(e['size'] ?? e['FileSize'])) ?? 0,
+        ),
+      );
+    }
+  }
+  final total = data['total'] ?? data['Total'];
+  return (
+    files: files,
+    total: total is num ? total.toInt() : int.tryParse(_xlStr(total)) ?? 0,
+  );
+}
+
+String parseGuangyaStreamUrl(Map<String, dynamic> j) {
+  final data = j['data'] is Map ? j['data'] as Map : const {};
+  for (final v in [
+    data['signedURL'],
+    data['downloadUrl'],
+    data['download_url'],
+    data['url'],
+    j['signedURL'],
+  ]) {
+    final url = _xlStr(v);
+    if (url.startsWith('http')) return url;
+  }
+  return '';
+}
+
+bool _guangyaOk(Map<String, dynamic> j) {
+  final code = j['code'];
+  if (code is num) return code == 0;
+  if (_xlStr(j['error']).isNotEmpty) return false;
+  return true;
+}
+
+String _guangyaError(Map<String, dynamic> j, int status, String what) {
+  final detail = _xlStr(
+    j['message'] ?? j['msg'] ?? j['error_description'] ?? j['error'],
+  );
+  if (status == 401 || status == 403) {
+    return '$what失败（实验性支持）：光鸭登录凭据无效或已过期，请重新登录'
+        '${detail.isEmpty ? '' : '（$detail）'}';
+  }
+  return '$what失败（实验性支持）：HTTP $status'
+      '${detail.isEmpty ? '' : '，$detail'}';
+}
+
+class GuangyaDriver extends CloudDriver {
+  GuangyaDriver(super.account, [super.client]);
+
+  static const _api = 'https://api.guangyapan.com';
+  static const _listPaths = [
+    '/userres/v1/file/get_file_list',
+    '/nd.bizuserres.s/v1/file/get_file_list',
+  ];
+  static const _downloadPaths = [
+    '/userres/v1/get_res_download_url',
+    '/nd.bizuserres.s/v1/get_res_download_url',
+  ];
+
+  GuangyaCredential? _cred;
+
+  @override
+  String get rootId => '';
+
+  GuangyaCredential get _credential =>
+      _cred ??= parseGuangyaCredential(account.credential);
+
+  void _persist() {
+    account = account.copyWith(credential: _credential.encode());
+  }
+
+  Map<String, String> get _headers => {
+    'Content-Type': 'application/json',
+    if (_credential.accessToken.isNotEmpty)
+      'Authorization': 'Bearer ${_credential.accessToken}',
+    if (_credential.cookie.isNotEmpty) 'Cookie': _credential.cookie,
+    if (_credential.deviceId.isNotEmpty) 'X-Device-Id': _credential.deviceId,
+    'Referer': 'https://www.guangyapan.com/',
+    'Origin': 'https://www.guangyapan.com',
+  };
+
+  Future<void> _refresh() async {
+    final r = await req(
+      'POST',
+      Uri.parse('https://account.guangyapan.com/v1/auth/token'),
+      headers: {
+        'Content-Type': 'application/json',
+        if (_credential.deviceId.isNotEmpty)
+          'X-Device-Id': _credential.deviceId,
+      },
+      body: jsonEncode({
+        'client_id': _credential.clientId,
+        'grant_type': 'refresh_token',
+        'refresh_token': _credential.refreshToken,
+      }),
+    );
+    Map<String, dynamic> j = {};
+    try {
+      final decoded = jsonDecode(
+        utf8.decode(r.bodyBytes, allowMalformed: true),
+      );
+      if (decoded is Map) j = decoded.cast<String, dynamic>();
+    } catch (_) {}
+    final access = _xlStr(j['access_token']);
+    if (access.isEmpty) {
+      throw Exception(
+        '光鸭登录已过期，刷新 token 失败（实验性支持），请重新用官方登录页登录'
+        '${_xlStr(j['error_description'] ?? j['message']).isEmpty ? '' : '（${_xlStr(j['error_description'] ?? j['message'])}）'}',
+      );
+    }
+    _cred = _credential.copyWith(
+      accessToken: access,
+      refreshToken: _xlStr(j['refresh_token']).isNotEmpty
+          ? _xlStr(j['refresh_token'])
+          : _credential.refreshToken,
+    );
+    _persist();
+  }
+
+  Future<void> _ensure() async {
+    if (_credential.accessToken.isNotEmpty) return;
+    if (_credential.canRefresh) {
+      await _refresh();
+      return;
+    }
+    if (_credential.cookie.isNotEmpty) return; // let the API judge it
+    throw Exception(
+      _credential.refreshToken.isNotEmpty
+          ? '光鸭凭据不完整：只有 refresh_token 时还需 client_id，'
+                '请粘贴完整 token JSON 或用官方登录页登录'
+          : '光鸭凭据不完整：缺少 access_token，请用官方登录页登录或粘贴 token JSON',
+    );
+  }
+
+  /// POSTs [body] to the first of [paths] that answers OK (web
+  /// path first, biz path as fallback). 401 with a refreshable
+  /// credential refreshes once and retries.
+  Future<Map<String, dynamic>> _post(
+    List<String> paths,
+    Map<String, dynamic> body,
+    String what,
+  ) async {
+    await _ensure();
+    Object? lastError;
+    for (final path in paths) {
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final r = await req(
+          'POST',
+          Uri.parse('$_api$path'),
+          headers: _headers,
+          body: jsonEncode(body),
+        );
+        Map<String, dynamic> j = {};
+        try {
+          final decoded = jsonDecode(
+            utf8.decode(r.bodyBytes, allowMalformed: true),
+          );
+          if (decoded is Map) j = decoded.cast<String, dynamic>();
+        } catch (_) {}
+        if (r.statusCode < 400 && _guangyaOk(j)) return j;
+        if (r.statusCode == 401 && attempt == 0 && _credential.canRefresh) {
+          await _refresh();
+          continue;
+        }
+        lastError = Exception(_guangyaError(j, r.statusCode, what));
+        break;
+      }
+    }
+    throw lastError ?? Exception('$what失败（实验性支持）：光鸭接口无响应');
+  }
+
+  @override
+  Future<CloudAccount> login() async {
+    await _ensure();
+    await list(rootId); // throws readably when the credential is dead
+    _persist();
+    // Best-effort nickname via token introspect; never blocks login.
+    if (_credential.accessToken.isNotEmpty) {
+      try {
+        final r = await req(
+          'GET',
+          Uri.parse('https://account.guangyapan.com/v1/auth/token/introspect'),
+          headers: _headers,
+        );
+        final decoded = jsonDecode(
+          utf8.decode(r.bodyBytes, allowMalformed: true),
+        );
+        if (decoded is Map) {
+          final data = decoded['data'] is Map
+              ? decoded['data'] as Map
+              : decoded;
+          final name = _xlStr(
+            data['userName'] ?? data['nickname'] ?? data['name'],
+          );
+          if (name.isNotEmpty) {
+            account = account.copyWith(displayName: name);
+          }
+        }
+      } catch (_) {}
+    }
+    return account;
+  }
+
+  Future<List<CloudFile>> _listPage(String parentId) async {
+    final files = <CloudFile>[];
+    for (var page = 0; page < 10; page++) {
+      final j = await _post(_listPaths, {
+        'parentId': parentId,
+        'page': page,
+        'pageSize': 100,
+        'orderBy': 3,
+        'sortType': 1,
+      }, '读取目录');
+      final parsed = parseGuangyaFilePage(j);
+      files.addAll(parsed.files);
+      if (parsed.files.length < 100) break;
+      if (parsed.total > 0 && files.length >= parsed.total) break;
+    }
+    return files;
+  }
+
+  @override
+  Future<List<CloudFile>> list(String parentId) => _listPage(parentId);
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async {
+    final kw = keyword.trim();
+    if (kw.isEmpty) return const [];
+    // No documented search endpoint; bounded BFS (depth ≤3,
+    // ≤24 folders) filtering locally, same as the Xunlei fallback.
+    final lower = kw.toLowerCase();
+    final results = <CloudFile>[];
+    final queue = <(String, int)>[(rootId, 0)];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 24 && results.length < 100) {
+      final (dirId, depth) = queue.removeAt(0);
+      visited++;
+      for (final f in await _listPage(dirId)) {
+        if (f.name.toLowerCase().contains(lower)) results.add(f);
+        if (f.isDirectory && depth < 3) queue.add((f.id, depth + 1));
+      }
+    }
+    return results;
+  }
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async {
+    final j = await _post(_downloadPaths, {'fileId': file.id}, '获取播放地址');
+    final url = parseGuangyaStreamUrl(j);
+    if (url.isEmpty) {
+      throw Exception('获取播放地址失败（实验性支持）：光鸭未返回直链（signedURL）');
+    }
+    return CloudStream(url, {'User-Agent': _ua});
+  }
+}
+
+// ------------------------------------------------ 蜘蛛源取流槽位
+/// Normalises a pasted slot Cookie: accepts a bare `a=b; c=d`
+/// string, a `Cookie: a=b; c=d` header line, or a whole pasted
+/// header block (only its Cookie line is kept). Returns '' when the
+/// text carries no plausible `name=value` pair, so callers can
+/// reject it instead of saving garbage. No network verification is
+/// possible for slots; this is shape-checking only.
+String normalizeSlotCookie(String raw) {
+  var text = raw.trim();
+  if (text.isEmpty) return '';
+  final lines = text
+      .split(RegExp(r'[\r\n]+'))
+      .map((l) => l.trim())
+      .where((l) => l.isNotEmpty)
+      .toList();
+  final cookieLines = [
+    for (final l in lines)
+      if (l.toLowerCase().startsWith('cookie:')) l.substring(7).trim(),
+  ];
+  if (cookieLines.isNotEmpty) {
+    text = cookieLines.join('; ');
+  } else if (lines.length > 1) {
+    // A header block without a Cookie line, or multi-line junk:
+    // refuse rather than guess which line is the credential.
+    return '';
+  }
+  final pairs = <String>[];
+  for (final part in text.split(';')) {
+    final p = part.trim();
+    if (p.isEmpty) continue;
+    final eq = p.indexOf('=');
+    if (eq <= 0) return '';
+    final name = p.substring(0, eq).trim();
+    final value = p.substring(eq + 1).trim();
+    // Cookie names are tokens: no whitespace/control/separators.
+    if (name.isEmpty ||
+        value.isEmpty ||
+        RegExp(r'[\s\x00-\x1f\x7f()<>@,;:\"/\[\]?={}]').hasMatch(name) ||
+        RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)) {
+      return '';
+    }
+    pairs.add('$name=$value');
+  }
+  return pairs.isEmpty ? '' : pairs.join('; ');
+}
+
+/// Driver for the spider-source slots. [login] only shape-checks
+/// and normalises the pasted Cookie (there is no endpoint to verify
+/// against, and pretending otherwise would be a fake login);
+/// browsing/streaming throw honestly — the Cookie's only job is
+/// injection into matching spider-source requests.
+class SpiderSlotDriver extends CloudDriver {
+  SpiderSlotDriver(super.account);
+
+  @override
+  Future<CloudAccount> login() async {
+    final cookie = normalizeSlotCookie(account.credential);
+    if (cookie.isEmpty) {
+      throw Exception(
+        '${account.kind.label} Cookie 格式不对：请粘贴完整的 '
+        'Cookie（形如 name=value; name2=value2），'
+        '可带或不带开头的「Cookie:」',
+      );
+    }
+    account = account.copyWith(credential: cookie);
+    return account;
+  }
+
+  Never _unsupported() => throw Exception(
+    '${account.kind.label}是蜘蛛源取流账户槽位，没有可浏览的网盘接口；'
+    '保存的 Cookie 只会在名称匹配的蜘蛛源取流时自动带上',
+  );
+
+  @override
+  Future<List<CloudFile>> list(String parentId) async => _unsupported();
+
+  @override
+  Future<List<CloudFile>> search(String keyword) async => _unsupported();
+
+  @override
+  Future<CloudStream> streamUrl(CloudFile file) async => _unsupported();
+}
+
+/// Saved slot Cookies + the conservative matching that decides
+/// where they may be sent.
+///
+/// Security bottom line: a slot Cookie is a credential. It is
+/// injected only when the request is recognisably *for that slot*:
+///
+/// - the line flag （线路名） names exactly one slot, else
+/// - the site name/key or the site's api/ext host names exactly one
+///   slot.
+/// Ambiguous matches (two slots named) inject nothing. Generic
+/// words never match: bare 「直链」/「盘」/「链」/「4K」 do not name a
+/// slot. Host matching is label-anchored (`woniu4k.com` yes,
+/// `mywoniu.evil.com` no). Only name/key/flag/host are inspected —
+/// never ext bodies, episode URLs, or titles, where a keyword could
+/// appear incidentally. A Cookie the site config already declares
+/// always wins; the slot never overrides or appends to it.
+///
+/// The registry is fed by AppState whenever cloud accounts load /
+/// save / remove / import, so every request path (site headers,
+/// drpy siteHeaders, play-result proxy headers) sees the same set.
+class SpiderSlotCredentials {
+  SpiderSlotCredentials._();
+
+  static Map<CloudKind, String> _cookies = const {};
+
+  /// Replace the registry from the full account list. Only slot
+  /// kinds with a shape-valid Cookie are kept.
+  static void update(Iterable<CloudAccount> accounts) {
+    _cookies = {
+      for (final a in accounts)
+        if (a.kind.isSpiderSlot && normalizeSlotCookie(a.credential).isNotEmpty)
+          a.kind: normalizeSlotCookie(a.credential),
+    };
+  }
+
+  static void reset() => _cookies = const {};
+
+  static bool get hasAny => _cookies.isNotEmpty;
+
+  static String cookieFor(CloudKind kind) => _cookies[kind] ?? '';
+
+  /// Name keywords per slot. Chinese keywords match as substrings;
+  /// latin keywords must not be glued to other letters on either
+  /// side (`woniu4k` matches, `mywoniu` / `woniuabc` do not).
+  static const _nameKeywords = <CloudKind, List<String>>{
+    CloudKind.yihaopan: ['一号盘', '一号云盘', 'yihaopan', '1haopan'],
+    CloudKind.panlian: ['盘链', 'panlian'],
+    CloudKind.guazai: ['挂载直链', '直链挂载', '挂载', 'guazai'],
+    CloudKind.woniu4k: ['蜗牛', 'woniu'],
+  };
+
+  /// Host-label prefixes per slot: a DNS label equal to the token,
+  /// or starting with it followed by a digit or '-' (`woniu4k`,
+  /// `woniu-pan`), counts; a label merely containing it does not.
+  static const _hostTokens = <CloudKind, List<String>>{
+    CloudKind.yihaopan: ['yihaopan', '1haopan'],
+    CloudKind.panlian: ['panlian'],
+    CloudKind.guazai: ['guazai'],
+    CloudKind.woniu4k: ['woniu'],
+  };
+
+  static bool _nameMatches(String text, CloudKind kind) {
+    final t = text.trim().toLowerCase();
+    if (t.isEmpty) return false;
+    for (final kw in _nameKeywords[kind]!) {
+      if (RegExp(r'^[a-z0-9]+$').hasMatch(kw)) {
+        if (RegExp('(^|[^a-z])${RegExp.escape(kw)}([^a-z]|\$)').hasMatch(t)) {
+          return true;
+        }
+      } else if (t.contains(kw)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _hostMatches(String host, CloudKind kind) {
+    final h = host.trim().toLowerCase();
+    if (h.isEmpty) return false;
+    for (final label in h.split('.')) {
+      for (final token in _hostTokens[kind]!) {
+        if (label == token) return true;
+        if (label.startsWith(token) && label.length > token.length) {
+          final next = label[token.length];
+          if (RegExp(r'[0-9-]').hasMatch(next)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// The single slot named by [flag] / site identity, or null when
+  /// nothing — or more than one slot — matches. Flag wins over site
+  /// identity (a 蜗牛 site can carry a 挂载 line); an ambiguous flag
+  /// injects nothing rather than falling through.
+  static CloudKind? matchKind({
+    String siteName = '',
+    String siteKey = '',
+    String flag = '',
+    Iterable<String> hosts = const [],
+  }) {
+    final flagMatches = [
+      for (final kind in _nameKeywords.keys)
+        if (_nameMatches(flag, kind)) kind,
+    ];
+    if (flagMatches.length == 1) return flagMatches.single;
+    if (flagMatches.length > 1) return null;
+    final siteMatches = <CloudKind>{
+      for (final kind in _nameKeywords.keys)
+        if (_nameMatches(siteName, kind) ||
+            _nameMatches(siteKey, kind) ||
+            hosts.any((h) => _hostMatches(h, kind)))
+          kind,
+    };
+    return siteMatches.length == 1 ? siteMatches.single : null;
+  }
+
+  /// Hosts that identify a site: its api/probedApi host and any
+  /// host/url the ext JSON declares (same fields siteBaseUrl
+  /// trusts). Ext bodies are otherwise never scanned.
+  static List<String> hostsForSite({
+    String api = '',
+    String probedApi = '',
+    String ext = '',
+  }) {
+    final hosts = <String>{};
+    void addUrl(String raw) {
+      final t = raw.trim();
+      if (t.isEmpty) return;
+      final uri = Uri.tryParse(t.contains('://') ? t : 'https://$t');
+      if (uri != null && uri.host.isNotEmpty) hosts.add(uri.host);
+    }
+
+    addUrl(api);
+    addUrl(probedApi);
+    final extTrim = ext.trim();
+    if (extTrim.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(extTrim);
+        if (decoded is Map) {
+          for (final key in const [
+            'host',
+            'url',
+            'api',
+            'siteUrl',
+            'site',
+            'domain',
+            'baseUrl',
+          ]) {
+            final v = decoded[key]?.toString().trim() ?? '';
+            if (v.startsWith('http') || v.contains('.')) addUrl(v);
+          }
+        }
+      } catch (_) {
+        // Unparseable ext: no hosts from it, name matching still works.
+      }
+    } else if (extTrim.startsWith('http')) {
+      addUrl(extTrim);
+    }
+    return hosts.toList();
+  }
+
+  static bool _hasCookie(Map<String, String> headers) =>
+      headers.keys.any((k) => k.trim().toLowerCase() == 'cookie');
+
+  /// `{'Cookie': …}` for a matching site request, or `{}` when no
+  /// slot matches, no Cookie is saved for it, or [existing] already
+  /// declares a Cookie (site config wins, never overridden).
+  static Map<String, String> headersFor({
+    String siteName = '',
+    String siteKey = '',
+    String flag = '',
+    Iterable<String> hosts = const [],
+    Map<String, String> existing = const {},
+  }) {
+    if (_cookies.isEmpty || _hasCookie(existing)) return const {};
+    final kind = matchKind(
+      siteName: siteName,
+      siteKey: siteKey,
+      flag: flag,
+      hosts: hosts,
+    );
+    if (kind == null) return const {};
+    final cookie = cookieFor(kind);
+    return cookie.isEmpty ? const {} : {'Cookie': cookie};
+  }
+
+  /// True for loopback spider/go proxy URLs
+  /// (`http://127.0.0.1:9978/proxy?…`, `…/go/…`): the play URL a
+  /// spider hands back for the player to fetch through its local
+  /// proxy. Other loopback URLs (local file servers etc.) are not
+  /// proxy requests and never receive a slot Cookie.
+  static bool isLoopbackProxyUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return false;
+    final host = uri.host.toLowerCase();
+    if (host != '127.0.0.1' && host != 'localhost' && host != '::1') {
+      return false;
+    }
+    return uri.pathSegments.any((s) => s == 'proxy' || s == 'go');
+  }
+
+  /// Cookie header for a resolved play URL, only when [url] is a
+  /// loopback spider/go proxy URL *and* the site/line matches a
+  /// saved slot. Direct CDN URLs never get the credential, even on
+  /// a matching site — the proxy is the spider's own fetch path.
+  static Map<String, String> proxyHeadersFor({
+    required String url,
+    String siteName = '',
+    String siteKey = '',
+    String flag = '',
+    Iterable<String> hosts = const [],
+    Map<String, String> existing = const {},
+  }) {
+    if (!isLoopbackProxyUrl(url)) return const {};
+    return headersFor(
+      siteName: siteName,
+      siteKey: siteKey,
+      flag: flag,
+      hosts: hosts,
+      existing: existing,
+    );
+  }
+}

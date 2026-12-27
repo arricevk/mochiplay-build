@@ -1,0 +1,3536 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../app_state.dart';
+import '../models.dart';
+import '../services/perf_profile.dart';
+import '../services/maccms.dart';
+import '../services/site_health.dart';
+import '../services/user_source_http.dart';
+import '../theme.dart';
+import '../widgets/entry_card.dart';
+import '../widgets/glass.dart';
+import '../widgets/mochi_mascot.dart';
+
+/// Sites split for the picker: browsable sites first-class,
+/// jar/unknown sites folded away (never a full screen of grey).
+typedef SitePickerGroups = ({
+  List<VodSite> available,
+  List<VodSite> unavailable,
+
+  /// Auto-hidden sites （自动屏蔽不可用）: jar/JS sites whose
+  /// support switch is off and health-confirmed dead sites.
+  /// Excluded from the available
+  /// list/count; shown folded so they can be viewed/restored.
+  List<VodSite> shielded,
+});
+
+/// A jar site that declares a jar: browsable directly while
+/// Spider jar support is on (default since v0.21, no
+/// confirmation). Jar sites without a jar URL stay unavailable.
+bool isUnlockableJarSite(VodSite site) =>
+    site.kind == SiteKind.jar && site.jarUrl.isNotEmpty;
+
+/// Group + order sites for the picker: query filters by name
+/// (case-insensitive). Jar sites with a declared jar count as
+/// available (tap to use directly) instead of greyed-out
+/// unavailable; with the master switch off they are shielded
+/// via [lockedKeys] under 自动屏蔽. With [healthOf], the available
+/// group orders favorites > 已验证能播 > 有资源未验播 > 待测 >
+/// 无资源 (latency inside the first two); [onlyPlayable] keeps
+/// only fresh 已验证能播 sites and
+/// hides the unavailable group. Pure so the grouping is
+/// unit-testable without seeding an AppState.
+SitePickerGroups groupSitesForPicker(
+  List<VodSite> sites, {
+  required Set<String> favoriteKeys,
+  String query = '',
+  bool jarEnabled = false,
+  SiteHealthLookup? healthOf,
+  bool onlyPlayable = false,
+  DateTime? now,
+  bool autoHideUnavailable = false,
+  Set<String> lockedKeys = const {},
+}) {
+  final q = query.trim().toLowerCase();
+  final at = now ?? DateTime.now();
+  bool playable(VodSite site) =>
+      healthOf != null &&
+      siteHealthTier(healthOf(site), at, const Duration(hours: 6)) == 0;
+  // Only a fresh noResource verdict shields a site; pending /
+  // hasContent （超时、未验播） stay visible — never removed untested.
+  bool confirmedDead(VodSite site) =>
+      healthOf != null &&
+      siteHealthTier(healthOf(site), at, const Duration(hours: 6)) ==
+          SiteHealthLevel.noResource.index;
+  final available = <VodSite>[];
+  final unavailable = <VodSite>[];
+  final shielded = <VodSite>[];
+  for (final site in sites) {
+    if (q.isNotEmpty && !site.name.toLowerCase().contains(q)) continue;
+    final usable =
+        site.supportedWhen(jarEnabled: jarEnabled) || isUnlockableJarSite(site);
+    if (onlyPlayable && !playable(site)) {
+      // Still surface shielded hits under search so a locked/dead
+      // site remains findable and restorable.
+      if (autoHideUnavailable &&
+          (lockedKeys.contains(site.key) || confirmedDead(site))) {
+        shielded.add(site);
+      }
+      continue;
+    }
+    if (autoHideUnavailable &&
+        usable &&
+        (lockedKeys.contains(site.key) || confirmedDead(site))) {
+      shielded.add(site);
+      continue;
+    }
+    (usable ? available : unavailable).add(site);
+  }
+  void favoritesFirst(List<VodSite> list) {
+    // Dart's sort is not stable; decorate with the original index.
+    final indexed = [for (var i = 0; i < list.length; i++) (i, list[i])]
+      ..sort((a, b) {
+        final fa = favoriteKeys.contains(a.$2.key) ? 0 : 1;
+        final fb = favoriteKeys.contains(b.$2.key) ? 0 : 1;
+        return fa != fb ? fa.compareTo(fb) : a.$1.compareTo(b.$1);
+      });
+    list.setAll(0, [for (final e in indexed) e.$2]);
+  }
+
+  if (healthOf != null) {
+    final sorted = sortSitesByHealth(
+      available,
+      favoriteKeys: favoriteKeys,
+      healthOf: healthOf,
+      now: at,
+    );
+    available.setAll(0, sorted);
+  } else {
+    favoritesFirst(available);
+  }
+  favoritesFirst(unavailable);
+  favoritesFirst(shielded);
+  return (
+    available: available,
+    unavailable: onlyPlayable ? const <VodSite>[] : unavailable,
+    shielded: shielded,
+  );
+}
+
+/// Category chips to show for a site: the config-declared whitelist
+/// (`categories`, matched by name or id) when non-empty, else all.
+/// 「最新」 is added by the caller and always shown.
+List<MacCmsCategory> visibleSiteCategories(
+  List<MacCmsCategory> categories,
+  List<String> whitelist,
+) {
+  if (whitelist.isEmpty) return categories;
+  final allowed = whitelist.map((e) => e.trim()).toSet();
+  return [
+    for (final c in categories)
+      if (allowed.contains(c.name) || allowed.contains(c.id)) c,
+  ];
+}
+
+/// Sort dimension of the VOD content filter (v0.20). [latest]
+/// keeps the site's own order (采集站 list order is recency).
+enum VodSort {
+  latest('最新'),
+  rating('评分最高'),
+  year('年份最新');
+
+  const VodSort(this.label);
+  final String label;
+}
+
+/// Content filter on top of the site category (v0.20): 类型 /
+/// 地区 / 年份 / 排序. Sent to the site as extend hints when the
+/// protocol carries them (see SiteClient.listFiltered) and always
+/// re-applied locally via [applyVodContentFilter], so sites that
+/// ignore the hints still filter correctly on loaded entries.
+class VodContentFilter {
+  const VodContentFilter({
+    this.type,
+    this.area,
+    this.year,
+    this.sort = VodSort.latest,
+  });
+
+  /// 类型： matched against MediaEntry.group (site type_name /
+  /// vod_class), options derived from loaded entries.
+  final String? type;
+
+  /// 地区： matched against the 「地区：X」 description line the
+  /// parsers keep from vod_area (plus group/description text).
+  final String? area;
+
+  /// 年份： '2024' exact, or [olderYearValue] for the ≤ bucket.
+  final String? year;
+  final VodSort sort;
+
+  static const olderYearValue = 'older';
+
+  bool get isActive =>
+      type != null || area != null || year != null || sort != VodSort.latest;
+
+  VodContentFilter copyWith({
+    String? Function()? type,
+    String? Function()? area,
+    String? Function()? year,
+    VodSort? sort,
+  }) => VodContentFilter(
+    type: type == null ? this.type : type(),
+    area: area == null ? this.area : area(),
+    year: year == null ? this.year : year(),
+    sort: sort ?? this.sort,
+  );
+
+  /// Extend-style map for SiteClient.listFiltered. Keys are the
+  /// common CatVod/drpy filter keys; sort travels as `by`
+  /// (time/score/year are the usual drpy values) and only when it
+  /// differs from the site default. The ≤ year bucket has no
+  /// single server value, so it stays local-only.
+  Map<String, String> toExtend() => {
+    'class': ?type,
+    'area': ?area,
+    if (year != null && year != olderYearValue) 'year': year!,
+    if (sort != VodSort.latest) 'by': sort == VodSort.rating ? 'score' : 'year',
+  };
+
+  String yearLabel(int currentYear) =>
+      year == olderYearValue ? '${currentYear - 8}及以前' : (year ?? '');
+
+  @override
+  bool operator ==(Object other) =>
+      other is VodContentFilter &&
+      other.type == type &&
+      other.area == area &&
+      other.year == year &&
+      other.sort == sort;
+
+  @override
+  int get hashCode => Object.hash(type, area, year, sort);
+}
+
+/// Preset 地区 options (sites write vod_area in these spellings;
+/// synonyms are folded in [applyVodContentFilter]).
+const vodAreaOptions = [
+  '大陆',
+  '香港',
+  '台湾',
+  '美国',
+  '英国',
+  '日本',
+  '韩国',
+  '泰国',
+  '印度',
+  '其他',
+];
+
+const _areaSynonyms = <String, List<String>>{
+  '大陆': ['大陆', '内地', '国产', '中国'],
+  '香港': ['香港', '港产', '港剧'],
+  '台湾': ['台湾', '台剧'],
+  '美国': ['美国', '美剧'],
+  '英国': ['英国', '英剧'],
+  '日本': ['日本', '日剧', '日漫'],
+  '韩国': ['韩国', '韩剧'],
+  '泰国': ['泰国', '泰剧'],
+  '印度': ['印度'],
+};
+
+int? _entryYear(MediaEntry e) {
+  final m = RegExp(r'(19|20)\d{2}').firstMatch(e.year);
+  return m == null ? null : int.tryParse(m.group(0)!);
+}
+
+double? _entryRating(MediaEntry e) {
+  final v = double.tryParse(e.rating.trim());
+  return (v == null || v <= 0) ? null : v;
+}
+
+/// Local half of the content filter. An entry whose field for an
+/// active dimension is missing/unknown is never dropped （不误杀）:
+/// it is kept after the entries that positively match, in
+/// original relative order, and the filter sheet says so. Only
+/// entries that positively contradict a dimension are removed.
+/// Sorting is stable; unknown rating/year sorts last.
+List<MediaEntry> applyVodContentFilter(
+  List<MediaEntry> items,
+  VodContentFilter filter, {
+  int? currentYear,
+}) {
+  if (!filter.isActive) return items;
+  final nowYear = currentYear ?? DateTime.now().year;
+  // Per dimension: 1 = matches, 0 = unknown (keep, after matches),
+  // -1 = contradicts (drop).
+  int verdict(MediaEntry e) {
+    var v = 1;
+    void fold(int d) {
+      if (d < 0) {
+        v = -1;
+      } else if (d == 0 && v > 0) {
+        v = 0;
+      }
+    }
+
+    if (filter.type != null) {
+      final g = e.group.trim();
+      fold(
+        g.isEmpty || g == '未分组'
+            ? 0
+            : (g.contains(filter.type!) || filter.type!.contains(g))
+            ? 1
+            : -1,
+      );
+    }
+    if (filter.area != null) {
+      final hay = '${e.group} ${e.description}';
+      final known = _areaSynonyms.values.any((syns) => syns.any(hay.contains));
+      if (!known) {
+        fold(0);
+      } else if (filter.area == '其他') {
+        final inPreset = _areaSynonyms.entries
+            .where((en) => en.key != '其他')
+            .any((en) => en.value.any(hay.contains));
+        fold(inPreset ? -1 : 1);
+      } else {
+        fold(
+          (_areaSynonyms[filter.area] ?? [filter.area!]).any(hay.contains)
+              ? 1
+              : -1,
+        );
+      }
+    }
+    if (filter.year != null) {
+      final y = _entryYear(e);
+      if (y == null) {
+        fold(0);
+      } else if (filter.year == VodContentFilter.olderYearValue) {
+        fold(y <= nowYear - 8 ? 1 : -1);
+      } else {
+        fold('$y' == filter.year ? 1 : -1);
+      }
+    }
+    return v;
+  }
+
+  final scored = <(int, int, MediaEntry)>[];
+  for (var i = 0; i < items.length; i++) {
+    final v = verdict(items[i]);
+    if (v >= 0) scored.add((v, i, items[i]));
+  }
+  int sortKeyCompare(MediaEntry a, MediaEntry b) => switch (filter.sort) {
+    VodSort.latest => 0,
+    VodSort.rating => (_entryRating(b) ?? -1).compareTo(_entryRating(a) ?? -1),
+    VodSort.year => (_entryYear(b) ?? -1).compareTo(_entryYear(a) ?? -1),
+  };
+  scored.sort((a, b) {
+    if (a.$1 != b.$1) return b.$1.compareTo(a.$1); // matches first
+    final s = sortKeyCompare(a.$3, b.$3);
+    return s != 0 ? s : a.$2.compareTo(b.$2); // stable
+  });
+  return [for (final s in scored) s.$3];
+}
+
+/// 类型 options from loaded entries: distinct groups by frequency
+/// (site name / 未分组 excluded by the caller passing [exclude]).
+List<String> vodTypeOptions(
+  List<MediaEntry> items, {
+  Set<String> exclude = const {},
+  int limit = 12,
+}) {
+  final counts = <String, int>{};
+  for (final e in items) {
+    final g = e.group.trim();
+    if (g.isEmpty || g == '未分组' || exclude.contains(g)) continue;
+    counts[g] = (counts[g] ?? 0) + 1;
+  }
+  final sorted = counts.keys.toList()
+    ..sort((a, b) {
+      final c = counts[b]!.compareTo(counts[a]!);
+      return c != 0 ? c : a.compareTo(b);
+    });
+  return sorted.take(limit).toList();
+}
+
+/// Horizontal swipe decision (v0.20), shared by the shell tab
+/// swipe and the VOD category swipe: only a clearly horizontal
+/// gesture counts — displacement > 60dp and the horizontal
+/// component more than twice the vertical, so vertical scrolling
+/// never triggers it. Returns +1 for a left swipe (advance to
+/// the next tab/category), -1 for right, 0 for no swipe.
+int horizontalSwipeDelta(Offset delta) {
+  final dx = delta.dx;
+  if (dx.abs() <= 60 || dx.abs() <= delta.dy.abs() * 2) return 0;
+  return dx < 0 ? 1 : -1;
+}
+
+/// Next category id when swiping [delta] through [ids] (the chip
+/// row order, 最新 = null first). Returns null when already at
+/// the edge in that direction — the caller then lets the swipe
+/// fall through to switching the bottom tab instead. Note the
+/// return is a record because null is also a valid category id.
+({String? id})? swipeCategoryTarget(
+  List<String?> ids,
+  String? current,
+  int delta,
+) {
+  final i = ids.indexOf(current);
+  if (i < 0) return null;
+  final next = i + delta;
+  if (next < 0 || next >= ids.length) return null;
+  return (id: ids[next]);
+}
+
+/// 类型/地区/年份/排序 editor inside the filter sheet (v0.20).
+/// Stateless: the sheet owns the draft and applies it on 应用.
+class VodContentFilterEditor extends StatelessWidget {
+  const VodContentFilterEditor({
+    super.key,
+    required this.filter,
+    required this.typeOptions,
+    required this.onChanged,
+    this.currentYear,
+  });
+
+  final VodContentFilter filter;
+
+  /// 类型 options derived from loaded entries (may be empty).
+  final List<String> typeOptions;
+  final ValueChanged<VodContentFilter> onChanged;
+  final int? currentYear;
+
+  @override
+  Widget build(BuildContext context) {
+    final nowYear = currentYear ?? DateTime.now().year;
+    final types = [
+      ...typeOptions,
+      if (filter.type != null && !typeOptions.contains(filter.type))
+        filter.type!,
+    ];
+    final years = [
+      for (var y = nowYear; y > nowYear - 8; y--) '$y',
+      VodContentFilter.olderYearValue,
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '内容筛选',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900),
+          ),
+          _section(
+            context,
+            '类型',
+            types.isEmpty
+                ? const Text(
+                    '当前列表暂无类型信息',
+                    style: TextStyle(fontSize: 12.5, color: Colors.grey),
+                  )
+                : Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      _pill(
+                        context,
+                        '全部',
+                        filter.type == null,
+                        () => onChanged(filter.copyWith(type: () => null)),
+                      ),
+                      for (final t in types)
+                        _pill(
+                          context,
+                          t,
+                          filter.type == t,
+                          () => onChanged(filter.copyWith(type: () => t)),
+                        ),
+                    ],
+                  ),
+          ),
+          _section(
+            context,
+            '地区',
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _pill(
+                  context,
+                  '全部',
+                  filter.area == null,
+                  () => onChanged(filter.copyWith(area: () => null)),
+                ),
+                for (final a in vodAreaOptions)
+                  _pill(
+                    context,
+                    a,
+                    filter.area == a,
+                    () => onChanged(filter.copyWith(area: () => a)),
+                  ),
+              ],
+            ),
+          ),
+          _section(
+            context,
+            '年份',
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _pill(
+                  context,
+                  '全部',
+                  filter.year == null,
+                  () => onChanged(filter.copyWith(year: () => null)),
+                ),
+                for (final y in years)
+                  _pill(
+                    context,
+                    y == VodContentFilter.olderYearValue
+                        ? '${nowYear - 8}及以前'
+                        : y,
+                    filter.year == y,
+                    () => onChanged(filter.copyWith(year: () => y)),
+                  ),
+              ],
+            ),
+          ),
+          _section(
+            context,
+            '排序',
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final s in VodSort.values)
+                  _pill(
+                    context,
+                    s.label,
+                    filter.sort == s,
+                    () => onChanged(filter.copyWith(sort: s)),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            '站点支持时走站点筛选，不支持时在本地对已加载内容筛选；'
+            '站点未提供类型/地区/年份的条目会保留并排在后面。',
+            style: TextStyle(fontSize: 11.5, color: Colors.grey),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _section(BuildContext context, String label, Widget child) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+          ),
+          const SizedBox(height: 6),
+          child,
+        ],
+      ),
+    );
+  }
+
+  Widget _pill(
+    BuildContext context,
+    String label,
+    bool selected,
+    VoidCallback onTap,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Container(
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? scheme.primary : scheme.surface,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: scheme.outlineVariant.withValues(alpha: 0.7),
+              width: 0.5,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: selected ? scheme.onPrimary : scheme.onSurface,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Selected-filter chips under the header (v0.20), shown only
+/// while a filter is active. Each chip clears its dimension;
+/// 全部清除 resets everything.
+class VodFilterChipsRow extends StatelessWidget {
+  const VodFilterChipsRow({
+    super.key,
+    required this.filter,
+    required this.onChanged,
+    this.currentYear,
+  });
+
+  final VodContentFilter filter;
+  final ValueChanged<VodContentFilter> onChanged;
+  final int? currentYear;
+
+  @override
+  Widget build(BuildContext context) {
+    final nowYear = currentYear ?? DateTime.now().year;
+    final chips = <(String, VodContentFilter)>[
+      if (filter.type != null)
+        ('类型：${filter.type}', filter.copyWith(type: () => null)),
+      if (filter.area != null)
+        ('地区：${filter.area}', filter.copyWith(area: () => null)),
+      if (filter.year != null)
+        ('年份：${filter.yearLabel(nowYear)}', filter.copyWith(year: () => null)),
+      if (filter.sort != VodSort.latest)
+        ('排序：${filter.sort.label}', filter.copyWith(sort: VodSort.latest)),
+    ];
+    return SizedBox(
+      height: 32,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+        children: [
+          for (final (label, cleared) in chips)
+            Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: InputChip(
+                label: Text(label, style: const TextStyle(fontSize: 12)),
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onDeleted: () => onChanged(cleared),
+              ),
+            ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              textStyle: const TextStyle(fontSize: 12),
+            ),
+            onPressed: () => onChanged(const VodContentFilter()),
+            child: const Text('全部清除'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Header height budget (v0.19, banner removed v0.21):
+/// title/mode row 34 + site row 32 + category row 32 = 98dp.
+/// The display toggles （按剧名聚合 / 隐藏无封面） no longer take
+/// a row: they live behind the filter icon in the site row.
+/// v0.20: a long current site name wraps to two lines, growing
+/// the site row by ~3dp — budget 101.
+const vodHeaderMaxHeight = 101.0;
+
+/// Compact VOD header (v0.19): 「点播」 + 站点/本地订阅 segmented
+/// toggle on one 34dp row, one 32dp site row (name · available
+/// count · filter · favorite ·
+/// search) and one 32dp category chip row. Pure/presentational
+/// so its height is widget-testable without seeding an AppState.
+class VodCompactHeader extends StatefulWidget {
+  const VodCompactHeader({
+    super.key,
+    required this.siteMode,
+    required this.hasSites,
+    required this.onSiteModeChanged,
+    this.siteName,
+    this.supportedCount = 0,
+    this.isFavoriteSite = false,
+    this.onPickSite,
+    this.onToggleFavoriteSite,
+    this.onSearch,
+    this.onFilter,
+    this.filterActive = false,
+    this.categories = const [],
+    this.selectedCategoryId,
+    this.onCategoryChanged,
+    this.keyword = '',
+    this.onClearKeyword,
+  });
+
+  final bool siteMode;
+  final bool hasSites;
+  final ValueChanged<bool> onSiteModeChanged;
+
+  /// Non-null in site mode with a browsable site: shows the site
+  /// row (and the category row when [categories]/[keyword] say so).
+  final String? siteName;
+  final int supportedCount;
+  final bool isFavoriteSite;
+  final VoidCallback? onPickSite;
+  final VoidCallback? onToggleFavoriteSite;
+
+  /// Null hides the search button (site cannot search).
+  final VoidCallback? onSearch;
+  final VoidCallback? onFilter;
+  final bool filterActive;
+  final List<({String? id, String label})> categories;
+  final String? selectedCategoryId;
+  final ValueChanged<String?>? onCategoryChanged;
+  final String keyword;
+  final VoidCallback? onClearKeyword;
+
+  @override
+  State<VodCompactHeader> createState() => _VodCompactHeaderState();
+}
+
+class _VodCompactHeaderState extends State<VodCompactHeader> {
+  // Field forwarders so the build below reads as before.
+  bool get siteMode => widget.siteMode;
+  bool get hasSites => widget.hasSites;
+  ValueChanged<bool> get onSiteModeChanged => widget.onSiteModeChanged;
+  String? get siteName => widget.siteName;
+  int get supportedCount => widget.supportedCount;
+  bool get isFavoriteSite => widget.isFavoriteSite;
+  VoidCallback? get onPickSite => widget.onPickSite;
+  VoidCallback? get onToggleFavoriteSite => widget.onToggleFavoriteSite;
+  VoidCallback? get onSearch => widget.onSearch;
+  VoidCallback? get onFilter => widget.onFilter;
+  bool get filterActive => widget.filterActive;
+  List<({String? id, String label})> get categories => widget.categories;
+  String? get selectedCategoryId => widget.selectedCategoryId;
+  ValueChanged<String?>? get onCategoryChanged => widget.onCategoryChanged;
+  String get keyword => widget.keyword;
+  VoidCallback? get onClearKeyword => widget.onClearKeyword;
+
+  /// Category chip row scroll (v0.20): when the selected category
+  /// changes by swipe, scroll its pill into view.
+  final _categoryScroll = ScrollController();
+  final _selectedPillKey = GlobalKey();
+
+  @override
+  void didUpdateWidget(VodCompactHeader old) {
+    super.didUpdateWidget(old);
+    if (old.selectedCategoryId != widget.selectedCategoryId) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = _selectedPillKey.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(
+            ctx,
+            alignment: 0.5,
+            duration: const Duration(milliseconds: 200),
+          );
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _categoryScroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 4, 12, 0),
+          child: SizedBox(
+            height: 30,
+            child: Row(
+              children: [
+                const Text(
+                  '点播',
+                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+                ),
+                const Spacer(),
+                if (hasSites)
+                  Container(
+                    height: 28,
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: scheme.surface,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: scheme.outlineVariant.withValues(alpha: 0.7),
+                        width: 0.5,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _modePill(context, '站点', siteMode, true),
+                        _modePill(context, '本地订阅', !siteMode, false),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (siteName != null)
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 32),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: onPickSite,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 32),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.dns_rounded,
+                              color: scheme.primary,
+                              size: 17,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                siteName!,
+                                // Full current-site name (v0.20): wraps
+                                // to two lines instead of truncating;
+                                // the header row grows only then.
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 14.5,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                            const Icon(Icons.arrow_drop_down_rounded, size: 18),
+                            Text(
+                              '共 $supportedCount 个可用',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: scheme.onSurface.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (onFilter != null)
+                    VodHeaderIconButton(
+                      tooltip: '筛选（类型 / 地区 / 年份 / 排序 / 显示）',
+                      icon: Icons.tune_rounded,
+                      active: filterActive,
+                      onPressed: onFilter,
+                    ),
+                  VodHeaderIconButton(
+                    tooltip: isFavoriteSite ? '取消常用' : '设为常用置顶',
+                    icon: isFavoriteSite
+                        ? Icons.star_rounded
+                        : Icons.star_border_rounded,
+                    iconColor: isFavoriteSite ? const Color(0xFFB9974F) : null,
+                    onPressed: onToggleFavoriteSite,
+                  ),
+                  if (onSearch != null)
+                    VodHeaderIconButton(
+                      tooltip: '站内搜索',
+                      icon: Icons.search_rounded,
+                      onPressed: onSearch,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        if (siteName != null && (keyword.isNotEmpty || categories.isNotEmpty))
+          SizedBox(
+            height: 32,
+            child: ListView(
+              controller: _categoryScroll,
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              children: [
+                if (keyword.isNotEmpty)
+                  _pill(
+                    context,
+                    '搜索：$keyword',
+                    selected: true,
+                    onTap: onClearKeyword,
+                    trailingIcon: Icons.close_rounded,
+                  )
+                else
+                  for (final c in categories)
+                    _pill(
+                      context,
+                      c.label,
+                      key: selectedCategoryId == c.id ? _selectedPillKey : null,
+                      selected: selectedCategoryId == c.id,
+                      onTap: () => onCategoryChanged?.call(c.id),
+                    ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _modePill(
+    BuildContext context,
+    String label,
+    bool selected,
+    bool value,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: () => onSiteModeChanged(value),
+        child: Container(
+          height: 24,
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 11),
+          decoration: BoxDecoration(
+            color: selected ? scheme.primary : Colors.transparent,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pill(
+    BuildContext context,
+    String label, {
+    Key? key,
+    required bool selected,
+    VoidCallback? onTap,
+    IconData? trailingIcon,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      key: key,
+      padding: const EdgeInsets.only(right: 6),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Container(
+            height: 28,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 11),
+            decoration: BoxDecoration(
+              color: selected ? scheme.primary : scheme.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.7),
+                width: 0.5,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? scheme.onPrimary : scheme.onSurface,
+                  ),
+                ),
+                if (trailingIcon != null) ...[
+                  const SizedBox(width: 3),
+                  Icon(
+                    trailingIcon,
+                    size: 13,
+                    color: selected ? scheme.onPrimary : scheme.onSurface,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 32dp header icon button (v0.19; MochiIconButton is 40dp).
+/// [active] shows a dot, e.g. a display filter is on.
+class VodHeaderIconButton extends StatelessWidget {
+  const VodHeaderIconButton({
+    super.key,
+    required this.icon,
+    required this.onPressed,
+    this.tooltip,
+    this.iconColor,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final VoidCallback? onPressed;
+  final String? tooltip;
+  final Color? iconColor;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final button = InkWell(
+      borderRadius: BorderRadius.circular(999),
+      onTap: onPressed,
+      child: SizedBox(
+        width: 32,
+        height: 32,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Icon(icon, size: 19, color: iconColor ?? scheme.onSurface),
+            if (active)
+              Positioned(
+                right: 5,
+                top: 5,
+                child: Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: scheme.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    return tooltip == null ? button : Tooltip(message: tooltip!, child: button);
+  }
+}
+
+/// VOD tab. When the user's TVBox source carries browsable sites
+/// (采集/远程/XPath/JS规则/探测 — everything except spider jars),
+/// this browses the current site for real: categories, paged poster
+/// grid, in-site search, detail episodes on tap. Sites load lazily —
+/// only the selected one is ever requested. Plain subscription VOD
+/// remains available via the 本地订阅 toggle.
+class VodTab extends StatefulWidget {
+  const VodTab({super.key, required this.onGoSources, this.swipeRegistrar});
+  final VoidCallback onGoSources;
+
+  /// Shell tab-swipe integration (v0.20): the shell owns the
+  /// horizontal-swipe listener for the whole body; while 点播 is
+  /// the visible tab it first offers the swipe to the handler
+  /// registered here (switch category chip), and only switches
+  /// the bottom tab when the handler declines (local mode,
+  /// searching, or already at the first/last category).
+  final void Function(bool Function(int delta)? handler)? swipeRegistrar;
+
+  @override
+  State<VodTab> createState() => _VodTabState();
+}
+
+class _VodTabState extends State<VodTab> {
+  bool _siteMode = true;
+  String? _group;
+  String? _sourceId;
+
+  // Site browsing state
+  String? _loadedSiteKey;
+  List<MacCmsCategory> _categories = [];
+  String? _categoryId;
+  List<MediaEntry> _items = [];
+  int _page = 1;
+  int _pageCount = 1;
+  bool _loadingSite = false;
+  bool _loadingMore = false;
+  String? _siteError;
+
+  /// 「X 加载失败，已切换到 Y」 after an automatic fallback; stays
+  /// until dismissed or the user picks a site manually.
+  String? _autoSwitchNotice;
+
+  /// Site the user just picked manually: its first load must not
+  /// auto-switch away (explicit choice wins; the error page offers
+  /// 换站点 instead). Auto-fallback is for a dead current site on
+  /// entry, not for overriding a deliberate pick.
+  String? _manualSiteKey;
+  String _keyword = '';
+  final _scroll = ScrollController();
+
+  /// 类型/地区/年份/排序 content filter (v0.20), shared by site
+  /// and local mode; committed from the filter sheet or cleared
+  /// from the chip row under the header.
+  VodContentFilter _contentFilter = const VodContentFilter();
+
+  /// Pages auto-loaded because the local filter left the grid
+  /// too short to scroll (capped, reset on filter/category/site
+  /// change) — otherwise a strict filter on page 1 would strand
+  /// the user with no way to reach page 2.
+  int _filterAutoLoads = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.swipeRegistrar?.call(_handleCategorySwipe);
+    _scroll.addListener(() {
+      if (_scroll.position.pixels > _scroll.position.maxScrollExtent - 600) {
+        _loadMore();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.swipeRegistrar?.call(null);
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// Offered a shell horizontal swipe (v0.20): switch to the
+  /// neighbouring category chip. Declines (false → shell switches
+  /// the bottom tab) in local mode, while searching, with no
+  /// categories, or at the first/last category — so swiping past
+  /// the last category lands on 直播， and right from 最新 lands
+  /// on 首页.
+  bool _handleCategorySwipe(int delta) {
+    if (!mounted || !_siteMode || _keyword.isNotEmpty) return false;
+    final site = context.read<AppState>().currentSite;
+    if (site == null) return false;
+    final visible = visibleSiteCategories(_categories, site.categories);
+    if (visible.isEmpty && site.categories.isEmpty) return false;
+    final ids = <String?>[null, for (final c in visible) c.id];
+    final target = swipeCategoryTarget(ids, _categoryId, delta);
+    if (target == null) return false;
+    setState(() {
+      _categoryId = target.id;
+      _loadedSiteKey = null;
+      _filterAutoLoads = 0;
+    });
+    return true;
+  }
+
+  /// Commit a content-filter change: site mode reloads page 1 so
+  /// the extend hints reach the site; local mode just re-filters.
+  void _commitContentFilter(VodContentFilter filter) {
+    if (filter == _contentFilter) return;
+    setState(() {
+      _contentFilter = filter;
+      _filterAutoLoads = 0;
+      if (_siteMode && _keyword.isEmpty) _loadedSiteKey = null;
+    });
+  }
+
+  /// Load the current site's home. On failure (home load only —
+  /// category/search failures keep their context and error page),
+  /// automatically switch to the best fallback: fresh verified-ok
+  /// sites first, else supported sites in list order, at most 3
+  /// automatic attempts total. The error page shows only when
+  /// every attempt failed. Real load results feed site health.
+  Future<void> _loadSite(AppState state, VodSite site) async {
+    if (_loadingSite) return;
+    // A content-filter reload is a deliberate interaction with
+    // this site: never auto-switch away from it (v0.20).
+    final autoFallback =
+        _keyword.isEmpty &&
+        _categoryId == null &&
+        _manualSiteKey != site.key &&
+        !_contentFilter.isActive;
+    setState(() {
+      _loadingSite = true;
+      _siteError = null;
+      _items = [];
+      _page = 1;
+      _pageCount = 1;
+    });
+    final tried = <String>{};
+    final failures = <String>[];
+    var current = site;
+    try {
+      while (true) {
+        tried.add(current.key);
+        if (mounted) setState(() => _loadedSiteKey = current.key);
+        final start = DateTime.now();
+        try {
+          final client = state.siteClient(current);
+          final cats = await client.categories().catchError(
+            (_) => <MacCmsCategory>[],
+          );
+          final page = await _fetchPage(client, 1);
+          if (!mounted) return;
+          if (autoFallback && page.items.isEmpty) {
+            // An empty home page is a dead site for browsing
+            // purposes; fall through to the fallback path.
+            throw Exception('首页无内容');
+          }
+          if (autoFallback) {
+            state.siteHealth.recordResult(
+              current,
+              ok: true,
+              latencyMs: DateTime.now().difference(start).inMilliseconds,
+            );
+          }
+          setState(() {
+            _categories = cats.isNotEmpty ? cats : page.categories;
+            _items = page.items;
+            _page = page.page;
+            _pageCount = page.pageCount;
+          });
+          return;
+        } catch (e) {
+          if (!mounted) return;
+          final reason = readableHealthReason(e);
+          failures.add('「${current.name}」$reason');
+          if (autoFallback) {
+            state.siteHealth.recordResult(current, ok: false, reason: reason);
+          }
+          final candidates = autoFallback && tried.length < 3
+              ? fallbackCandidates(
+                  state.supportedSites,
+                  excludeKeys: tried,
+                  healthOf: state.siteHealth.healthOf,
+                  now: DateTime.now(),
+                  limit: 3 - tried.length,
+                )
+              : const <VodSite>[];
+          if (candidates.isEmpty) {
+            setState(
+              () => _siteError = failures.length == 1
+                  ? '站点「${current.name}」加载失败：$reason'
+                  : '已自动尝试 ${failures.length} 个站点均加载失败：'
+                        '${failures.join('；')}',
+            );
+            return;
+          }
+          final next = candidates.first;
+          final notice = '「${current.name}」加载失败，已切换到「${next.name}」';
+          setState(() {
+            _autoSwitchNotice = notice;
+            _categories = [];
+          });
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(SnackBar(content: Text(notice)));
+          await state.selectSite(next);
+          if (!mounted) return;
+          current = next;
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _loadingSite = false);
+    }
+  }
+
+  /// One page of the current view: search, or category list with
+  /// the content filter as extend hints (v0.20). If a filtered
+  /// request comes back empty, retry once without the hints —
+  /// some sites reject filter keys/values they don't define, and
+  /// the local filter still applies to the unfiltered page. (A
+  /// genuinely empty filtered result costs one extra request.)
+  Future<MacCmsPage> _fetchPage(SiteClient client, int page) async {
+    if (_keyword.isNotEmpty) return client.search(_keyword, page: page);
+    final extend = _contentFilter.toExtend();
+    final result = await client.listFiltered(
+      typeId: _categoryId,
+      page: page,
+      filter: extend.isEmpty ? null : extend,
+    );
+    if (result.items.isEmpty && extend.isNotEmpty) {
+      return client.list(typeId: _categoryId, page: page);
+    }
+    return result;
+  }
+
+  Future<void> _loadMore() async {
+    final state = context.read<AppState>();
+    final site = state.currentSite;
+    if (site == null ||
+        _loadingMore ||
+        _loadingSite ||
+        _page >= _pageCount ||
+        !_siteMode) {
+      return;
+    }
+    setState(() => _loadingMore = true);
+    try {
+      final client = state.siteClient(site);
+      final next = await _fetchPage(client, _page + 1);
+      if (!mounted) return;
+      setState(() {
+        _items = [..._items, ...next.items];
+        _page = next.page;
+        _pageCount = next.pageCount;
+      });
+    } catch (_) {
+      // Keep what we have; user can scroll again to retry.
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  Future<void> _openSiteEntry(AppState state, MediaEntry entry) async {
+    if (entry.episodes.isNotEmpty) {
+      openPlayer(context, entry);
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Text('正在获取播放地址…'),
+          ],
+        ),
+      ),
+    );
+    try {
+      final full = await state.resolveSiteEntry(entry);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      openPlayer(context, full);
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('获取播放地址失败：${humanizeNetworkError(e)}，可换个站点')),
+      );
+    }
+  }
+
+  Future<void> _showSitePicker(AppState state) async {
+    // Recent picks + remembered scroll position (v0.21) must be
+    // loaded before the sheet's first frame so it opens already
+    // positioned (remembered spot, else at the current site).
+    await SitePickerSession.ensureLoaded();
+    // Incremental 待测 retest (v0.28): one bounded background
+    // batch per picker open chips away at the pending backlog
+    // without a full manual 梳理; verdicts land in the cache
+    // and the list re-sorts as they arrive.
+    unawaited(
+      state.siteHealth.retestPendingIncrementally(
+        state.allSites.where(state.siteSupported).toList(),
+      ),
+    );
+    if (!mounted) return;
+    final chosen = await showModalBottomSheet<VodSite>(
+      context: context,
+      isScrollControlled: true,
+      // Keep the sheet (and its title) below the status bar even
+      // when it grows to full height.
+      useSafeArea: true,
+      builder: (_) => _SitePickerSheet(state: state),
+    );
+    if (chosen != null && mounted) {
+      _manualSiteKey = chosen.key;
+      await state.selectSite(chosen);
+      setState(() {
+        _categoryId = null;
+        _keyword = '';
+        _loadedSiteKey = null;
+        _autoSwitchNotice = null;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = context.watch<AppState>();
+    final site = state.currentSite;
+    final hasSites = state.allSites.isNotEmpty;
+    if (hasSites && _siteMode && site != null && _loadedSiteKey != site.key) {
+      // Lazy: only the current site is requested, on first view.
+      // (_loadingSite guard: auto-fallback changes the current site
+      // mid-load and drives the next attempt itself.)
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_loadingSite && _loadedSiteKey != site.key) {
+          _loadSite(state, site);
+        }
+      });
+    }
+    final showSite = hasSites && _siteMode && site != null;
+    // Config whitelist (`categories`) narrows the chips; 最新 stays.
+    final visibleCategories = showSite
+        ? visibleSiteCategories(_categories, site.categories)
+        : const <MacCmsCategory>[];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        VodCompactHeader(
+          siteMode: _siteMode,
+          hasSites: hasSites,
+          onSiteModeChanged: (v) => setState(() => _siteMode = v),
+          siteName: showSite ? site.name : null,
+          supportedCount: state.supportedSites.length,
+          isFavoriteSite: showSite && state.isFavoriteSite(site),
+          onPickSite: () => _showSitePicker(state),
+          onToggleFavoriteSite: showSite
+              ? () => state.toggleFavoriteSite(site)
+              : null,
+          // Config says this site cannot search: no button at all
+          // rather than a search that always comes back empty.
+          onSearch: showSite && site.searchable
+              ? () async {
+                  final kw = await showDialog<String>(
+                    context: context,
+                    builder: (_) => _KeywordDialog(initial: _keyword),
+                  );
+                  if (kw != null && mounted) {
+                    setState(() {
+                      _keyword = kw.trim();
+                      _loadedSiteKey = null;
+                    });
+                  }
+                }
+              : null,
+          onFilter: () => _showFilterSheet(state),
+          filterActive:
+              _contentFilter.isActive ||
+              state.settings.aggregateByTitle ||
+              state.settings.hideNoPosterOrDead,
+          categories: [
+            if (visibleCategories.isNotEmpty ||
+                site?.categories.isNotEmpty == true)
+              (id: null, label: '最新'),
+            for (final c in visibleCategories) (id: c.id, label: c.name),
+          ],
+          selectedCategoryId: _categoryId,
+          onCategoryChanged: (id) => setState(() {
+            _categoryId = id;
+            _loadedSiteKey = null;
+            _filterAutoLoads = 0;
+          }),
+          keyword: _keyword,
+          onClearKeyword: () => setState(() {
+            _keyword = '';
+            _loadedSiteKey = null;
+          }),
+        ),
+        // Selected content-filter chips (v0.20): only while a
+        // filter is active, so the header keeps its v0.19 height
+        // budget in the common case. Each chip clears its own
+        // dimension; 全部清除 resets.
+        if (_contentFilter.isActive)
+          VodFilterChipsRow(
+            filter: _contentFilter,
+            onChanged: _commitContentFilter,
+          ),
+        if (_siteMode)
+          ValueListenableBuilder<SiteScreeningProgress?>(
+            valueListenable: state.screeningNotifier,
+            builder: (_, progress, _) => progress == null
+                ? const SizedBox.shrink()
+                : SizedBox(
+                    height: 28,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Row(
+                        children: [
+                          if (progress.running) ...[
+                            const SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 7),
+                          ],
+                          Expanded(
+                            child: Text(
+                              '${progress.label}'
+                              '（${progress.sourceName}）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          if (progress.running)
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                ),
+                                textStyle: const TextStyle(fontSize: 12),
+                              ),
+                              onPressed: state.cancelScreening,
+                              child: const Text('取消梳理'),
+                            )
+                          else
+                            VodHeaderIconButton(
+                              icon: Icons.close_rounded,
+                              onPressed: state.dismissScreening,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+          ),
+        if (_autoSwitchNotice != null && _siteMode)
+          SizedBox(
+            height: 28,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.swap_horiz_rounded,
+                    size: 15,
+                    color: MochiColors.teal,
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      _autoSwitchNotice!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  VodHeaderIconButton(
+                    icon: Icons.close_rounded,
+                    onPressed: () => setState(() => _autoSwitchNotice = null),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        Expanded(
+          child: hasSites && _siteMode
+              ? _buildSiteMode(context, state, site)
+              : _buildLocalMode(context, state),
+        ),
+      ],
+    );
+  }
+
+  /// Filter sheet behind the header filter icon (v0.19 entry,
+  /// v0.20 content): 类型/地区/年份/排序 as a draft applied with
+  /// 应用 (one reload, not one per chip tap), plus the v0.18
+  /// display switches （按剧名聚合 / 隐藏无封面失效）, which keep
+  /// applying immediately.
+  void _showFilterSheet(AppState state) {
+    var draft = _contentFilter;
+    final typeOptions = vodTypeOptions(
+      _siteMode ? _items : _memoScoped,
+      exclude: {if (state.currentSite != null) state.currentSite!.name},
+    );
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          final settings = state.settings;
+          return SafeArea(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  VodContentFilterEditor(
+                    filter: draft,
+                    typeOptions: typeOptions,
+                    onChanged: (f) => setSheetState(() => draft = f),
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    title: const Text('按剧名聚合'),
+                    subtitle: const Text('同名内容合并，点开选源'),
+                    value: settings.aggregateByTitle,
+                    onChanged: (v) {
+                      state.updateSettings(
+                        settings.copyWith(aggregateByTitle: v),
+                      );
+                      setSheetState(() {});
+                    },
+                  ),
+                  SwitchListTile(
+                    title: const Text('隐藏无封面/失效'),
+                    subtitle: const Text('无封面或已确认失效的内容不显示'),
+                    value: settings.hideNoPosterOrDead,
+                    onChanged: (v) {
+                      state.updateSettings(
+                        settings.copyWith(hideNoPosterOrDead: v),
+                      );
+                      setSheetState(() {});
+                    },
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                    child: Row(
+                      children: [
+                        TextButton(
+                          onPressed: draft.isActive
+                              ? () => setSheetState(
+                                  () => draft = const VodContentFilter(),
+                                )
+                              : null,
+                          child: const Text('清除筛选'),
+                        ),
+                        const Spacer(),
+                        FilledButton(
+                          onPressed: () {
+                            Navigator.of(sheetContext).pop();
+                            _commitContentFilter(draft);
+                          },
+                          child: const Text('应用筛选'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// Poster card for a (possibly aggregated) entry; aggregated
+  /// cards open a 选源 sheet (best source first), single cards keep
+  /// the existing navigation.
+  Widget _aggregatedCard(
+    BuildContext context,
+    AppState state,
+    AggregatedEntry agg, {
+    required Future<void> Function(MediaEntry entry) open,
+  }) {
+    return PosterCard(
+      entry: agg.cardEntry,
+      onTap: () async {
+        if (!agg.isAggregated) {
+          await open(agg.representative);
+          return;
+        }
+        final chosen = await showModalBottomSheet<MediaEntry>(
+          context: context,
+          builder: (sheetContext) => SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+                  child: Text(
+                    '${agg.representative.title} · ${agg.sourceCount} 个源',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w900,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (var i = 0; i < agg.entries.length; i++)
+                        ListTile(
+                          leading: Icon(
+                            i == 0
+                                ? Icons.star_rounded
+                                : Icons.play_circle_outline_rounded,
+                            color: i == 0 ? MochiColors.coral : null,
+                          ),
+                          title: Text(
+                            agg.entries[i].siteKey.isNotEmpty
+                                ? state.allSites
+                                          .where(
+                                            (s) =>
+                                                s.key == agg.entries[i].siteKey,
+                                          )
+                                          .firstOrNull
+                                          ?.name ??
+                                      state.sourceName(agg.entries[i].sourceId)
+                                : state.sourceName(agg.entries[i].sourceId),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            [
+                              agg.entries[i].group,
+                              if (agg.entries[i].episodes.length > 1)
+                                '${agg.entries[i].episodes.length} 集',
+                              if (i == 0) '推荐源',
+                            ].join(' · '),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          onTap: () =>
+                              Navigator.of(sheetContext).pop(agg.entries[i]),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (chosen != null && mounted) await open(chosen);
+      },
+    );
+  }
+
+  Widget _buildSiteMode(BuildContext context, AppState state, VodSite? site) {
+    if (site == null) {
+      // Sites exist but none is browsable yet (all jar/unknown):
+      // the picker is where 尝试探测 lives, so offer it directly.
+      return MochiEmpty(
+        message: state.allSites.isEmpty
+            ? '你的源里还没有点播站点\n添加一个带站点的订阅源吧'
+            : '你的源里暂时没有可直接浏览的站点\n'
+                  '（可在站点列表查看，或到设置里开启 jar/JS 支持）',
+        action: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (state.allSites.isNotEmpty) ...[
+              MochiButton(
+                label: '选择站点',
+                icon: Icons.dns_rounded,
+                onPressed: () => _showSitePicker(state),
+              ),
+              const SizedBox(width: 10),
+            ],
+            MochiButton(
+              label: '去添加订阅源',
+              icon: Icons.add_rounded,
+              onPressed: widget.onGoSources,
+            ),
+          ],
+        ),
+      );
+    }
+    // Site row + category chips live in VodCompactHeader (v0.19);
+    // only the grid remains here.
+    return _siteBody(context, state, site);
+  }
+
+  Widget _siteBody(BuildContext context, AppState state, VodSite site) {
+    if (_loadingSite && _items.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_siteError != null && _items.isEmpty) {
+      return MochiEmpty(
+        message: '$_siteError\n换个站点试试',
+        action: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            MochiButton(
+              label: '重试',
+              icon: Icons.refresh_rounded,
+              onPressed: () => _loadSite(state, site),
+            ),
+            const SizedBox(width: 10),
+            MochiButton(
+              label: '换站点',
+              icon: Icons.swap_horiz_rounded,
+              onPressed: () => _showSitePicker(state),
+            ),
+          ],
+        ),
+      );
+    }
+    // v0.20 content filter (local half), then v0.18 hide
+    // no-poster/dead + optional aggregate by title.
+    final cards = state.displayEntries(
+      applyVodContentFilter(
+        _items.where((e) => !state.isHiddenNoPosterOrDead(e)).toList(),
+        _contentFilter,
+      ),
+    );
+    // A strict filter can leave page 1 too short to scroll, so
+    // pull further pages automatically (capped) until the grid
+    // fills or the site runs out.
+    if (_contentFilter.isActive &&
+        cards.length < 9 &&
+        _page < _pageCount &&
+        !_loadingMore &&
+        !_loadingSite &&
+        _filterAutoLoads < 5) {
+      _filterAutoLoads++;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _loadMore();
+      });
+    }
+    if (cards.isEmpty) {
+      if (_contentFilter.isActive && _items.isNotEmpty) {
+        return MochiEmpty(
+          message: '当前筛选下没有内容\n放宽或清除筛选试试',
+          action: MochiButton(
+            label: '清除筛选',
+            icon: Icons.filter_alt_off_rounded,
+            onPressed: () => _commitContentFilter(const VodContentFilter()),
+          ),
+        );
+      }
+      return const MochiEmpty(message: '这个站点暂时没有内容\n换个分类或站点看看');
+    }
+    return GridView.builder(
+      controller: _scroll,
+      scrollCacheExtent: ScrollCacheExtent.pixels(
+        PerfProfileService.instance.current.listCacheExtent,
+      ),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 96),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        mainAxisSpacing: 8,
+        crossAxisSpacing: 8,
+        childAspectRatio: posterCardAspectRatio,
+      ),
+      itemCount: cards.length + (_loadingMore ? 1 : 0),
+      itemBuilder: (context, i) {
+        if (i >= cards.length) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return _aggregatedCard(
+          context,
+          state,
+          cards[i],
+          open: (entry) => _openSiteEntry(state, entry),
+        );
+      },
+    );
+  }
+
+  List<MediaEntry>? _memoSource;
+  String? _memoGroup;
+  List<MediaEntry> _memoScoped = const [];
+  List<String> _memoGroups = const [];
+  List<MediaEntry> _memoItems = const [];
+
+  Widget _buildLocalMode(BuildContext context, AppState state) {
+    final sourceEntries = state.entriesOfSource(_sourceId);
+    if (!identical(sourceEntries, _memoSource)) {
+      _memoSource = sourceEntries;
+      _memoScoped = sourceEntries.where((e) => !e.isLive).toList();
+      _memoGroups = _memoScoped.map((e) => e.group).toSet().toList()..sort();
+      _memoGroup = null;
+      _memoItems = _memoScoped;
+    }
+    if (_group != _memoGroup) {
+      _memoGroup = _group;
+      _memoItems = _group == null
+          ? _memoScoped
+          : _memoScoped.where((e) => e.group == _group).toList();
+    }
+    final scoped = _memoScoped;
+    final groups = _memoGroups;
+    final items = _memoItems;
+    // v0.20 content filter applies to local subscriptions too
+    // (local-only here; there is no site to send hints to).
+    final cards = state.displayEntries(
+      applyVodContentFilter(items, _contentFilter),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Count + display-filter icon on one 32dp row (v0.19).
+        SizedBox(
+          height: 32,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '${scoped.length} 部内容 · ${groups.length} 个分组',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurface
+                          .withValues(alpha: 0.75),
+                    ),
+                  ),
+                ),
+                VodHeaderIconButton(
+                  tooltip: '筛选（类型 / 地区 / 年份 / 排序 / 显示）',
+                  icon: Icons.tune_rounded,
+                  active:
+                      _contentFilter.isActive ||
+                      state.settings.aggregateByTitle ||
+                      state.settings.hideNoPosterOrDead,
+                  onPressed: () => _showFilterSheet(state),
+                ),
+              ],
+            ),
+          ),
+        ),
+        SizedBox(
+          height: 32,
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+            children: [
+              _chip(
+                '全部源',
+                _sourceId == null,
+                () => setState(() {
+                  _sourceId = null;
+                  _group = null;
+                }),
+              ),
+              for (final src in state.sources)
+                _chip(
+                  src.name,
+                  _sourceId == src.id,
+                  () => setState(() {
+                    _sourceId = src.id;
+                    _group = null;
+                  }),
+                ),
+            ],
+          ),
+        ),
+        if (groups.isNotEmpty)
+          SizedBox(
+            height: 32,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              children: [
+                _chip(
+                  '全部',
+                  _group == null,
+                  () => setState(() => _group = null),
+                ),
+                for (final g in groups)
+                  _chip(g, _group == g, () => setState(() => _group = g)),
+              ],
+            ),
+          ),
+        Expanded(
+          child: cards.isEmpty
+              ? _contentFilter.isActive && items.isNotEmpty
+                    ? MochiEmpty(
+                        message: '当前筛选下没有内容\n放宽或清除筛选试试',
+                        action: MochiButton(
+                          label: '清除筛选',
+                          icon: Icons.filter_alt_off_rounded,
+                          onPressed: () =>
+                              _commitContentFilter(const VodContentFilter()),
+                        ),
+                      )
+                    : MochiEmpty(
+                        message: '还没有点播内容\n添加一个订阅源吧',
+                        action: MochiButton(
+                          label: '去添加订阅源',
+                          icon: Icons.add_rounded,
+                          onPressed: widget.onGoSources,
+                        ),
+                      )
+              : GridView.builder(
+                  scrollCacheExtent: ScrollCacheExtent.pixels(
+                    PerfProfileService.instance.current.listCacheExtent,
+                  ),
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 96),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 3,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
+                    childAspectRatio: posterCardAspectRatio,
+                  ),
+                  itemCount: cards.length,
+                  itemBuilder: (context, i) => _aggregatedCard(
+                    context,
+                    state,
+                    cards[i],
+                    open: (entry) async => openPlayer(context, entry),
+                  ),
+                ),
+        ),
+      ],
+    );
+  }
+
+  /// Compact 28dp pill (v0.19; ChoiceChip was ~40dp tall).
+  Widget _chip(String label, bool selected, VoidCallback onTap) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Container(
+            height: 28,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 11),
+            decoration: BoxDecoration(
+              color: selected ? scheme.primary : scheme.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.7),
+                width: 0.5,
+              ),
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: selected ? scheme.onPrimary : scheme.onSurface,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _KeywordDialog extends StatefulWidget {
+  const _KeywordDialog({required this.initial});
+  final String initial;
+  @override
+  State<_KeywordDialog> createState() => _KeywordDialogState();
+}
+
+class _KeywordDialogState extends State<_KeywordDialog> {
+  late final _ctrl = TextEditingController(text: widget.initial);
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('站内搜索'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        decoration: const InputDecoration(hintText: '输入片名关键词'),
+        onSubmitted: (v) => Navigator.of(context).pop(v),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          child: const Text('搜索'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Site-picker row extents (v0.20): the name gets the full row
+/// width (kind/health chips moved under it) and may wrap to two
+/// lines, so names like 「优质资源｜高清…」 are no longer cut to
+/// 「优质资源｜...」 by the chips beside them. Two fixed tiers
+/// chosen by a cheap width estimate keep the 1414-site list on
+/// SliverVariedExtentList: extents are known without laying out
+/// off-screen rows, so scrolling stays virtualized and the
+/// scrollbar/jump math stays exact.
+const double siteRowExtentOneLine = 76;
+const double siteRowExtentTwoLines = 96;
+const double siteRowExtentThreeLines = 116;
+
+/// Estimated rendered width of [text] at [fontSize], in logical
+/// pixels. CJK/fullwidth/emoji runes count a full em, ASCII about
+/// half; a 12% safety factor covers bold weights so the estimate
+/// errs toward the taller tier (a too-short extent would overflow
+/// the row, a too-tall one only leaves a little whitespace).
+double estimateSiteNameWidth(String text, double fontSize) {
+  var ems = 0.0;
+  for (final rune in text.runes) {
+    ems += switch (rune) {
+      0x20 => 0.3, // space
+      >= 0x1100 => 1.0, // CJK, fullwidth, emoji, Hangul, kana…
+      >= 0x41 && <= 0x5a => 0.68, // A-Z
+      >= 0x30 && <= 0x39 => 0.58, // 0-9
+      >= 0x61 && <= 0x7a => 0.56, // a-z
+      _ => 0.42, // ASCII punctuation, |, ·, -, …
+    };
+  }
+  return ems * fontSize * 1.12;
+}
+
+/// Row extent for [site] in a list [crossWidth] wide.
+/// [trailingReserve] is the width the row's trailing buttons take
+/// (star, plus current-check / 恢复 / 尝试探测 when present).
+double siteRowExtent(
+  VodSite site, {
+  required double crossWidth,
+  required double textScale,
+  double trailingReserve = 44,
+}) {
+  final scale = textScale.clamp(0.85, 1.6);
+  // Padding 16×2 + leading icon 24 + gap 12.
+  final nameWidth = crossWidth - 68 - trailingReserve;
+  // Up to three name lines (v0.28): very long site names were
+  // still ellipsised at two; the long-press detail remains the
+  // full-name fallback for anything longer.
+  final estimated = estimateSiteNameWidth(site.name, 15 * scale);
+  final base = nameWidth <= 0 || estimated > nameWidth * 2
+      ? siteRowExtentThreeLines
+      : estimated > nameWidth
+      ? siteRowExtentTwoLines
+      : siteRowExtentOneLine;
+  // Text parts scale with the system font size; padding/gaps don't.
+  return 21 + (base - 21) * scale;
+}
+
+/// Interface host for the long-press detail: domain only, never
+/// the full URL (paths/queries can carry tokens). Falls back
+/// probedApi → api → ext (URL or JSON url/host fields) → jarUrl;
+/// '—' when the config declares no http(s) endpoint (pure jar
+/// class names, inline rules).
+String siteHostLabel(VodSite site) {
+  String? hostOf(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return null;
+    }
+    return uri.host.isEmpty ? null : uri.host;
+  }
+
+  for (final candidate in [site.probedApi, site.api, site.ext, site.jarUrl]) {
+    final host = hostOf(candidate);
+    if (host != null) return host;
+  }
+  final extJson = site.extJson;
+  if (extJson != null) {
+    for (final key in const [
+      'url',
+      'host',
+      'api',
+      'siteUrl',
+      'site',
+      'domain',
+      'baseUrl',
+      'homeUrl',
+    ]) {
+      final value = extJson[key]?.toString() ?? '';
+      final host = hostOf(value);
+      if (host != null) return host;
+      // Bare domain without scheme, e.g. "host": "example.com".
+      if (value.contains('.') && !value.contains(' ') && !value.contains('/')) {
+        return value;
+      }
+    }
+  }
+  return '—';
+}
+
+/// Health line for the long-press detail: verdict + latency /
+/// stage / reason / check time, in words (the row chip is terse).
+String siteHealthDetailLabel(SiteHealth health, {required bool fresh}) {
+  if (health.isChecking) {
+    final stage = health.stage;
+    return stage == null ? '检测中' : '检测中（${stage.label}）';
+  }
+  if (!fresh) return '待测（尚未检测）';
+  final parts = <String>[health.effectiveLevel.label];
+  if (health.latencyMs != null) parts.add('${health.latencyMs}ms');
+  if (health.stage != null &&
+      health.effectiveLevel == SiteHealthLevel.noResource) {
+    parts.add('卡在${health.stage!.label}');
+  }
+  final reason = health.reason?.trim() ?? '';
+  if (reason.isNotEmpty) parts.add(reason);
+  final at = health.checkedAt;
+  if (at != null) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    parts.add(
+      '${two(at.month)}/${two(at.day)} ${two(at.hour)}:${two(at.minute)} 检测',
+    );
+  }
+  return parts.join(' · ');
+}
+
+/// 「最近使用」 cap in the picker (v0.21): enough to cover the
+/// handful of sites a user actually rotates between, small
+/// enough that the pinned section never pushes 全部站点 far.
+const int sitePickerRecentMax = 8;
+
+/// Fixed header extents in the picker list (v0.21), so the
+/// scroll-offset math for locating the current site in a
+/// 1339-site virtualized list is exact: label headers
+/// （最近使用 / 全部站点） and the foldable section headers
+/// （已屏蔽 / 不可用， title + subtitle) never size to content.
+const double sitePickerLabelHeaderExtent = 40;
+const double sitePickerSectionHeaderExtent = 56;
+
+/// Move [key] to the front of the recent-pick list (v0.21):
+/// most-recent first, de-duplicated, capped at [max]. Pure.
+List<String> pushRecentSiteKey(
+  List<String> existing,
+  String key, {
+  int max = sitePickerRecentMax,
+}) {
+  if (key.isEmpty || max <= 0) return List.of(existing);
+  return [
+    key,
+    for (final k in existing)
+      if (k != key) k,
+  ].take(max).toList();
+}
+
+/// Recent picks that are still browsable (v0.21): [recentKeys]
+/// order (most-recent first), restricted to [available] — a
+/// pick that has since been shielded / turned unavailable drops
+/// out of the pinned section (it stays reachable in its own
+/// section). Sites also remain in the main list; favorites
+/// ordering there is untouched. Pure.
+List<VodSite> recentSitesForPicker(
+  List<VodSite> available,
+  List<String> recentKeys,
+) {
+  if (recentKeys.isEmpty || available.isEmpty) return const [];
+  final wanted = recentKeys.toSet();
+  final byKey = <String, VodSite>{
+    for (final site in available)
+      if (wanted.contains(site.key)) site.key: site,
+  };
+  final seen = <String>{};
+  return [
+    for (final key in recentKeys)
+      if (byKey[key] != null && seen.add(key)) byKey[key]!,
+  ];
+}
+
+/// Exact scroll offset of [key]'s row top in the picker list
+/// (v0.21), or null when the site is not in a currently shown
+/// section (absent, or inside a collapsed 已屏蔽 / 不可用 fold —
+/// the caller expands the fold and retries). Layout order must
+/// match the sheet: [recents] label + rows + 全部站点 label
+/// (only when [recents] is non-empty), available rows, shielded
+/// header + rows, unavailable header + rows. Row extents come
+/// from [extentOf] (the two VariedExtent tiers), so locating a
+/// site deep in a 1339-site list needs no layout of off-screen
+/// rows. A site in [recents] resolves to that pinned copy.
+double? sitePickerOffsetForSite({
+  required List<VodSite> recents,
+  required SitePickerGroups groups,
+  required String key,
+  required bool shieldedExpanded,
+  required bool unavailableExpanded,
+  required double Function(VodSite site, bool shielded) extentOf,
+}) {
+  var offset = 0.0;
+  double? scan(List<VodSite> sites, {bool shielded = false}) {
+    for (final site in sites) {
+      if (site.key == key) return offset;
+      offset += extentOf(site, shielded);
+    }
+    return null;
+  }
+
+  if (recents.isNotEmpty) {
+    offset += sitePickerLabelHeaderExtent; // 最近使用
+    final hit = scan(recents);
+    if (hit != null) return hit;
+    offset += sitePickerLabelHeaderExtent; // 全部站点
+  }
+  final hit = scan(groups.available);
+  if (hit != null) return hit;
+  if (groups.shielded.isNotEmpty) {
+    offset += sitePickerSectionHeaderExtent;
+    if (shieldedExpanded) {
+      final hit = scan(groups.shielded, shielded: true);
+      if (hit != null) return hit;
+    }
+  }
+  if (groups.unavailable.isNotEmpty) {
+    offset += sitePickerSectionHeaderExtent;
+    if (unavailableExpanded) return scan(groups.unavailable);
+  }
+  return null;
+}
+
+/// Picker session memory (v0.21): recent picks + last scroll
+/// position, kept in memory for the session and persisted
+/// directly in SharedPreferences (no settings field). The
+/// remembered
+/// offset is tagged with the current-site key at save time: it
+/// is restored on reopen only while the current site is still
+/// that site; once the current site changes elsewhere
+/// (auto-fallback, another pick path) the stale position is
+/// dropped and the picker locates the new current site instead.
+class SitePickerSession {
+  static List<String> recentKeys = [];
+  static double? scrollOffset;
+  static String? scrollCurrentKey;
+  static bool shieldedExpanded = false;
+  static bool unavailableExpanded = false;
+
+  static bool _loaded = false;
+  static Future<void>? _loading;
+
+  static const _recentKeysPref = 'site_picker_recent_keys_v1';
+  static const _scrollOffsetPref = 'site_picker_scroll_offset_v1';
+  static const _scrollCurrentKeyPref = 'site_picker_scroll_current_key_v1';
+  static const _shieldedExpandedPref = 'site_picker_shielded_expanded_v1';
+  static const _unavailableExpandedPref = 'site_picker_unavailable_expanded_v1';
+
+  /// Load persisted state once per process. Awaited before the
+  /// sheet opens so the initial scroll position (remembered
+  /// offset, else current-site locate) and the 最近使用 section
+  /// are right on the first frame, with no layout shift after.
+  static Future<void> ensureLoaded() {
+    if (_loaded) return Future.value();
+    return _loading ??= () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        recentKeys = prefs.getStringList(_recentKeysPref) ?? [];
+        scrollOffset = prefs.getDouble(_scrollOffsetPref);
+        scrollCurrentKey = prefs.getString(_scrollCurrentKeyPref);
+        shieldedExpanded = prefs.getBool(_shieldedExpandedPref) ?? false;
+        unavailableExpanded = prefs.getBool(_unavailableExpandedPref) ?? false;
+      } catch (_) {
+        // No prefs: session memory only, defaults above stand.
+      }
+      _loaded = true;
+    }();
+  }
+
+  static void recordPick(String key) {
+    recentKeys = pushRecentSiteKey(recentKeys, key);
+    unawaited(
+      _persist((prefs) async {
+        await prefs.setStringList(_recentKeysPref, recentKeys);
+      }),
+    );
+  }
+
+  static void rememberScroll({
+    required double offset,
+    required String? currentKey,
+    required bool shieldedExpanded,
+    required bool unavailableExpanded,
+  }) {
+    scrollOffset = offset;
+    scrollCurrentKey = currentKey;
+    SitePickerSession.shieldedExpanded = shieldedExpanded;
+    SitePickerSession.unavailableExpanded = unavailableExpanded;
+    unawaited(
+      _persist((prefs) async {
+        await prefs.setDouble(_scrollOffsetPref, offset);
+        if (currentKey == null) {
+          await prefs.remove(_scrollCurrentKeyPref);
+        } else {
+          await prefs.setString(_scrollCurrentKeyPref, currentKey);
+        }
+        await prefs.setBool(_shieldedExpandedPref, shieldedExpanded);
+        await prefs.setBool(_unavailableExpandedPref, unavailableExpanded);
+      }),
+    );
+  }
+
+  static Future<void> _persist(
+    Future<void> Function(SharedPreferences prefs) write,
+  ) async {
+    try {
+      await write(await SharedPreferences.getInstance());
+    } catch (_) {
+      // Session memory above still holds.
+    }
+  }
+
+  @visibleForTesting
+  static void resetForTest() {
+    recentKeys = [];
+    scrollOffset = null;
+    scrollCurrentKey = null;
+    shieldedExpanded = false;
+    unavailableExpanded = false;
+    _loaded = false;
+    _loading = null;
+  }
+}
+
+/// Searchable site picker (v0.13, v0.15 health/shielding):
+/// favorites > verified-ok (latency) > 待测 > failed; locked jar
+/// sites are tappable and unlock in place (confirm = enable +
+/// approve + select, no settings detour); with 自动屏蔽不可用 on,
+/// locked jar/JS and confirmed-dead sites fold into 「已屏蔽」
+/// (view/restore/unlock there) and leave the available count.
+/// v0.16: opening/scrolling the picker never probes — verdicts
+/// from the last manual 梳理 persist and simply render. Probing
+/// happens only from 重新梳理 / 测速 taps. Two-tier row extents
+/// (name wraps to two lines, chips below it) + slivers keep
+/// large lists scrollable; long-press a row for full name /
+/// type / interface domain / health. Search is debounced and auto-expands
+/// folded sections so hits stay visible.
+/// v0.21: opens positioned — at the remembered scroll spot
+/// while the current site is unchanged, otherwise auto-located
+/// at the current site (highlighted, exact offset math over the
+/// two extent tiers); 「最近使用」 picks pin above 全部站点 and
+/// 「定位当前」 jumps back to the current row any time.
+class _SitePickerSheet extends StatefulWidget {
+  const _SitePickerSheet({required this.state});
+  final AppState state;
+  @override
+  State<_SitePickerSheet> createState() => _SitePickerSheetState();
+}
+
+class _SitePickerSheetState extends State<_SitePickerSheet> {
+  String _query = '';
+  Timer? _debounce;
+
+  /// Null = auto: expanded while searching, collapsed otherwise.
+  bool? _unavailableExpanded;
+  bool? _shieldedExpanded;
+  final Set<String> _probingKeys = {};
+  bool _onlyPlayable = false;
+  bool _speedTesting = false;
+
+  // v0.21 positioning: created in didChangeDependencies with an
+  // estimated initial offset (remembered position when it is
+  // still tagged with the current site, else the current site's
+  // row), then corrected exactly after the first frame once the
+  // list's real cross width is known. [_restoreRemembered]
+  // picks which of the two the correction applies.
+  ScrollController? _listScroll;
+
+  /// Last known list offset, tracked by listener: by dispose
+  /// time the Scrollable has already unmounted and the
+  /// controller has no clients left to read.
+  double _lastOffset = 0;
+  final GlobalKey _listKey = GlobalKey();
+  bool _setupDone = false;
+  bool _restoreRemembered = false;
+  bool _userDragged = false;
+
+  /// Site picked in this sheet (becomes current after pop):
+  /// tags the remembered scroll position on dispose.
+  String? _pickedKey;
+
+  // Grouping memo: regroup only when inputs actually change.
+  List<VodSite>? _memoAll;
+  List<String>? _memoFavs;
+  String? _memoQuery;
+  bool _memoJarEnabled = false;
+  bool _memoAutoHide = true;
+  bool _memoOnlyPlayable = false;
+  int _memoHealthVersion = -1;
+  SitePickerGroups _memoGroups = (
+    available: const <VodSite>[],
+    unavailable: const <VodSite>[],
+    shielded: const <VodSite>[],
+  );
+
+  /// Groups + recents as the sheet currently shows them
+  /// (recents pinned only outside search). Shared by the
+  /// positioning math so it always matches the built slivers.
+  (SitePickerGroups, List<VodSite>) _groupsAndRecents() {
+    final groups = _memoGroups;
+    final recents = _query.isEmpty
+        ? recentSitesForPicker(groups.available, SitePickerSession.recentKeys)
+        : const <VodSite>[];
+    return (groups, recents);
+  }
+
+  double? _offsetForKey(
+    String key, {
+    required double crossWidth,
+    required bool shieldedExpanded,
+    required bool unavailableExpanded,
+  }) {
+    final (groups, recents) = _groupsAndRecents();
+    return sitePickerOffsetForSite(
+      recents: recents,
+      groups: groups,
+      key: key,
+      shieldedExpanded: shieldedExpanded,
+      unavailableExpanded: unavailableExpanded,
+      extentOf: (site, shielded) =>
+          _rowExtent(site, crossWidth, shielded: shielded),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_setupDone) return;
+    _setupDone = true;
+    final state = widget.state;
+    final settings = state.settings;
+    // Group once up front (the build memo regroups identically)
+    // so the initial offset and fold states are decided before
+    // the first frame.
+    _memoAll = state.allSites;
+    _memoFavs = settings.favoriteSiteKeys;
+    _memoQuery = _query;
+    _memoJarEnabled = settings.spiderJarEnabled;
+    _memoAutoHide = settings.autoHideUnavailableSites;
+    _memoOnlyPlayable = _onlyPlayable;
+    _memoHealthVersion = state.siteHealth.version;
+    _memoGroups = groupSitesForPicker(
+      state.allSites,
+      favoriteKeys: settings.favoriteSiteKeys.toSet(),
+      query: _query,
+      jarEnabled: settings.spiderJarEnabled,
+      healthOf: state.siteHealth.healthOf,
+      onlyPlayable: _onlyPlayable,
+      autoHideUnavailable: settings.autoHideUnavailableSites,
+      lockedKeys: state.lockedSiteKeys,
+    );
+    final currentKey = state.currentSite?.key;
+    final remembered = SitePickerSession.scrollOffset;
+    _restoreRemembered =
+        remembered != null && SitePickerSession.scrollCurrentKey == currentKey;
+    if (_restoreRemembered) {
+      // Reopen where browsing left off, folds as they were.
+      _shieldedExpanded = SitePickerSession.shieldedExpanded;
+      _unavailableExpanded = SitePickerSession.unavailableExpanded;
+    } else if (currentKey != null) {
+      // First open (or current changed since): locate the
+      // current site, expanding its fold when it lives in one.
+      if (_memoGroups.shielded.any((s) => s.key == currentKey)) {
+        _shieldedExpanded = true;
+      }
+      if (_memoGroups.unavailable.any((s) => s.key == currentKey)) {
+        _unavailableExpanded = true;
+      }
+    }
+    final estimatedWidth = MediaQuery.sizeOf(context).width;
+    final initial = _restoreRemembered
+        ? remembered!
+        : currentKey == null
+        ? 0.0
+        : (_offsetForKey(
+                currentKey,
+                crossWidth: estimatedWidth,
+                shieldedExpanded: _shieldedExpanded ?? false,
+                unavailableExpanded: _unavailableExpanded ?? false,
+              ) ??
+              0.0);
+    _lastOffset = initial;
+    _listScroll = ScrollController(initialScrollOffset: initial)
+      ..addListener(() {
+        final controller = _listScroll;
+        if (controller != null && controller.hasClients) {
+          _lastOffset = controller.position.pixels;
+        }
+      });
+    // Exact correction after first layout: the estimate uses the
+    // screen width, the sheet may be narrower (wide screens),
+    // which flips some rows between the two extent tiers.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _userDragged) return;
+      final controller = _listScroll;
+      if (controller == null || !controller.hasClients) return;
+      final position = controller.position;
+      if (_restoreRemembered) {
+        controller.jumpTo(remembered!.clamp(0.0, position.maxScrollExtent));
+        return;
+      }
+      final key = widget.state.currentSite?.key;
+      if (key == null) return;
+      final width =
+          (_listKey.currentContext?.findRenderObject() as RenderBox?)
+              ?.size
+              .width ??
+          estimatedWidth;
+      final target = _offsetForKey(
+        key,
+        crossWidth: width,
+        shieldedExpanded: _shieldedExpanded ?? false,
+        unavailableExpanded: _unavailableExpanded ?? false,
+      );
+      if (target == null) return;
+      controller.jumpTo(_withContext(target, position));
+    });
+  }
+
+  /// Pull a row-top offset up a little so the located row sits
+  /// below the top edge with a row or two of context above it;
+  /// clamped to the scrollable range.
+  double _withContext(double rowTop, ScrollPosition position) {
+    final inset = (position.viewportDimension * 0.2).clamp(0.0, 120.0);
+    return (rowTop - inset).clamp(0.0, position.maxScrollExtent);
+  }
+
+  /// 「定位当前」 (v0.21): scroll to the current site's row
+  /// (pinned 最近使用 copy when present), expanding its fold
+  /// first when needed. Far targets jump — animating across a
+  /// thousand virtualized rows only janks; near ones glide.
+  void _locateCurrent() {
+    final key = widget.state.currentSite?.key;
+    final controller = _listScroll;
+    if (key == null || controller == null || !controller.hasClients) {
+      return;
+    }
+    var shieldedExpanded = _shieldedExpanded ?? _query.isNotEmpty;
+    var unavailableExpanded = _unavailableExpanded ?? _query.isNotEmpty;
+    if (_memoGroups.shielded.any((s) => s.key == key) && !shieldedExpanded) {
+      setState(() => _shieldedExpanded = true);
+      shieldedExpanded = true;
+    }
+    if (_memoGroups.unavailable.any((s) => s.key == key) &&
+        !unavailableExpanded) {
+      setState(() => _unavailableExpanded = true);
+      unavailableExpanded = true;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !controller.hasClients) return;
+      final width =
+          (_listKey.currentContext?.findRenderObject() as RenderBox?)
+              ?.size
+              .width ??
+          MediaQuery.sizeOf(context).width;
+      final target = _offsetForKey(
+        key,
+        crossWidth: width,
+        shieldedExpanded: shieldedExpanded,
+        unavailableExpanded: unavailableExpanded,
+      );
+      if (target == null) return;
+      final position = controller.position;
+      final destination = _withContext(target, position);
+      if ((destination - position.pixels).abs() >
+          position.viewportDimension * 2) {
+        controller.jumpTo(destination);
+      } else {
+        controller.animateTo(
+          destination,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    final controller = _listScroll;
+    if (controller != null) {
+      SitePickerSession.rememberScroll(
+        offset: _lastOffset,
+        currentKey: _pickedKey ?? widget.state.currentSite?.key,
+        shieldedExpanded: _shieldedExpanded ?? false,
+        unavailableExpanded: _unavailableExpanded ?? false,
+      );
+    }
+    controller?.dispose();
+    super.dispose();
+  }
+
+  /// 尝试探测采集接口 behind an unavailable site (pre-v0.15 flow).
+  Future<void> _probeCollect(VodSite site) async {
+    if (_probingKeys.contains(site.key)) return;
+    setState(() => _probingKeys.add(site.key));
+    String message;
+    try {
+      message = await widget.state.probeSite(site);
+    } catch (e) {
+      message = '探测失败：$e';
+    }
+    if (!mounted) return;
+    setState(() {
+      _probingKeys.remove(site.key);
+      _memoAll = null; // site may have moved into available
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  /// Restore a shielded no-resource site (v0.16): the restore
+  /// persists across restarts and does not probe by itself; the
+  /// site shows as 待测 until the next manual 梳理 re-evaluates it.
+  void _restore(VodSite site) {
+    widget.state.siteHealth.restore(site);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('已恢复「${site.name}」，下次手动梳理时重新评估')));
+  }
+
+  /// Batch check of the currently listed available sites
+  /// (manual tap only, capped).
+  /// Two depths: 快速测速 only proves the home list has entries
+  /// (hasContent), 深度验证 walks the sampled full chain to a
+  /// probed stream (playable / noResource).
+  Future<void> _speedTest(
+    List<VodSite> available, {
+    required SiteCheckDepth depth,
+  }) async {
+    if (_speedTesting) return;
+    final state = widget.state;
+    final cap = depth == SiteCheckDepth.deep ? 60 : 120;
+    final targets = available.where(state.siteSupported).take(cap).toList();
+    if (targets.isEmpty) return;
+    setState(() => _speedTesting = true);
+    // Measure into the current environment bucket with the
+    // settings concurrency/timeout (v0.18).
+    await state.refreshNetworkEnvironment();
+    await state.siteHealth.checkAll(
+      targets,
+      force: true,
+      depth: depth,
+      concurrencyOverride: state.screeningConcurrency,
+      timeoutOverride: state.screeningTimeout,
+    );
+    if (!mounted) return;
+    setState(() => _speedTesting = false);
+    var playable = 0, hasContent = 0, removed = 0, pending = 0;
+    for (final s in targets) {
+      switch (state.siteHealth.healthOf(s).effectiveLevel) {
+        case SiteHealthLevel.playable:
+          playable++;
+        case SiteHealthLevel.hasContent:
+          hasContent++;
+        case SiteHealthLevel.noResource:
+          removed++;
+        case SiteHealthLevel.pending:
+          pending++;
+      }
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            '${depth == SiteCheckDepth.deep ? '深度验证' : '快速测速'}完成：'
+            '能播 $playable · 有资源未验播 $hasContent · '
+            '无资源 $removed · 待测 $pending（共测 ${targets.length} 个'
+            '${available.length > targets.length ? '，列表前 ${targets.length} 个' : ''}）',
+          ),
+        ),
+      );
+  }
+
+  Widget _chip(String label, Color color) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+    decoration: BoxDecoration(
+      color: color.withValues(alpha: 0.16),
+      borderRadius: BorderRadius.circular(999),
+    ),
+    child: Text(
+      label,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 10.5,
+        fontWeight: FontWeight.w800,
+        color: color,
+      ),
+    ),
+  );
+
+  Widget? _healthChip(VodSite site) {
+    final state = widget.state;
+    if (!state.siteSupported(site)) return null;
+    final health = state.siteHealth.healthOf(site);
+    final fresh = health.isFresh(DateTime.now(), state.siteHealth.ttl);
+    if (health.isChecking) {
+      final stage = health.stage;
+      return _chip(stage == null ? '检测中' : '检测中·${stage.label}', Colors.grey);
+    }
+    if (!fresh) return _chip('待测', Colors.grey);
+    return switch (health.effectiveLevel) {
+      SiteHealthLevel.playable => _chip(
+        // 成功率 shown once there are enough samples to mean
+        // something (v0.28); latency alone hid flaky sites.
+        health.sampleCount >= 3
+            ? '能播 ${health.latencyMs ?? 0}ms · 成功率${(health.successRate! * 100).round()}%'
+            : '能播 ${health.latencyMs ?? 0}ms',
+        MochiColors.teal,
+      ),
+      SiteHealthLevel.hasContent => _chip('有资源', MochiColors.teal),
+      SiteHealthLevel.pending => _chip('待测', Colors.grey),
+      SiteHealthLevel.noResource => _chip('无资源', Colors.redAccent),
+    };
+  }
+
+  String _subtitle(VodSite site, {required bool shielded}) {
+    final state = widget.state;
+    final health = state.siteHealth.healthOf(site);
+    final fresh = health.isFresh(DateTime.now(), state.siteHealth.ttl);
+    if (fresh && health.isNoResource) {
+      final stage = health.stage;
+      return '${shielded ? '已屏蔽' : '不可用'}：无资源'
+          '${stage == null ? '' : '（${stage.label}）'}'
+          '${health.reason ?? '加载失败'}';
+    }
+    if (fresh &&
+        health.effectiveLevel == SiteHealthLevel.hasContent &&
+        health.reason != null) {
+      return '有资源未验播：${health.reason}';
+    }
+    if (fresh &&
+        health.effectiveLevel == SiteHealthLevel.pending &&
+        health.reason != null) {
+      return '待测：${health.reason}';
+    }
+    return switch (site.kind) {
+      SiteKind.maccmsJson => 'MacCMS JSON 采集接口',
+      SiteKind.maccmsXml => 'MacCMS XML 采集接口',
+      SiteKind.remote => '远程 spider 协议接口',
+      SiteKind.xpath => 'XPath 规则站',
+      SiteKind.drpy =>
+        state.drpySiteLocked(site)
+            ? (shielded ? '已屏蔽：JS 规则支持已在设置关闭' : 'JS 规则站 · JS 支持已在设置关闭（静态解析）')
+            : 'drpy JS 规则站',
+      SiteKind.collectProbe => '采集接口探测站',
+      SiteKind.jar =>
+        state.siteSupported(site)
+            ? 'spider jar 站'
+            : shielded
+            ? '已屏蔽：jar 支持已在设置关闭'
+            : 'jar 站 · jar 支持已在设置关闭',
+      SiteKind.unknown => site.unsupportedReason,
+    };
+  }
+
+  /// Trailing width a row reserves, for the extent estimate:
+  /// star always; current-check, 恢复 and 尝试探测 when present.
+  double _trailingReserve(VodSite site, {bool shielded = false}) {
+    final state = widget.state;
+    final usable = site.supported || isUnlockableJarSite(site);
+    var reserve = 44.0; // favorite star
+    if (state.currentSite?.key == site.key) reserve += 28;
+    if (!usable) reserve += 84; // 尝试探测
+    if (shielded) {
+      final health = state.siteHealth.healthOf(site);
+      if (health.isNoResource &&
+          health.isFresh(DateTime.now(), state.siteHealth.ttl)) {
+        reserve += 56; // 恢复
+      }
+    }
+    return reserve;
+  }
+
+  double _rowExtent(VodSite site, double crossWidth, {bool shielded = false}) =>
+      siteRowExtent(
+        site,
+        crossWidth: crossWidth,
+        textScale: MediaQuery.textScalerOf(context).scale(1),
+        trailingReserve: _trailingReserve(site, shielded: shielded),
+      );
+
+  /// Long-press detail (v0.20): full name (never truncated),
+  /// type, interface domain only, health verdict in words.
+  void _showSiteDetail(VodSite site, {bool shielded = false}) {
+    final state = widget.state;
+    final health = state.siteHealth.healthOf(site);
+    final fresh = health.isFresh(DateTime.now(), state.siteHealth.ttl);
+    final isCurrent = state.currentSite?.key == site.key;
+    final muted = Theme.of(context).colorScheme.onSurface
+        .withValues(alpha: 0.65);
+    Widget line(String label, String value) => Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 72,
+            child: Text(label, style: TextStyle(color: muted, fontSize: 13)),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: const TextStyle(fontSize: 13.5, height: 1.35),
+            ),
+          ),
+        ],
+      ),
+    );
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(
+          site.name,
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (isCurrent)
+              const Text(
+                '当前站点',
+                style: TextStyle(
+                  color: MochiColors.coral,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13,
+                ),
+              ),
+            line(
+              '类型',
+              '${site.kindLabel} · ${_subtitle(site, shielded: shielded)}',
+            ),
+            line('接口域名', siteHostLabel(site)),
+            line(
+              '健康状态',
+              state.siteSupported(site)
+                  ? siteHealthDetailLabel(health, fresh: fresh)
+                  : 'jar 支持已在设置关闭（开启后检测）',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _siteRow(VodSite site, {bool shielded = false}) {
+    final state = widget.state;
+    final usable = site.supported || isUnlockableJarSite(site);
+    final disabledJar = isUnlockableJarSite(site) && !state.siteSupported(site);
+    final isCurrent = state.currentSite?.key == site.key;
+    final probing = _probingKeys.contains(site.key);
+    final health = state.siteHealth.healthOf(site);
+    final dead =
+        health.isNoResource &&
+        health.isFresh(DateTime.now(), state.siteHealth.ttl);
+    final healthChip = _healthChip(site);
+    final muted = Theme.of(context).colorScheme.onSurface
+        .withValues(alpha: 0.65);
+    // Custom row (not ListTile) so the two extent tiers in
+    // siteRowExtent match the content exactly: name up to two
+    // lines at full width, chips + subtitle below it.
+    // Current site (v0.21) is highlighted so the auto-located
+    // row is unmistakable: tinted background, 「当前」 chip,
+    // bold name and check icon.
+    return InkWell(
+      onTap: usable ? () => _pick(site) : null,
+      onLongPress: () => _showSiteDetail(site, shielded: shielded),
+      child: Ink(
+        decoration: isCurrent
+            ? BoxDecoration(color: MochiColors.coral.withValues(alpha: 0.14))
+            : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+          child: Row(
+            children: [
+              Icon(
+                disabledJar
+                    ? Icons.block_rounded
+                    : usable
+                    ? Icons.dns_rounded
+                    : Icons.block_rounded,
+                color: disabledJar
+                    ? MochiColors.coral
+                    : usable
+                    ? MochiColors.teal
+                    : Colors.grey,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      site.name,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        height: 1.25,
+                        fontWeight: isCurrent
+                            ? FontWeight.w900
+                            : FontWeight.w600,
+                        color: usable ? null : muted,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        if (isCurrent) ...[
+                          _chip('当前', MochiColors.coral),
+                          const SizedBox(width: 4),
+                        ],
+                        // Flexible (v0.24): a long kindLabel chip
+                        // was the non-flexible overflow candidate
+                        // in this row; it now ellipsises instead.
+                        Flexible(
+                          child: _chip(
+                            site.kindLabel,
+                            usable ? MochiColors.teal : Colors.grey,
+                          ),
+                        ),
+                        if (healthChip != null) ...[
+                          const SizedBox(width: 4),
+                          Flexible(child: healthChip),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      _subtitle(site, shielded: shielded),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        height: 1.25,
+                        color: muted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (isCurrent)
+                const Icon(
+                  Icons.check_circle_rounded,
+                  color: MochiColors.coral,
+                ),
+              if (shielded && dead)
+                TextButton(
+                  onPressed: () => _restore(site),
+                  style: TextButton.styleFrom(
+                    foregroundColor: MochiColors.coral,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 36),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('恢复'),
+                ),
+              if (!usable)
+                probing
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 14),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : TextButton(
+                        onPressed: () => _probeCollect(site),
+                        style: TextButton.styleFrom(
+                          foregroundColor: MochiColors.coral,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 36),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: const Text('尝试探测'),
+                      ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  state.isFavoriteSite(site)
+                      ? Icons.star_rounded
+                      : Icons.star_border_rounded,
+                  color: state.isFavoriteSite(site)
+                      ? const Color(0xFFFFB340)
+                      : null,
+                ),
+                onPressed: () async {
+                  await state.toggleFavoriteSite(site);
+                  if (mounted) setState(() {});
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Pick a site: jar/JS sites are used directly, no
+  /// confirmation (v0.21). The only stop is a jar site while the
+  /// settings master switch is off — selecting it could not
+  /// browse, so point at the switch instead of silently
+  /// re-enabling what the user turned off.
+  Future<void> _pick(VodSite site) async {
+    final state = widget.state;
+    if (isUnlockableJarSite(site) && !state.siteSupported(site)) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('Spider jar 支持已在设置关闭，开启后即可使用该站点')),
+        );
+      return;
+    }
+    // v0.21: remember the pick for the 最近使用 pinned section
+    // and tag the remembered scroll position with it.
+    _pickedKey = site.key;
+    SitePickerSession.recordPick(site.key);
+    Navigator.of(context).pop(site);
+  }
+
+  /// Foldable section header at a fixed extent
+  /// ([sitePickerSectionHeaderExtent]) so scroll-offset math
+  /// stays exact (v0.21).
+  Widget _sectionHeader({
+    required String title,
+    required String subtitle,
+    required bool expanded,
+    required VoidCallback onTap,
+    required Color muted,
+  }) => InkWell(
+    onTap: onTap,
+    child: SizedBox(
+      height: sitePickerSectionHeaderExtent,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Row(
+          children: [
+            Icon(
+              expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+              color: muted,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontWeight: FontWeight.w800, color: muted),
+                  ),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, color: muted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  /// 最近使用 / 全部站点 label at a fixed extent
+  /// ([sitePickerLabelHeaderExtent], v0.21).
+  Widget _labelHeader(String title, {IconData? icon, required Color muted}) =>
+      SizedBox(
+        height: sitePickerLabelHeaderExtent,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+          child: Row(
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 15, color: muted),
+                const SizedBox(width: 5),
+              ],
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                  color: muted,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    // Rebuild as health verdicts land; grouping memo keys on the
+    // health version so sorting/shielding update progressively.
+    return AnimatedBuilder(
+      // Health verdicts + settings （自动屏蔽开关/favorites) both
+      // reshape the list.
+      animation: Listenable.merge([state, state.siteHealth]),
+      builder: (context, _) => _buildSheet(context),
+    );
+  }
+
+  Widget _buildSheet(BuildContext context) {
+    final state = widget.state;
+    final settings = state.settings;
+    final favs = settings.favoriteSiteKeys;
+    if (!identical(state.allSites, _memoAll) ||
+        !identical(favs, _memoFavs) ||
+        _memoQuery != _query ||
+        _memoJarEnabled != settings.spiderJarEnabled ||
+        _memoAutoHide != settings.autoHideUnavailableSites ||
+        _memoOnlyPlayable != _onlyPlayable ||
+        _memoHealthVersion != state.siteHealth.version) {
+      _memoAll = state.allSites;
+      _memoFavs = favs;
+      _memoQuery = _query;
+      _memoJarEnabled = settings.spiderJarEnabled;
+      _memoAutoHide = settings.autoHideUnavailableSites;
+      _memoOnlyPlayable = _onlyPlayable;
+      _memoHealthVersion = state.siteHealth.version;
+      _memoGroups = groupSitesForPicker(
+        state.allSites,
+        favoriteKeys: favs.toSet(),
+        query: _query,
+        jarEnabled: settings.spiderJarEnabled,
+        healthOf: state.siteHealth.healthOf,
+        onlyPlayable: _onlyPlayable,
+        autoHideUnavailable: settings.autoHideUnavailableSites,
+        lockedKeys: state.lockedSiteKeys,
+      );
+    }
+    final groups = _memoGroups;
+    // 最近使用 pinned section (v0.21), hidden while searching so
+    // hits stay a clean single list. Layout order here must
+    // match sitePickerOffsetForSite.
+    final recents = _query.isEmpty
+        ? recentSitesForPicker(groups.available, SitePickerSession.recentKeys)
+        : const <VodSite>[];
+    final unavailableExpanded = _unavailableExpanded ?? _query.isNotEmpty;
+    final shieldedExpanded = _shieldedExpanded ?? _query.isNotEmpty;
+    final muted = Theme.of(context).colorScheme.onSurface
+        .withValues(alpha: 0.65);
+    final media = MediaQuery.of(context);
+    // Safe area: useSafeArea on the sheet plus an explicit height
+    // cap below the status bar, so the title never overlaps it
+    // (screenshot bug: 「选择点播站点」叠在时间上）.
+    final sheetHeight = (media.size.height * 0.85).clamp(
+      0.0,
+      media.size.height - media.viewPadding.top - 16,
+    );
+    // Own (transparent) Scaffold so SnackBars show inside the sheet.
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: SafeArea(
+        top: true,
+        child: SizedBox(
+          height: sheetHeight,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  margin: const EdgeInsets.only(top: 8, bottom: 4),
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: muted.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 6, 20, 2),
+                child: Text(
+                  '选择点播站点',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Wrap(
+                  spacing: 4,
+                  children: [
+                    Text(
+                      '可用 ${groups.available.length}',
+                      style: TextStyle(fontSize: 12.5, color: muted),
+                    ),
+                    if (groups.shielded.isNotEmpty)
+                      InkWell(
+                        onTap: () => setState(
+                          () => _shieldedExpanded = !shieldedExpanded,
+                        ),
+                        child: Text(
+                          '· 已屏蔽 ${groups.shielded.length}（点此查看）',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: MochiColors.coral,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    if (groups.unavailable.isNotEmpty)
+                      Text(
+                        '· 不可用 ${groups.unavailable.length}',
+                        style: TextStyle(fontSize: 12.5, color: muted),
+                      ),
+                    if (state.currentSite != null && _query.isEmpty)
+                      InkWell(
+                        onTap: _locateCurrent,
+                        child: const Text(
+                          '· 定位当前',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: MochiColors.coral,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: TextField(
+                  decoration: const InputDecoration(
+                    hintText: '搜索站点名',
+                    prefixIcon: Icon(Icons.search_rounded),
+                  ),
+                  onChanged: (v) {
+                    _debounce?.cancel();
+                    _debounce = Timer(const Duration(milliseconds: 300), () {
+                      if (mounted) {
+                        setState(() {
+                          _query = v.trim();
+                          _unavailableExpanded = null;
+                          _shieldedExpanded = null;
+                        });
+                      }
+                    });
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      FilterChip(
+                        label: const Text('只看能播的'),
+                        selected: _onlyPlayable,
+                        onSelected: (v) => setState(() => _onlyPlayable = v),
+                      ),
+                      const SizedBox(width: 8),
+                      FilterChip(
+                        label: const Text('自动屏蔽不可用'),
+                        selected: settings.autoHideUnavailableSites,
+                        onSelected: (v) => state.updateSettings(
+                          settings.copyWith(autoHideUnavailableSites: v),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: state.screeningRunning
+                            ? state.cancelScreening
+                            : () => state.startManualScreeningAll(),
+                        icon: Icon(
+                          state.screeningRunning
+                              ? Icons.stop_circle_outlined
+                              : Icons.cleaning_services_rounded,
+                          size: 16,
+                        ),
+                        label: Text(state.screeningRunning ? '取消梳理' : '重新梳理'),
+                      ),
+                      const SizedBox(width: 8),
+                      PopupMenuButton<SiteCheckDepth>(
+                        enabled: !_speedTesting,
+                        tooltip: '测速深度',
+                        onSelected: (depth) =>
+                            _speedTest(groups.available, depth: depth),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: SiteCheckDepth.quick,
+                            child: Text('快速测速（只看首页有无条目）'),
+                          ),
+                          PopupMenuItem(
+                            value: SiteCheckDepth.deep,
+                            child: Text('深度验证（抽样走完播放链）'),
+                          ),
+                        ],
+                        child: IgnorePointer(
+                          child: OutlinedButton.icon(
+                            onPressed: () {},
+                            icon: _speedTesting
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.speed_rounded, size: 16),
+                            label: Text(_speedTesting ? '测速中…' : '测速'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              ValueListenableBuilder<SiteScreeningProgress?>(
+                valueListenable: state.screeningNotifier,
+                builder: (_, progress, _) {
+                  final last = state.lastScreeningRecord;
+                  final text = progress != null && progress.running
+                      ? '${progress.label}（${progress.sourceName}）'
+                      : last != null
+                      ? '上次梳理 ${last.timeLabel}：${last.summary}'
+                            '（结果已保存，不会自动重新梳理）'
+                      : '尚未梳理：点「重新梳理」手动筛选站点';
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
+                    child: Text(
+                      text,
+                      style: TextStyle(fontSize: 12, color: muted),
+                    ),
+                  );
+                },
+              ),
+              Expanded(
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    if (notification is ScrollStartNotification &&
+                        notification.dragDetails != null) {
+                      _userDragged = true;
+                    }
+                    return false;
+                  },
+                  child: CustomScrollView(
+                    key: _listKey,
+                    controller: _listScroll,
+                    // 1414-site list: cap off-screen row building
+                    // to the perf tier's budget (v0.28; this list
+                    // still used Flutter's 250 default).
+                    scrollCacheExtent: ScrollCacheExtent.pixels(
+                      PerfProfileService.instance.current.listCacheExtent,
+                    ),
+                    slivers: [
+                      if (recents.isNotEmpty) ...[
+                        SliverToBoxAdapter(
+                          child: _labelHeader(
+                            '最近使用',
+                            icon: Icons.history_rounded,
+                            muted: muted,
+                          ),
+                        ),
+                        SliverVariedExtentList.builder(
+                          itemExtentBuilder: (i, dims) =>
+                              _rowExtent(recents[i], dims.crossAxisExtent),
+                          itemCount: recents.length,
+                          itemBuilder: (_, i) => _siteRow(recents[i]),
+                        ),
+                        SliverToBoxAdapter(
+                          child: _labelHeader('全部站点', muted: muted),
+                        ),
+                      ],
+                      if (groups.available.isNotEmpty)
+                        SliverVariedExtentList.builder(
+                          itemExtentBuilder: (i, dims) => _rowExtent(
+                            groups.available[i],
+                            dims.crossAxisExtent,
+                          ),
+                          itemCount: groups.available.length,
+                          itemBuilder: (_, i) => _siteRow(groups.available[i]),
+                        ),
+                      if (groups.shielded.isNotEmpty) ...[
+                        SliverToBoxAdapter(
+                          child: _sectionHeader(
+                            title: '已屏蔽（${groups.shielded.length}）',
+                            subtitle: '已在设置关闭的 jar/JS 站与无资源已剔除的站；可查看或恢复',
+                            expanded: shieldedExpanded,
+                            muted: muted,
+                            onTap: () => setState(
+                              () => _shieldedExpanded = !shieldedExpanded,
+                            ),
+                          ),
+                        ),
+                        if (shieldedExpanded)
+                          SliverVariedExtentList.builder(
+                            itemExtentBuilder: (i, dims) => _rowExtent(
+                              groups.shielded[i],
+                              dims.crossAxisExtent,
+                              shielded: true,
+                            ),
+                            itemCount: groups.shielded.length,
+                            itemBuilder: (_, i) =>
+                                _siteRow(groups.shielded[i], shielded: true),
+                          ),
+                      ],
+                      if (groups.unavailable.isNotEmpty) ...[
+                        SliverToBoxAdapter(
+                          child: _sectionHeader(
+                            title: '不可用（${groups.unavailable.length}）',
+                            subtitle: '未知类型站点；可尝试探测采集接口',
+                            expanded: unavailableExpanded,
+                            muted: muted,
+                            onTap: () => setState(
+                              () => _unavailableExpanded = !unavailableExpanded,
+                            ),
+                          ),
+                        ),
+                        if (unavailableExpanded)
+                          SliverVariedExtentList.builder(
+                            itemExtentBuilder: (i, dims) => _rowExtent(
+                              groups.unavailable[i],
+                              dims.crossAxisExtent,
+                            ),
+                            itemCount: groups.unavailable.length,
+                            itemBuilder: (_, i) =>
+                                _siteRow(groups.unavailable[i]),
+                          ),
+                      ],
+                      if (groups.available.isEmpty &&
+                          groups.shielded.isEmpty &&
+                          groups.unavailable.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Center(
+                            child: Text(
+                              _onlyPlayable
+                                  ? '还没有已验证能播的站点\n点「重新梳理」手动筛选'
+                                  : '没有找到站点，换个关键词试试',
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

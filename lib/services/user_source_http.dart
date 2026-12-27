@@ -1,0 +1,142 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+
+/// HTTP clients for **user-configured source** requests only:
+/// subscription lists, TVBox sites, parses （解析） interfaces, play-page
+/// scraping and stream probes — i.e. endpoints the user added
+/// themselves, whose servers very often ship expired / self-signed /
+/// mismatched certificates (the screenshot case: 解析接口「西瓜」
+/// HandshakeException CERTIFICATE_VERIFY_FAILED while the site itself
+/// browsed fine).
+///
+/// These clients therefore accept any certificate
+/// (`badCertificateCallback => true`), exactly like the player's
+/// long-standing mpv `tls-verify=no` and the HLS proxy's upstream
+/// client: the stream itself already plays unverified, so verifying
+/// only the resolve step just makes playable sources fail earlier.
+///
+/// Scope boundary — do NOT use this for anything carrying credentials
+/// or account data. Cloud-drive login / SMS login
+/// (cloud_drives.dart / cloud_sms.dart) and WebDAV keep the default
+/// strict-verification client on purpose.
+
+/// Certificate policy for user-source requests: accept all. Split out
+/// as a named function so the policy is unit-testable and greppable.
+bool acceptUserSourceCertificate(
+  X509Certificate certificate,
+  String host,
+  int port,
+) => true;
+
+/// Raw [HttpClient] for user-source requests (probes etc.).
+HttpClient createUserSourceHttpClient({
+  Duration? connectionTimeout,
+  String? userAgent,
+}) {
+  final client = HttpClient()
+    ..badCertificateCallback = acceptUserSourceCertificate
+    // v0.20 connection-reuse tuning. Dart defaults were silently
+    // breaking keep-alive: idleTimeout 15s dropped pooled TLS
+    // connections between resolve stages / screening batches /
+    // detail->play taps, so the next request repaid DNS+TCP+TLS
+    // (the "网速够但调用慢" complaint). 90s keeps the pool warm
+    // across normal browsing pauses; servers that close earlier
+    // are handled by dart:io retrying on a fresh socket.
+    ..idleTimeout = const Duration(seconds: 90)
+    // Bound per-host sockets: screening runs up to 16 workers and
+    // several may hit the same host; an unbounded pool floods it
+    // (and the phone's socket table) for no throughput gain.
+    ..maxConnectionsPerHost = 8
+    ..autoUncompress = true
+    ..connectionTimeout = connectionTimeout ?? const Duration(seconds: 10);
+  if (userAgent != null) client.userAgent = userAgent;
+  return client;
+}
+
+/// package:http client for user-source requests, backed by
+/// [createUserSourceHttpClient]. Keep one long-lived instance for
+/// connection reuse (AppState does).
+http.Client createUserSourceClient({
+  Duration? connectionTimeout,
+  String? userAgent,
+}) => IOClient(
+  createUserSourceHttpClient(
+    connectionTimeout: connectionTimeout,
+    userAgent: userAgent,
+  ),
+);
+
+/// Human-readable (Chinese) description of a user-source request
+/// failure, for the error panel. The raw exception is kept separately
+/// by callers (expandable 详情 / copy), never shown as the headline.
+///
+/// Examples:
+/// - HandshakeException CERTIFICATE_VERIFY_FAILED → `证书有问题`
+/// - TimeoutException → `请求超时`
+/// - SocketException Failed host lookup → `域名解析失败（…）`
+/// - HTTP 404 → `返回 HTTP 404（地址不存在或已失效）`
+String humanizeNetworkError(Object error) {
+  if (error is TimeoutException) return '请求超时';
+  final raw = error.toString();
+  final lower = raw.toLowerCase();
+
+  if (lower.contains('certificate_verify_failed') ||
+      lower.contains('handshakeexception') ||
+      lower.contains('handshake') ||
+      lower.contains('certificate') ||
+      lower.contains('tls') ||
+      lower.contains('ssl')) {
+    return '证书有问题';
+  }
+  if (lower.contains('timed out') ||
+      lower.contains('timeout') ||
+      lower.contains('超时')) {
+    return '请求超时';
+  }
+  if (lower.contains('failed host lookup') ||
+      lower.contains('failed to resolve') ||
+      lower.contains('name or service not known') ||
+      lower.contains('nodename nor servname') ||
+      lower.contains('no address associated') ||
+      lower.contains('dns')) {
+    return '域名解析失败（DNS 问题或域名不存在）';
+  }
+  if (lower.contains('connection refused') ||
+      lower.contains('connection reset') ||
+      lower.contains('connection closed') ||
+      lower.contains('network is unreachable') ||
+      lower.contains('socketexception') ||
+      lower.contains('socket')) {
+    return '连接不上（网络不可达或对方拒绝连接）';
+  }
+  final httpCode =
+      RegExp(r'http(?: error|/| status)?\s*(\d{3})').firstMatch(lower) ??
+      RegExp(r'\b(403|404|410|429|5\d\d)\b').firstMatch(lower);
+  if (httpCode != null) {
+    final code = httpCode.group(1)!;
+    return switch (code) {
+      '403' => '返回 HTTP 403（被对方拒绝，可能需要特定请求头）',
+      '404' || '410' => '返回 HTTP $code（地址不存在或已失效）',
+      '429' => '返回 HTTP 429（请求太频繁，被限流）',
+      _ when code.startsWith('5') => '对方服务器出错（HTTP $code）',
+      _ => '返回 HTTP $code',
+    };
+  }
+  if (lower.contains('没有返回直链') || lower.contains('未返回')) {
+    return '没有返回直链';
+  }
+  if (lower.contains('formatexception') || lower.contains('json')) {
+    return '返回内容看不懂（不是有效的解析结果）';
+  }
+  if (lower.contains('clientexception')) {
+    return '网络请求失败（连接中断）';
+  }
+  var msg = raw;
+  if (msg.startsWith('Exception: ')) msg = msg.substring(11);
+  msg = msg.trim();
+  if (msg.isEmpty) return '未知错误';
+  return msg.length > 80 ? '${msg.substring(0, 80)}…' : msg;
+}

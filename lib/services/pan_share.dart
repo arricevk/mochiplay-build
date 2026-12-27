@@ -1,0 +1,514 @@
+/// Cloud-drive share lines (v0.20): recognition + resolve skeleton.
+library;
+
+import '../models.dart';
+import 'cloud_drives.dart';
+
+/// A recognised cloud-drive share line. [driveId] aligns with
+/// `CloudKind.name` / `CloudAccount.id` in cloud_drives.dart:
+/// aliyun|quark|pan115|tianyi|baidu|pan123|mobile139|xunlei|uc|guangya.
+/// (哔哩哔哩 is not a drive and has no share lines here.)
+class PanShareInfo {
+  const PanShareInfo({
+    required this.driveId,
+    required this.shareId,
+    this.code = '',
+    required this.url,
+    this.flag = '',
+  });
+
+  final String driveId;
+
+  /// Share id from the link, or the bare id the site gave. May be
+  /// empty when only the drive host was recognisable.
+  final String shareId;
+
+  /// Extraction/access code when the line carried one.
+  final String code;
+
+  /// Normalised https share URL for copy/open; not a direct stream.
+  final String url;
+
+  /// Original line flag when known.
+  final String flag;
+
+  CloudKind? get kind {
+    for (final k in CloudKind.values) {
+      if (k.name == driveId) return k;
+    }
+    return null;
+  }
+
+  String get driveLabel => kind?.label ?? PanShare.driveLabel(driveId);
+
+  @override
+  String toString() =>
+      'PanShareInfo($driveId, shareId=$shareId, code=$code, url=$url)';
+}
+
+enum PanResolveStatus {
+  /// Direct stream available in [PanResolveResult.url].
+  ready,
+
+  /// No logged-in account for this drive; route UI to cloud login.
+  needLogin,
+
+  /// Logged in, but share transfer / direct-link extraction is not
+  /// wired yet; offer open/copy of the share link for manual
+  /// transfer into the user's own drive, then play from 网盘 page.
+  needTransfer,
+
+  /// Not a recognised pan share line.
+  unsupported,
+
+  /// Resolution attempted and failed; see message.
+  failed,
+}
+
+class PanResolveResult {
+  const PanResolveResult({
+    required this.status,
+    required this.message,
+    this.info,
+    this.url = '',
+    this.headers = const {},
+  });
+
+  final PanResolveStatus status;
+
+  /// Human-readable, safe to show as-is.
+  final String message;
+  final PanShareInfo? info;
+
+  /// Direct stream URL when [status] is ready.
+  final String url;
+  final Map<String, String> headers;
+
+  bool get isReady => status == PanResolveStatus.ready && url.isNotEmpty;
+
+  /// Share link to open/copy for manual transfer, when known.
+  String get shareUrl => info?.url ?? '';
+}
+
+class PanShare {
+  PanShare._();
+
+  static const _labels = {
+    'aliyun': '阿里云盘',
+    'quark': '夸克网盘',
+    'pan115': '115 网盘',
+    'tianyi': '天翼云盘',
+    'baidu': '百度网盘',
+    'pan123': '123 云盘',
+    'mobile139': '移动云盘',
+    'xunlei': '迅雷云盘',
+    'uc': 'UC 网盘',
+    'guangya': '光鸭云盘',
+    // Spider-source slots: labels only. They are not share drives
+    // and are deliberately absent from detect()/driveIdForFlag, so
+    // their lines keep resolving through the site engine.
+    'yihaopan': '一号盘',
+    'panlian': '盘链',
+    'guazai': '挂载直链',
+    'woniu4k': '蜗牛4K',
+  };
+
+  static String driveLabel(String driveId) => _labels[driveId] ?? '网盘';
+
+  /// Host suffix -> driveId (host equals suffix or ends with .suffix).
+  static const _hostDrives = <String, String>{
+    'pan.quark.cn': 'quark',
+    'aliyundrive.com': 'aliyun',
+    'alipan.com': 'aliyun',
+    'pan.baidu.com': 'baidu',
+    'yun.baidu.com': 'baidu',
+    '115.com': 'pan115',
+    '115cdn.com': 'pan115',
+    'anxia.com': 'pan115',
+    'pan.xunlei.com': 'xunlei',
+    'cloud.189.cn': 'tianyi',
+    '123pan.com': 'pan123',
+    '123pan.cn': 'pan123',
+    '123684.com': 'pan123',
+    '123865.com': 'pan123',
+    '123912.com': 'pan123',
+    'yun.139.com': 'mobile139',
+    'caiyun.139.com': 'mobile139',
+    'cloud.139.com': 'mobile139',
+    'drive.uc.cn': 'uc',
+    'guangyapan.com': 'guangya',
+  };
+
+  /// Drive named by a line flag such as 夸克4K / 阿里云盘 / 115 /
+  /// quark / 天翼 / 移动云盘. Null when the flag names no known drive.
+  static String? driveIdForFlag(String flag) {
+    final f = flag.trim().toLowerCase();
+    if (f.isEmpty) return null;
+    if (f.contains('夸克') || f.contains('quark')) return 'quark';
+    if (f.contains('光鸭') || f.contains('guangya')) return 'guangya';
+    if (f.contains('uc网盘') || RegExp(r'(^|[^a-z])uc([^a-z]|$)').hasMatch(f)) {
+      return 'uc';
+    }
+    if (f.contains('阿里') || f.contains('aliyun') || f.contains('alipan')) {
+      return 'aliyun';
+    }
+    if (f.contains('百度') || f.contains('baidu')) return 'baidu';
+    if (f.contains('115')) return 'pan115';
+    if (f.contains('迅雷') || f.contains('xunlei')) return 'xunlei';
+    if (f.contains('天翼') || f.contains('189') || f.contains('tianyi')) {
+      return 'tianyi';
+    }
+    if (f.contains('123')) return 'pan123';
+    if (f.contains('移动') ||
+        f.contains('139') ||
+        f.contains('caiyun') ||
+        f.contains('和彩云')) {
+      return 'mobile139';
+    }
+    return null;
+  }
+
+  static final _codeTextRe = RegExp(
+    r'(?:提取码|访问码|提取密碼|访问密碼|密码)\s*[:：]?\s*([A-Za-z0-9]{3,8})',
+  );
+
+  /// Extraction code written as text next to the link.
+  static String codeFromText(String text) =>
+      _codeTextRe.firstMatch(text)?.group(1) ?? '';
+
+  // A pan share URL embedded anywhere in the raw value, with or
+  // without scheme. Stops at whitespace / CJK punctuation so a
+  // trailing code note is not swallowed into the URL.
+  static final _panUrlRe = RegExp(
+    r'(?:https?://|//)?(?:[A-Za-z0-9-]+\.)*'
+    r'(?:pan\.quark\.cn|aliyundrive\.com|alipan\.com|pan\.baidu\.com|'
+    r'yun\.baidu\.com|115cdn\.com|115\.com|anxia\.com|pan\.xunlei\.com|'
+    r'cloud\.189\.cn|123pan\.com|123pan\.cn|123684\.com|123865\.com|'
+    r'123912\.com|yun\.139\.com|caiyun\.139\.com|cloud\.139\.com|'
+    r'drive\.uc\.cn|guangyapan\.com)'
+    r'(?::\d{1,5})?(?:/[^\s"<>，。；;、）)]*)?',
+    caseSensitive: false,
+  );
+
+  /// Recognise a pan share line.
+  ///
+  /// [raw] is the episode value as the site gave it: a full share
+  /// URL, a schemeless share host/path, text embedding the link, or
+  /// — when [flag] names a drive — a bare share id. [contextText]
+  /// is surrounding segment text used only to recover a code that
+  /// sits outside the URL token. Null for ordinary stream/page lines.
+  static PanShareInfo? detect(
+    String raw, {
+    String flag = '',
+    String contextText = '',
+  }) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    final codeHint = codeFromText(contextText.isNotEmpty ? contextText : text);
+
+    final match = _panUrlRe.firstMatch(text);
+    if (match != null) {
+      final info = _fromUrlText(match.group(0)!, flag: flag);
+      if (info != null) {
+        return info.code.isNotEmpty || codeHint.isEmpty
+            ? info
+            : PanShareInfo(
+                driveId: info.driveId,
+                shareId: info.shareId,
+                code: codeHint,
+                url: canonicalUrl(info.driveId, info.shareId, codeHint),
+                flag: flag,
+              );
+      }
+    }
+
+    // A non-pan absolute URL is an ordinary line even when the flag
+    // happens to mention a drive name.
+    if (text.contains('://') || text.startsWith('//')) return null;
+
+    final driveId = driveIdForFlag(flag);
+    if (driveId == null) return null;
+    return _fromBareId(text, driveId, flag: flag, codeHint: codeHint);
+  }
+
+  static PanShareInfo? _fromUrlText(String urlText, {required String flag}) {
+    var t = urlText.trim().replaceAll(RegExp(r'[,.;，。；]+$'), '');
+    if (t.startsWith('//')) t = 'https:$t';
+    if (!t.contains('://')) t = 'https://$t';
+    final uri = Uri.tryParse(t);
+    if (uri == null || uri.host.isEmpty) return null;
+    final driveId = _driveForHost(uri.host.toLowerCase());
+    if (driveId == null) return null;
+    final shareId = _shareIdFromUri(driveId, uri);
+    var code = _codeFromUri(uri);
+    if (code.isEmpty) code = codeFromText(urlText);
+    return PanShareInfo(
+      driveId: driveId,
+      shareId: shareId,
+      code: code,
+      // Canonical form when a share id was extracted (drops site
+      // tracking params); the site's own link otherwise.
+      url: shareId.isEmpty ? t : canonicalUrl(driveId, shareId, code),
+      flag: flag,
+    );
+  }
+
+  static String? _driveForHost(String host) {
+    for (final e in _hostDrives.entries) {
+      if (host == e.key || host.endsWith('.${e.key}')) return e.value;
+    }
+    return null;
+  }
+
+  static String _shareIdFromUri(String driveId, Uri uri) {
+    final q = uri.queryParameters;
+    // Baidu share/init surl, mobile linkID style params.
+    for (final key in ['surl', 'shareId', 'share_id', 'linkID', 'linkId']) {
+      final v = q[key]?.trim() ?? '';
+      if (v.isNotEmpty) return v;
+    }
+    if (driveId == 'tianyi') {
+      final code = q['code']?.trim() ?? '';
+      if (code.isNotEmpty) return code;
+    }
+    final segments = [
+      for (final s in uri.pathSegments)
+        if (s.trim().isNotEmpty) s.trim(),
+    ];
+    // Canonical /s/<id> form; tianyi also uses /t/<code>.
+    for (var i = 0; i + 1 < segments.length; i++) {
+      if (segments[i] == 's' || segments[i] == 't') return segments[i + 1];
+    }
+    // Mobile139 shareweb fragment form: #/w/i/<id>.
+    final fragSegments = [
+      for (final s in uri.fragment.split('/'))
+        if (s.trim().isNotEmpty) s.trim(),
+    ];
+    for (var i = 0; i + 1 < fragSegments.length; i++) {
+      if (fragSegments[i] == 'i' || fragSegments[i] == 's') {
+        return fragSegments[i + 1].split('?').first;
+      }
+    }
+    const stop = {'share', 'shareweb', 'web', 's', 't', 'w', 'i', 'list'};
+    for (final s in segments.reversed) {
+      if (!stop.contains(s.toLowerCase()) && s.length >= 4) return s;
+    }
+    return '';
+  }
+
+  static String _codeFromUri(Uri uri) {
+    for (final key in [
+      'pwd',
+      'passcode',
+      'password',
+      'extractCode',
+      'accessCode',
+      'code2',
+    ]) {
+      final v = uri.queryParameters[key]?.trim() ?? '';
+      if (v.isNotEmpty) return v;
+    }
+    // Fragment may carry its own query.
+    final frag = uri.fragment;
+    final qAt = frag.indexOf('?');
+    if (qAt >= 0) {
+      final params = Uri.splitQueryString(frag.substring(qAt + 1));
+      for (final key in ['pwd', 'passcode', 'password']) {
+        final v = params[key]?.trim() ?? '';
+        if (v.isNotEmpty) return v;
+      }
+    }
+    return '';
+  }
+
+  static final _bareIdRe = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]{4,79}$');
+
+  /// Bare share id under a drive-naming flag. Tolerates a trailing
+  /// code note, a pwd query, glued `id|code` / `id#code`, and a
+  /// leading label before the id.
+  static PanShareInfo? _fromBareId(
+    String text,
+    String driveId, {
+    required String flag,
+    required String codeHint,
+  }) {
+    var body = text;
+    var code = codeHint;
+    // Drop the code note so its value is not mistaken for the id.
+    body = body.replaceAll(_codeTextRe, ' ').trim();
+    final pwdAt = RegExp(r'[?&](?:pwd|passcode|password)=([A-Za-z0-9]{3,8})')
+        .firstMatch(body);
+    if (pwdAt != null) {
+      if (code.isEmpty) code = pwdAt.group(1)!;
+      body = body.substring(0, pwdAt.start).trim();
+    }
+    final glued = RegExp(
+      r'^([A-Za-z0-9][A-Za-z0-9_-]{4,79})[|#]([A-Za-z0-9]{3,8})$',
+    ).firstMatch(body);
+    if (glued != null) {
+      if (code.isEmpty) code = glued.group(2)!;
+      body = glued.group(1)!;
+    }
+    // First id-shaped token; labels around it are ignored. A token
+    // with a dot/slash is a path or file name, not a share id.
+    String? shareId;
+    for (final token in body.split(RegExp(r'[\s:：,，;；]+'))) {
+      final t = token.trim();
+      if (_bareIdRe.hasMatch(t)) {
+        shareId = t;
+        break;
+      }
+    }
+    if (shareId == null) return null;
+    return PanShareInfo(
+      driveId: driveId,
+      shareId: shareId,
+      code: code,
+      url: canonicalUrl(driveId, shareId, code),
+      flag: flag,
+    );
+  }
+
+  /// Canonical share URL for a drive + share id (+ code).
+  static String canonicalUrl(String driveId, String shareId, String code) {
+    if (shareId.isEmpty) return '';
+    final id = Uri.encodeComponent(shareId);
+    final hostPath = switch (driveId) {
+      'quark' => 'pan.quark.cn/s/$id',
+      'aliyun' => 'www.alipan.com/s/$id',
+      'baidu' => 'pan.baidu.com/s/$id',
+      'pan115' => '115cdn.com/s/$id',
+      'xunlei' => 'pan.xunlei.com/s/$id',
+      'pan123' => 'www.123pan.com/s/$id',
+      'tianyi' => 'cloud.189.cn/web/share?code=$id',
+      // Mobile139 share path carries the id in the fragment.
+      'mobile139' =>
+        '${'yun.139'
+            '.com'}/shareweb/#/w/i/$id',
+      'uc' => 'drive.uc.cn/s/$id',
+      // Guangya share ids look like `<digits>_<token>`; the token
+      // rides inside the id, a separate pwd is uncommon.
+      'guangya' => 'www.guangyapan.com/s/$id',
+      _ => '',
+    };
+    if (hostPath.isEmpty) return '';
+    final url = 'https://$hostPath';
+    if (driveId == 'tianyi' || driveId == 'mobile139' || code.isEmpty) {
+      return url;
+    }
+    final param = driveId == 'pan115' ? 'password' : 'pwd';
+    return '$url?$param=${Uri.encodeComponent(code)}';
+  }
+
+  /// Info for an episode: stored pan fields win, otherwise detect
+  /// from its url/flag (covers episodes persisted before v0.20).
+  static PanShareInfo? fromEpisode(Episode episode) {
+    if (episode.panDriveId.isNotEmpty) {
+      final detected = detect(episode.url, flag: episode.flag);
+      return PanShareInfo(
+        driveId: episode.panDriveId,
+        shareId: episode.panShareId.isNotEmpty
+            ? episode.panShareId
+            : (detected?.shareId ?? ''),
+        code: episode.panCode.isNotEmpty
+            ? episode.panCode
+            : (detected?.code ?? ''),
+        url: detected?.url.isNotEmpty == true
+            ? detected!.url
+            : canonicalUrl(
+                episode.panDriveId,
+                episode.panShareId,
+                episode.panCode,
+              ),
+        flag: episode.flag,
+      );
+    }
+    return detect(episode.url, flag: episode.flag);
+  }
+
+  /// Stamp pan markers onto [episode] when its url/flag is a share
+  /// line; returns the episode unchanged otherwise.
+  ///
+  /// With [canonicalizeUrl] the episode url becomes the normalised
+  /// share URL (MacCMS/catalog lines, where the raw value may be a
+  /// bare id). Site engines keep the raw value instead, because
+  /// their play() may expect the exact id the site issued; the
+  /// share link is still recoverable via [fromEpisode].
+  static Episode markEpisode(
+    Episode episode, {
+    String flag = '',
+    bool canonicalizeUrl = false,
+    String contextText = '',
+  }) {
+    final effectiveFlag = flag.isNotEmpty ? flag : episode.flag;
+    final info = detect(
+      episode.url,
+      flag: effectiveFlag,
+      contextText: contextText,
+    );
+    if (info == null) return episode;
+    return episode.copyWith(
+      url: canonicalizeUrl && info.url.isNotEmpty ? info.url : episode.url,
+      flag: episode.flag.isNotEmpty
+          ? episode.flag
+          : (effectiveFlag.isNotEmpty ? effectiveFlag : info.driveLabel),
+      needsResolve: true,
+      panDriveId: info.driveId,
+      panShareId: info.shareId,
+      panCode: info.code.isNotEmpty ? info.code : episode.panCode,
+    );
+  }
+
+  /// Playback entry point for a pan line. Never fabricates a stream:
+  /// without a logged-in account for the drive it returns
+  /// [PanResolveStatus.needLogin]; with one it currently returns
+  /// [PanResolveStatus.needTransfer], because cloud_drives.dart has
+  /// no share-transfer API yet (only own-drive list/streamUrl).
+  /// When a drive gains a transfer implementation, return
+  /// [PanResolveStatus.ready] with the direct URL + headers here.
+  static Future<PanResolveResult> resolve(
+    PanShareInfo info, {
+    required List<CloudAccount> accounts,
+  }) async {
+    final label = info.driveLabel;
+    CloudAccount? account;
+    for (final a in accounts) {
+      if (a.kind.name == info.driveId && a.credential.trim().isNotEmpty) {
+        account = a;
+        break;
+      }
+    }
+    final codeNote = info.code.isEmpty ? '' : '（提取码 ${info.code}）';
+    if (account == null) {
+      return PanResolveResult(
+        status: PanResolveStatus.needLogin,
+        info: info,
+        message:
+            '这是$label线路，需要先登录$label，'
+            '登录后把分享转存到自己的网盘再播放$codeNote',
+      );
+    }
+    return PanResolveResult(
+      status: PanResolveStatus.needTransfer,
+      info: info,
+      message:
+          '已登录$label，但分享转存取直链尚未接通：'
+          '请先打开分享链接转存到自己的$label，再到网盘页播放$codeNote',
+    );
+  }
+
+  /// [resolve] for an episode; non-pan episodes are unsupported.
+  static Future<PanResolveResult> resolveEpisode(
+    Episode episode, {
+    required List<CloudAccount> accounts,
+  }) async {
+    final info = fromEpisode(episode);
+    if (info == null) {
+      return const PanResolveResult(
+        status: PanResolveStatus.unsupported,
+        message: '这条线路不是网盘分享线路',
+      );
+    }
+    return resolve(info, accounts: accounts);
+  }
+}
