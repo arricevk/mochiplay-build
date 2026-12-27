@@ -1,0 +1,44 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: stable
+          cache: true
+      - name: Restore binary assets
+        run: python3 .github/scripts/restore_assets.py
+      - name: Flutter version
+        run: flutter --version
+      - name: Get dependencies
+        run: flutter pub get
+      - name: Build arm64 release APK
+        run: flutter build apk --release --target-platform android-arm64
+      - name: Rename APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk mochiplay-v0.28.0-arm64-optimized-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mochiplay-v0.28.0-arm64-optimized-release
+          path: mochiplay-v0.28.0-arm64-optimized-release.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.28.0-optimized
+          name: MochiPlay v0.28.0 optimized
+          files: mochiplay-v0.28.0-arm64-optimized-release.apk
+          fail_on_unmatched_files: true
