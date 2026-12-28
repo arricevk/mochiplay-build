@@ -156,6 +156,7 @@ class MediaEntry {
     this.episodes = const [],
     this.remoteId = '',
     this.siteKey = '',
+    this.action = '',
   });
 
   final String id;
@@ -206,7 +207,15 @@ class MediaEntry {
   /// VodSite.key this entry came from ('' for plain subscriptions).
   final String siteKey;
 
+  /// Spider action string (TVBox Vod `action`/`vod_action`): a
+  /// non-empty value marks a 配置中心-style card — tapping it calls
+  /// spider.action(action) instead of opening detail/playback.
+  /// Kept verbatim; the spider owns its encoding.
+  final String action;
+
   bool get isLive => kind == MediaKind.live;
+
+  bool get isAction => action.trim().isNotEmpty;
 
   List<Episode> get playableEpisodes =>
       episodes.isNotEmpty ? episodes : [Episode(name: '播放', url: url)];
@@ -233,6 +242,7 @@ class MediaEntry {
     String? totalEpisodes,
     String? siteName,
     Map<String, String>? headers,
+    String? action,
   }) => MediaEntry(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -258,6 +268,7 @@ class MediaEntry {
     episodes: episodes ?? this.episodes,
     remoteId: remoteId,
     siteKey: siteKey,
+    action: action ?? this.action,
   );
 
   Map<String, dynamic> toJson() => {
@@ -285,6 +296,7 @@ class MediaEntry {
     'episodes': episodes.map((e) => e.toJson()).toList(),
     'remoteId': remoteId,
     'siteKey': siteKey,
+    if (action.isNotEmpty) 'action': action,
   };
 
   factory MediaEntry.fromJson(Map<String, dynamic> j) => MediaEntry(
@@ -317,6 +329,11 @@ class MediaEntry {
         : const [],
     remoteId: _str(j, 'remoteId'),
     siteKey: _str(j, 'siteKey'),
+    // Spider list items spell it `action` or `vod_action`; the
+    // persisted form is `action`. Absent in old JSON: '' default.
+    action: _str(j, 'action').isNotEmpty
+        ? _str(j, 'action')
+        : _str(j, 'vod_action'),
   );
 }
 
@@ -347,7 +364,8 @@ class VodSite {
     this.headers = const {},
     this.ext = '',
     this.searchable = true,
-    this.quickSearch = false,
+    this.quickSearch = true,
+    this.changeable = 1,
     this.filterable = true,
     this.categories = const [],
     this.probedApi = '',
@@ -369,8 +387,72 @@ class VodSite {
   /// Raw TVBox `ext` (URL, inline JSON string, or plain text).
   final String ext;
   final bool searchable;
+
+  /// TVBox `quickSearch`: whether the site joins the quick
+  /// (aggregate) search channel. Upstream default is 1 — a site
+  /// that does not declare it IS quick-searchable; only an
+  /// explicit 0 (drpy templates ship that) opts out. Ordinary
+  /// per-site search is unaffected either way.
   final bool quickSearch;
+
+  /// TVBox `changeable` tri-state (换源， v0.28.13): 0 = config
+  /// locks the site out of source-switching permanently (the
+  /// Wex 配置中心 and other non-content pseudo-sites ship
+  /// `changeable:0` — never an auto-switch/fallback target,
+  /// never the persisted default, never in aggregate search;
+  /// manual entry still opens it), 1 = switchable (default),
+  /// 2 = the user closed switching for this site; 2 is a
+  /// runtime state persisted with the site and merged back
+  /// over a reloaded config whose value is 1, while a config
+  /// value of 0 overrides the user state. Configs normally
+  /// only write 0/1.
+  final int changeable;
   final bool filterable;
+
+  /// Currently switchable-to (auto 换源/fallback/aggregate
+  /// targets): only tri-state 1. Both the config lock (0) and
+  /// the user's own close (2) exclude the site.
+  bool get isChangeable => changeable == 1;
+
+  /// Config-locked (`changeable:0`): UI must not offer to
+  /// re-enable switching, and the site must not become the
+  /// persisted default site.
+  bool get changeableLocked => changeable == 0;
+
+  /// Normalise a raw config/persisted `changeable` value
+  /// (0/1/2, bool, or numeric string) to the tri-state.
+  /// Anything unrecognised degrades to 1 (switchable), the
+  /// upstream default.
+  static int normalizeChangeable(dynamic raw) {
+    if (raw == null) return 1;
+    if (raw is bool) return raw ? 1 : 0;
+    final v = raw is num ? raw.toInt() : int.tryParse(raw.toString().trim());
+    return (v == 0 || v == 2) ? v! : 1;
+  }
+
+  /// Merge the persisted user state into a freshly parsed
+  /// site list (config reload): a previous `changeable:2`
+  /// (user closed) survives when the new config says 1; a
+  /// new config `changeable:0` lock wins over the user
+  /// state; sites are matched by [key]. Sites with no
+  /// previous counterpart keep their parsed value.
+  static List<VodSite> mergeUserChangeable(
+    List<VodSite> fresh,
+    List<VodSite> previous,
+  ) {
+    if (previous.isEmpty) return fresh;
+    final prevByKey = <String, VodSite>{};
+    for (final s in previous) {
+      prevByKey.putIfAbsent(s.key, () => s);
+    }
+    return [
+      for (final s in fresh)
+        if (s.changeable == 1 && prevByKey[s.key]?.changeable == 2)
+          s.copyWith(changeable: 2)
+        else
+          s,
+    ];
+  }
 
   /// Config-declared category whitelist (`categories` field); empty = all.
   final List<String> categories;
@@ -553,6 +635,7 @@ class VodSite {
     String? jarUrl,
     String? jarMd5,
     List<String>? vipFlags,
+    int? changeable,
   }) => VodSite(
     key: key,
     name: name,
@@ -563,6 +646,7 @@ class VodSite {
     ext: ext,
     searchable: searchable,
     quickSearch: quickSearch,
+    changeable: changeable ?? this.changeable,
     filterable: filterable,
     categories: categories,
     probedApi: probedApi ?? this.probedApi,
@@ -582,6 +666,9 @@ class VodSite {
     if (ext.isNotEmpty) 'ext': ext,
     'searchable': searchable,
     'quickSearch': quickSearch,
+    // Tri-state persisted verbatim so a user-closed 2
+    // survives restarts and merges over config reloads.
+    'changeable': changeable,
     'filterable': filterable,
     if (categories.isNotEmpty) 'categories': categories,
     if (probedApi.isNotEmpty) 'probedApi': probedApi,
@@ -601,7 +688,12 @@ class VodSite {
     searchable: j['searchable'] == null
         ? true
         : (j['searchable'] == true || j['searchable'] == 1),
-    quickSearch: j['quickSearch'] == true || j['quickSearch'] == 1,
+    // Missing quickSearch defaults to 1 (upstream); only an
+    // explicit false/0 opts out.
+    quickSearch: j['quickSearch'] == null
+        ? true
+        : (j['quickSearch'] == true || j['quickSearch'] == 1),
+    changeable: normalizeChangeable(j['changeable']),
     filterable: j['filterable'] == null
         ? true
         : (j['filterable'] == true || j['filterable'] == 1),
@@ -618,22 +710,42 @@ class VodSite {
   );
 }
 
-/// What a TVBox `parses` entry actually is (v0.25).
+/// What a TVBox `parses` entry actually is (v0.25, extended
+/// v0.28.13 for the FongMi semantic drift).
 ///
-/// Verified TVBox/FongMi semantics: `type:0` = ordinary Web parse,
-/// `type:1` = ordinary Json parse — both carry a real http(s) URL
-/// and are directly callable. `type:2` entries are batch markers
-/// (`url:"Parallel"` 并行 / `url:"Sequence"` 轮询 over the Json
-/// interfaces) and `type:3` entries are aggregate markers
-/// (`url:"Demo"` Json聚合 / `url:"Web"` Web聚合). The marker word
-/// is NOT an address: requesting it (the pre-v0.25 bug, often with
-/// a random uniqueness suffix like `DemoYlvgiJCkcA4WI4GK9NQh`)
-/// only yields `No host specified in URI`. Aggregates are expanded
-/// into the ordinary interfaces they cover — see
-/// `PlaybackFallbackChain.planParses` — and are never requested.
+/// Two dialects share the `type` numbers, told apart by the
+/// `url` shape — the marker word always wins:
+/// - Classic TVBox: `type:0` Web parse / `type:1` Json parse
+///   (real http(s) URL, directly callable); `type:2` batch
+///   markers (`url:"Parallel"` 并行 / `url:"Sequence"` 轮询）;
+///   `type:3` aggregate markers (`url:"Demo"` Json聚合 /
+///   `url:"Web"` Web聚合）.
+/// - Current FongMi: `type:2` = jar Json extension
+///   (jsonExt), `type:3` = jar Mix aggregate (jsonExtMix,
+///   flag-matched), `type:4` = parallel attempt over the
+///   other interfaces. A type2/3 entry carrying a real
+///   http(s) URL is the FongMi form, NOT a classic marker —
+///   misreading it as an aggregate (the pre-v0.28.13 type3
+///   bug) silently dropped the interface itself.
+/// The marker word is NOT an address: requesting it (the
+/// pre-v0.25 bug, often with a random uniqueness suffix like
+/// `DemoYlvgiJCkcA4WI4GK9NQh`) only yields `No host specified
+/// in URI`. Aggregates are expanded into the ordinary
+/// interfaces they cover — see
+/// `PlaybackFallbackChain.planParses` — and are never
+/// requested. jarJson/mix entries with a real URL stay
+/// callable over HTTP (Json-parse shaped) until the jar
+/// jsonExt/mixExt reflection lands; they are never expanded
+/// away as aggregates.
 enum ParseKind {
   /// Ordinary callable interface (type 0/1, real http(s) URL).
   normal,
+
+  /// FongMi `type:2` with a real URL: jar Json extension.
+  jarJson,
+
+  /// FongMi `type:3` with a real URL: jar Mix aggregate.
+  mix,
 
   /// `Demo` marker: aggregate over the Json (type 1) interfaces.
   jsonAggregate,
@@ -641,7 +753,8 @@ enum ParseKind {
   /// `Web` marker: aggregate over the Web (type 0) interfaces.
   webAggregate,
 
-  /// `Parallel` marker: race the Json interfaces in parallel.
+  /// `Parallel` marker / FongMi `type:4`: race interfaces
+  /// in parallel.
   parallel,
 
   /// `Sequence` marker: try the Json interfaces one by one.
@@ -651,6 +764,8 @@ enum ParseKind {
 extension ParseKindLabel on ParseKind {
   String get label => switch (this) {
     ParseKind.normal => '普通解析',
+    ParseKind.jarJson => 'Jar Json解析',
+    ParseKind.mix => 'Mix聚合解析',
     ParseKind.jsonAggregate => 'Json聚合',
     ParseKind.webAggregate => 'Web聚合',
     ParseKind.parallel => '并行聚合',
@@ -708,29 +823,53 @@ class ParseInterface {
     return uri.scheme == 'http' || uri.scheme == 'https' || uri.scheme.isEmpty;
   }
 
-  /// Semantic kind: the marker word wins; otherwise `type:3` is an
-  /// aggregate and `type:2/4` without a callable URL are batch
-  /// markers. `type:0/1` — and any entry carrying a real http(s)
-  /// URL under an ambiguous type (some forks use `type:2` for a
-  /// Json-extension interface) — stay ordinary callable interfaces,
-  /// so proven Json parses are never misclassified as aggregates.
+  /// Semantic kind, by `url` shape first (v0.28.13):
+  /// 1. A marker word (`Demo`/`Web`/`Parallel`/`Sequence` +
+  ///    suffix) is always the classic aggregate, whatever
+  ///    the type says.
+  /// 2. `type:4` is the FongMi parallel attempt (classic
+  ///    TVBox has no type4; the old sequence reading was a
+  ///    guess) — an aggregate strategy, never an address,
+  ///    even if a stray URL rides along.
+  /// 3. `type:2`/`type:3` with a real http(s) URL are the
+  ///    FongMi jar Json / Mix forms — callable interfaces,
+  ///    never classic aggregates.
+  /// 4. `type:2`/`type:3` with no usable URL keep the
+  ///    classic aggregate reading (Parallel / Demo): a
+  ///    url-less FongMi ext entry cannot be called anyway,
+  ///    and expanding to the Json pool is the safe fallback.
+  /// 5. Everything else is an ordinary interface.
   ParseKind get kind {
     final marker = markerKindOf(url);
     if (marker != null) return marker;
-    if (type == 3) return ParseKind.jsonAggregate;
-    if (!_hasHttpUrl) {
-      if (type == 2) return ParseKind.parallel;
-      if (type == 4) return ParseKind.sequence;
+    if (type == 4) return ParseKind.parallel;
+    if (_hasHttpUrl) {
+      if (type == 2) return ParseKind.jarJson;
+      if (type == 3) return ParseKind.mix;
+      return ParseKind.normal;
     }
+    if (type == 2) return ParseKind.parallel;
+    if (type == 3) return ParseKind.jsonAggregate;
     return ParseKind.normal;
   }
 
-  bool get isAggregate => kind != ParseKind.normal;
+  /// Aggregate *strategies* that expand to other interfaces
+  /// and must never be requested. jarJson/mix are interfaces
+  /// in their own right, not strategies.
+  bool get isAggregate => switch (kind) {
+    ParseKind.jsonAggregate ||
+    ParseKind.webAggregate ||
+    ParseKind.parallel ||
+    ParseKind.sequence => true,
+    ParseKind.normal || ParseKind.jarJson || ParseKind.mix => false,
+  };
 
-  /// True only for an ordinary interface with a real http(s)
-  /// address — the only entries that may ever receive an HTTP
-  /// request. Aggregate markers and host-less junk are excluded.
-  bool get isCallable => kind == ParseKind.normal && _hasHttpUrl;
+  /// True only for an interface with a real http(s) address
+  /// — the only entries that may ever receive an HTTP
+  /// request. Aggregate markers and host-less junk are
+  /// excluded; jarJson/mix with a real URL are included
+  /// (called Json-parse style until jar ext reflection).
+  bool get isCallable => !isAggregate && _hasHttpUrl;
 
   ParseInterface copyWith({
     String? name,

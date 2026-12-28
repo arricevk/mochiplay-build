@@ -23,12 +23,37 @@
 ///    keys into `NewWexFnw_preferences` (+ fallbacks). Logout
 ///    writes a seed-only file; native then removes every known
 ///    credential key from those preference files.
-/// 2. [mergeExt] — pan fields merged into JSON/empty site ext, the
+/// 2. Six credential channels (P0, MisaTV spider_env interface
+///    facts, yagami-hue/MisaTV — see THIRD-PARTY-NOTICES.md):
+///    jar spiders do not read ext cookies, each shell reads its
+///    own fixed location, and a jar may clear/rewrite those files,
+///    so every channel is rewritten before every spider call
+///    ([ensureBeforeSpiderCall], hooked in SpiderJarService.call)
+///    as well as on login/logout ([update]):
+///    (a) wex bare-cookie files under `files/TV` candidate roots,
+///    (b) `NewWexFnw_preferences` — written natively from
+///        [syncFile] (Dart must not edit SharedPreferences XML
+///        behind the native in-process cache); Dart verifies the
+///        sync file by readback and reports prefs XML state,
+///    (c) aowu `files/aowu` candidate roots (only our known
+///        credential filenames are written/removed; the jar's own
+///        jar/db/auth files there are never touched),
+///    (d) Pizazz `cache/tvbox-ext/TVBox/*.txt` JSON,
+///    (e) fty `files/tvfan/Cloud-drive.txt` JSON,
+///    (f) TVBox site-cookie files `files/TVBox/*.txt` (empty
+///        placeholder on logout so the relay `/file` read stays
+///        a 200-empty instead of a 404).
+///    Channels are exception-isolated: one failing channel/file
+///    never blocks the rest. Every write is read back and checked
+///    by length + fingerprint; logout (full or per-drive) cleans
+///    every channel, not just the preferences.
+/// 3. [mergeExt] — pan fields merged into JSON/empty site ext, the
 ///    channel spiders that parse ext for tokens use.
-/// 3. Host-side pan resolve (PanShare) remains the fallback when a
+/// 4. Host-side pan resolve (PanShare) remains the fallback when a
 ///    spider still returns a share link.
 ///
-/// Credential values are never logged — only drive ids and lengths.
+/// Credential values are never logged — only drive ids, lengths
+/// and field presence.
 library;
 
 import 'dart:convert';
@@ -36,6 +61,60 @@ import 'dart:io';
 
 import 'cloud_drives.dart';
 import 'error_log.dart';
+
+/// Filesystem roots the six credential channels are derived from.
+/// On Android `Directory.systemTemp` is the app cache dir
+/// (`<appDir>/cache`), so filesDir/shared_prefs/app_TV are its
+/// siblings. Tests inject a temp app dir instead.
+class PanChannelRoots {
+  const PanChannelRoots({required this.cacheDir, required this.appDir});
+
+  final String cacheDir;
+  final String appDir;
+
+  String get filesDir => '$appDir/files';
+}
+
+/// Outcome of one channel in a [PanConfigSync.syncChannels] run.
+/// Counts and failure labels only — failure labels carry the
+/// channel, file basename and error type, never a credential
+/// value or a full path.
+class PanChannelOutcome {
+  int written = 0;
+  int verified = 0;
+  int removed = 0;
+  final List<String> failures = [];
+  final List<String> notes = [];
+
+  /// Preference keys still present in the prefs XML for drives
+  /// that are logged out (key names only). Dart cannot remove
+  /// them safely (native SharedPreferences cache); native cleanup
+  /// must honour [PanConfigSync.knownKeys] for this to clear.
+  final List<String> staleKeys = [];
+
+  bool get ok => failures.isEmpty;
+
+  String summary(String channel) =>
+      '$channel:w=$written v=$verified r=$removed f=${failures.length}'
+      '${staleKeys.isEmpty ? '' : ' stale=${staleKeys.join(',')}'}';
+}
+
+/// Result of one six-channel sync run.
+class PanChannelSyncResult {
+  PanChannelSyncResult(this.channels);
+
+  /// Channel name -> outcome, in channel order.
+  final Map<String, PanChannelOutcome> channels;
+
+  bool get ok => channels.values.every((o) => o.ok);
+
+  List<String> get failures => [
+    for (final e in channels.entries) ...e.value.failures,
+  ];
+
+  String summary() =>
+      channels.entries.map((e) => e.value.summary(e.key)).join(' ');
+}
 
 class PanConfigSync {
   PanConfigSync._();
@@ -70,6 +149,13 @@ class PanConfigSync {
     // Wex_GuangYa_Cache takes the credential JSON;
     // Wex_guangya_token the bare access_token.
     'guangya': ['Wex_GuangYa_Cache', 'Wex_guangya_token'],
+    // MisaTV spider_env.dart _wexPrefKeys (yagami-hue/MisaTV):
+    // extra Wex 配置中心 slots the shell also reads.
+    'bilibili': ['Wex_bili_cookie'],
+    'yihaopan': ['Wex_pan1me_cookie'],
+    'panlian': ['Wex_panlian_account'],
+    'guazai': ['Wex_guanying_cookie'],
+    'woniu4k': ['Wex_WoNiu4K_Cookie'],
   };
 
   /// Keys written by older versions; native removes them on
@@ -116,6 +202,43 @@ class PanConfigSync {
 
   static bool get hasAny => _credentials.isNotEmpty;
 
+  /// Session refresher installed by AppState (v0.28.10, MisaTV
+  /// refreshDriveSession behaviour): probe the drive's member
+  /// endpoint, absorb rotated Set-Cookie segments, persist the
+  /// refreshed credential and re-sync. Returns true when the
+  /// session is alive. Without this, auth retry only rewrote the
+  /// same stale/guest cookie and the shell kept answering auth.
+  static Future<bool> Function(String driveId)? sessionRefresher;
+
+  /// In-flight refresh per drive (v0.28.11): auth errors can fire
+  /// from several sites/lines at once, and each refresh saves the
+  /// account + rewrites the sync file, which natively evicts every
+  /// spider instance and re-runs every jar Init. Concurrent
+  /// refreshes of one drive share a single run instead of
+  /// storming that eviction path while other calls execute.
+  static final _refreshInFlight = <String, Future<bool>>{};
+
+  static Future<bool> refreshSession(String driveId) {
+    final running = _refreshInFlight[driveId];
+    if (running != null) return running;
+    final refresher = sessionRefresher;
+    if (refresher == null || credentialFor(driveId).isEmpty) {
+      return Future.value(false);
+    }
+    final future = () async {
+      try {
+        return await refresher(driveId)
+            .timeout(const Duration(seconds: 25));
+      } catch (_) {
+        return false;
+      } finally {
+        _refreshInFlight.remove(driveId);
+      }
+    }();
+    _refreshInFlight[driveId] = future;
+    return future;
+  }
+
   static String credentialFor(String driveId) => _credentials[driveId] ?? '';
 
   /// access_token inside a JSON credential (迅雷/光鸭), '' when the
@@ -133,8 +256,42 @@ class PanConfigSync {
   }
 
   /// Flat preference map the native side writes verbatim.
+  static int _syncNonce = 0;
+
+  /// Force native to treat the next sync as a credential change
+  /// (evict spider instances + re-run Init + rewrite every
+  /// channel), used by the auth-retry path in spider_jar.play.
+  ///
+  /// v0.28.11 throttle: every nonce bump is a full evict+re-Init
+  /// storm natively, and auth errors repeat per line/site — bumps
+  /// inside [rewriteThrottle] of the last one are coalesced (the
+  /// instances were just rebuilt with the current credentials;
+  /// bumping again only re-runs Init under in-flight calls).
+  /// A credential change via [update] re-arms the throttle.
+  /// [force] is for the manual self-check resync.
+  static const rewriteThrottle = Duration(seconds: 20);
+  static DateTime? _lastRewriteAt;
+
+  static void rewriteSyncFile({bool force = false, DateTime? now}) {
+    final at = now ?? DateTime.now();
+    final last = _lastRewriteAt;
+    if (!force && last != null && at.difference(last) < rewriteThrottle) {
+      return;
+    }
+    _lastRewriteAt = at;
+    _syncNonce++;
+    writeSyncFile();
+  }
+
   static Map<String, String> preferenceMap() {
     final out = <String, String>{seedKey: seedValue};
+    // No nonce on a seed-only (logged-out) map: native treats
+    // "any key besides the seed" as "has credentials", so a
+    // leftover nonce after an auth-retry rewrite used to suppress
+    // the native logout cleanup of every preference key.
+    if (_syncNonce > 0 && _credentials.isNotEmpty) {
+      out['_mochi_sync_nonce'] = '$_syncNonce';
+    }
     _credentials.forEach((driveId, credential) {
       for (final key in prefKeys[driveId] ?? const <String>[]) {
         // JSON-credential drives: the *Cfg/*Cache key takes the
@@ -156,13 +313,35 @@ class PanConfigSync {
   /// safe: file errors never break login/startup. An empty account
   /// list (logout) writes the seed-only file, which is native's
   /// signal to remove every known credential key.
-  static void update(Iterable<CloudAccount> accounts) {
-    _credentials = {
+  /// [authoritative] false = the account list may be incomplete
+  /// because the encrypted store could not be read this launch
+  /// (v0.28.11 startup race: decrypt failure used to surface as
+  /// "无登录", write the seed-only sync file, and natively clear
+  /// every credential + evict/re-Init all spiders — then the real
+  /// login synced moments later and stormed again). A
+  /// non-authoritative empty update keeps the previous registry
+  /// and sync file untouched; a real logout stays authoritative.
+  static void update(
+    Iterable<CloudAccount> accounts, {
+    bool authoritative = true,
+  }) {
+    final next = {
       for (final a in accounts)
         if (prefKeys.containsKey(a.kind.name) &&
             _accountCredential(a).isNotEmpty)
           a.kind.name: _accountCredential(a),
     };
+    if (!authoritative && next.isEmpty && _credentials.isNotEmpty) {
+      ErrorLog.breadcrumb(
+        'pan-sync',
+        '凭据读取不完整，保留上次同步 ${syncSummary()}',
+      );
+      return;
+    }
+    final changed = next.length != _credentials.length ||
+        next.entries.any((e) => _credentials[e.key] != e.value);
+    _credentials = next;
+    if (changed) _lastRewriteAt = null;
     writeSyncFile();
   }
 
@@ -171,13 +350,80 @@ class PanConfigSync {
   /// v0.28.5 skipped those accounts entirely.
   static String _accountCredential(CloudAccount a) {
     final credential = a.credential.trim();
-    if (credential.isNotEmpty) return credential;
-    return a.extra['token']?.trim() ?? '';
+    final raw = credential.isNotEmpty
+        ? credential
+        : a.extra['token']?.trim() ?? '';
+    return normalizeCredential(a.kind.name, raw);
+  }
+
+  /// Drives whose credential is a `a=1; b=2` cookie string (as
+  /// opposed to a bare token or a JSON blob).
+  static const cookieDrives = <String>{
+    'quark',
+    'uc',
+    'baidu',
+    'pan115',
+    'pan123',
+    'tianyi',
+    'mobile139',
+    'bilibili',
+    'yihaopan',
+    'panlian',
+    'guazai',
+    'woniu4k',
+  };
+
+  /// Clean a stored credential before it is written to spider
+  /// preferences (v0.28.8). Harvested/pasted cookies can carry a
+  /// `Cookie:` prefix, surrounding quotes, CR/LF from a wrapped
+  /// paste, or empty segments; spiders that segment-parse the
+  /// value then miss `__pus`/`__puus` and report the misleading
+  /// “[quark](auth) 还没有配置夸克 Cookie” even though a long
+  /// cookie was synced. Cookie drives are rebuilt segment by
+  /// segment (`name=value` joined with `; `, first occurrence of
+  /// a name wins — WebView harvests can repeat a segment with a
+  /// stale value later in the string); token/JSON drives only
+  /// get the outer cleanup so their payload stays verbatim.
+  static String normalizeCredential(String driveId, String raw) {
+    var value = raw.trim();
+    if (value.isEmpty) return '';
+    if (value.toLowerCase().startsWith('cookie:')) {
+      value = value.substring('cookie:'.length).trim();
+    }
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.substring(1, value.length - 1).trim();
+    }
+    value = value.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+    if (!cookieDrives.contains(driveId) || !value.contains('=')) {
+      return value;
+    }
+    final seen = <String>{};
+    final parts = <String>[];
+    for (final part in value.split(';')) {
+      final segment = part.trim();
+      final eq = segment.indexOf('=');
+      if (eq <= 0) continue;
+      final name = segment.substring(0, eq).trim();
+      final segmentValue = segment.substring(eq + 1).trim();
+      if (name.isEmpty || segmentValue.isEmpty) continue;
+      if (name.contains(r'$')) continue;
+      if (!seen.add(name)) continue;
+      parts.add('$name=$segmentValue');
+    }
+    return parts.isEmpty ? value : parts.join('; ');
   }
 
   static void resetForTest() {
     _credentials = const {};
     _lastSummary = '';
+    _lastRewriteAt = null;
+    _refreshInFlight.clear();
+    rootsOverrideForTest = null;
+    lastChannelResult = null;
+    _lastChannelSummary = '';
+    _removalSignature = null;
   }
 
   static void setForTest(Map<String, String> credentials) =>
@@ -193,19 +439,54 @@ class PanConfigSync {
 
   static String _lastSummary = '';
 
-  /// “quark:len=321 baidu:len=210” — drive ids + lengths only,
-  /// never credential material. Empty when nothing is synced.
+  /// Paired segments whose presence decides whether a spider
+  /// accepts the cookie at all; lengths are reported in
+  /// [syncSummary] so a half-harvested cookie is visible in the
+  /// breadcrumb instead of surfacing later as an auth error.
+  static const summarySegments = <String, List<String>>{
+    'quark': ['__pus', '__puus'],
+    'uc': ['__pus', '__puus'],
+    'baidu': ['BDUSS', 'STOKEN'],
+    'pan115': ['UID', 'SEID'],
+  };
+
+  /// “quark:len=1488[__pus:len=210,__puus:len=180] baidu:len=1220”
+  /// — drive ids + lengths only, never credential material.
+  /// Empty when nothing is synced.
   static String syncSummary() {
     final ids = _credentials.keys.toList()..sort();
-    return ids.map((id) => '$id:len=${_credentials[id]!.length}').join(' ');
+    return ids
+        .map((id) {
+          final credential = _credentials[id]!;
+          final segments = summarySegments[id];
+          if (segments == null) return '$id:len=${credential.length}';
+          final detail = segments
+              .map((name) {
+                final segment = cookieSegment(credential, name);
+                return segment == null
+                    ? '$name:missing'
+                    : '$name:len=${segment.length}';
+              })
+              .join(',');
+          return '$id:len=${credential.length}[$detail]';
+        })
+        .join(' ');
   }
 
-  static void writeSyncFile() => writeSyncFileTo(syncFile);
+  static PanChannelSyncResult? writeSyncFile() => writeSyncFileTo(syncFile);
 
   /// Atomic write (temp file + rename in the same directory) so
   /// native never reads a half-written JSON mid-login. Falls back
-  /// to a direct write when rename is refused.
-  static void writeSyncFileTo(File file) {
+  /// to a direct write when rename is refused. Afterwards the six
+  /// credential channels are (re)written — see [syncChannels].
+  /// Channel roots derive from [file]'s directory when it is an
+  /// Android cache dir; elsewhere (desktop/tests) file channels
+  /// are skipped unless [roots] is given, so a stray sync file in
+  /// a temp dir never sprays credential files around it.
+  static PanChannelSyncResult? writeSyncFileTo(
+    File file, {
+    PanChannelRoots? roots,
+  }) {
     try {
       final text = jsonEncode(preferenceMap());
       final tmp = File('${file.path}.tmp');
@@ -221,14 +502,534 @@ class PanConfigSync {
       final summary = syncSummary();
       if (summary != _lastSummary) {
         _lastSummary = summary;
+        // The absolute path is part of the diagnostic: native
+        // reads cacheDir/pan_sync.json and breadcrumbs
+        // pan-sync-native with the path it checked, so a
+        // Dart/native directory mismatch is visible by comparing
+        // the two lines instead of guessing.
         ErrorLog.breadcrumb(
           'pan-sync',
-          summary.isEmpty ? '已清空（无网盘登录）' : '已同步 $summary',
+          summary.isEmpty
+              ? '已清空（无网盘登录） file=${file.path}'
+              : '已同步 $summary file=${file.path}',
         );
       }
     } catch (_) {
       // Best effort: ext merge + host pan resolve still apply.
     }
+    // File channels run even if the sync-file write failed, and
+    // vice versa: a broken channel must not block the others.
+    return syncChannels(
+      roots: roots ?? rootsOverrideForTest ?? rootsForCacheDir(file.parent),
+      syncFile: file,
+    );
+  }
+
+  /// Rewrite every credential channel before a spider invocation
+  /// (hooked in SpiderJarService.call). A jar may have cleared or
+  /// rewritten the channel files during the previous call, and
+  /// shells cache 配置中心 values at Init, so "written at login"
+  /// is not enough — the current login state is re-asserted here,
+  /// then native re-asserts the preferences from the sync file
+  /// inside the call. Synchronous and best-effort: failures are
+  /// recorded in [lastChannelResult], never thrown into the call.
+  static PanChannelSyncResult? ensureBeforeSpiderCall({
+    PanChannelRoots? roots,
+    File? file,
+  }) => writeSyncFileTo(file ?? syncFile, roots: roots);
+
+  /// Test seam: channel roots to use instead of deriving them
+  /// from the sync file location.
+  static PanChannelRoots? rootsOverrideForTest;
+
+  /// Most recent six-channel run, for the self-check page.
+  static PanChannelSyncResult? lastChannelResult;
+
+  static String _lastChannelSummary = '';
+
+  /// Credential-set signature the last absent-drive removal sweep
+  /// ran for (internal only; contains fingerprints, never logged).
+  /// Present drives are rewritten on every run; the removal sweep
+  /// for absent drives runs whenever the credential set changes
+  /// (login/logout/rotation, first run after start), so a jar
+  /// that later writes its own config-center login file is not
+  /// fought on every call.
+  static String? _removalSignature;
+
+  /// Channel names in run order.
+  static const channelNames = <String>[
+    'wex-files',
+    'wex-prefs',
+    'aowu',
+    'pizazz',
+    'fty-cloud-drive',
+    'tvbox-site-cookie',
+  ];
+
+  /// Bare-cookie candidate filenames per drive for the wex file
+  /// channel (and, under its own roots, aowu). Every candidate is
+  /// written: shells disagree on the exact name. Drives without
+  /// an entry (yihaopan/panlian/guazai/woniu4k slots) are
+  /// preferences-only — no file channel is known for them.
+  static const wexFileNames = <String, List<String>>{
+    'quark': ['.quarkcookie', 'quark_cookie.txt'],
+    'uc': ['.ucpancookie', 'uc_cookie.txt'],
+    'baidu': ['.baiducookie', 'baidu_cookie.txt', 'baidu.txt'],
+    'pan115': ['.115cookie', '115_cookie.txt', '115.txt'],
+    // Token files take the bare access_token, not the credential
+    // JSON (the JSON form belongs in thunderCfg/Wex_GuangYa_Cache).
+    'xunlei': [
+      '.xunleitoken',
+      '.xunleicookie',
+      'xunlei_token.txt',
+      'xunlei_cookie.txt',
+      'xunlei.txt',
+    ],
+    'guangya': [
+      '.guangyatoken',
+      '.guangyacookie',
+      'guangya_token.txt',
+      'guangya_cookie.txt',
+      'guangya.txt',
+    ],
+    'bilibili': ['bili_cookie.txt', '.bilicookie'],
+    'aliyun': ['.alitoken', 'aliyun_token.txt', 'ali_token.txt'],
+    'pan123': ['.123cookie', '123_cookie.txt'],
+    'tianyi': ['.189cookie', '189_cookie.txt', 'tianyi_cookie.txt'],
+    'mobile139': ['.139cookie', '139_cookie.txt'],
+  };
+
+  /// aowu `.auth` file stem per drive (native syncPanFiles shape:
+  /// `{"cookie":…,"value":…}` carrying the full credential).
+  static const aowuAuthStems = <String, String>{
+    'quark': 'quark',
+    'uc': 'uc',
+    'baidu': 'baidu',
+    'pan115': '115',
+    'xunlei': 'thunder',
+    'guangya': 'guangya',
+    'bilibili': 'bili',
+    'aliyun': 'aliyun',
+    'pan123': 'pan123',
+    'tianyi': 'tianyi',
+    'mobile139': 'mobile139',
+  };
+
+  /// Pizazz/太太太硬了 JSON files under `cache/tvbox-ext/TVBox`.
+  static const pizazzFiles = <String, String>{
+    'quark': 'quark_cookie.txt',
+    'uc': 'uc_cookie.txt',
+    'baidu': 'baidu.txt',
+    'aliyun': 'aliyun.txt',
+  };
+
+  /// fty `tvfan/Cloud-drive.txt` JSON keys per drive. The first
+  /// two are the documented fty keys; the rest mirror the native
+  /// syncPanFiles table plus the remaining drives, so a shell
+  /// reading any of them sees the current login.
+  static const cloudDriveKeys = <String, String>{
+    'quark': 'quarkCookie',
+    'uc': 'ucCookie',
+    'baidu': 'baiduCookie',
+    'pan115': '115Cookie',
+    'bilibili': 'biliCookie',
+    'xunlei': 'xunleiToken',
+    'guangya': 'guangyaToken',
+    'aliyun': 'aliyunToken',
+    'pan123': '123Cookie',
+    'tianyi': '189Cookie',
+    'mobile139': '139Cookie',
+  };
+
+  /// TVBox site-cookie files under `TVBox/` (read back through
+  /// the local relay `/file` route as a bare Cookie/token).
+  static const tvboxSiteFiles = <String, String>{
+    'bilibili': 'bili_cookie.txt',
+    'pan115': '115.txt',
+    'xunlei': 'xunlei_token.txt',
+    'guangya': 'guangya_token.txt',
+  };
+
+  /// The bare form of a drive credential for file channels:
+  /// cookie/token drives verbatim; JSON-credential drives
+  /// （迅雷/光鸭） contribute their bare access_token.
+  static String bareCredential(String driveId) {
+    final credential = credentialFor(driveId);
+    if (credential.isEmpty) return '';
+    if (driveId == 'xunlei' || driveId == 'guangya') {
+      final token = jsonAccessToken(credential);
+      return token.isNotEmpty ? token : credential;
+    }
+    return credential;
+  }
+
+  /// Derive channel roots from an Android cache dir
+  /// (`<appDir>/cache` or `code_cache`); null anywhere else.
+  static PanChannelRoots? rootsForCacheDir(Directory cacheDir) {
+    final name = cacheDir.path.split('/').last;
+    if (name != 'cache' && name != 'code_cache') return null;
+    return PanChannelRoots(
+      cacheDir: cacheDir.path,
+      appDir: cacheDir.parent.path,
+    );
+  }
+
+  /// Length+fingerprint identity of [value] for readback checks.
+  /// FNV-1a over UTF-8; internal comparison only, never logged.
+  static String _fingerprint(String value) {
+    var hash = 0xcbf29ce484222325;
+    for (final byte in utf8.encode(value)) {
+      hash ^= byte;
+      hash = (hash * 0x100000001b3) & 0xffffffffffffffff;
+    }
+    return '${value.length}:${hash.toRadixString(16)}';
+  }
+
+  static String _credentialSignature() {
+    final ids = _credentials.keys.toList()..sort();
+    return ids.map((id) => '$id=${_fingerprint(_credentials[id]!)}').join('|');
+  }
+
+  /// Write all six credential channels for the current login
+  /// state under [roots], cleaning absent drives from every
+  /// channel. Returns null when [roots] is null (no Android app
+  /// dir to derive). Each channel — and each file inside it — is
+  /// exception-isolated; the outcome is in the returned result
+  /// and [lastChannelResult]. Logs drive ids/lengths/field
+  /// presence and per-channel counts only, on change or failure.
+  static PanChannelSyncResult? syncChannels({
+    PanChannelRoots? roots,
+    File? syncFile,
+  }) {
+    final r = roots ?? rootsOverrideForTest;
+    if (r == null) return null;
+    final signature = _credentialSignature();
+    final removalSweep = _removalSignature != signature;
+    // Same path+content written by two channels in one run is
+    // verified once (wex spray roots overlap the TVBox root).
+    final done = <String, String>{};
+
+    bool writeVerified(
+      String channel,
+      PanChannelOutcome outcome,
+      File file,
+      String content,
+    ) {
+      final seen = done[file.path];
+      if (seen != null && seen == _fingerprint(content)) {
+        outcome.verified++;
+        return true;
+      }
+      try {
+        file.parent.createSync(recursive: true);
+        String? existing;
+        try {
+          if (file.existsSync()) existing = file.readAsStringSync();
+        } catch (_) {
+          existing = null;
+        }
+        if (existing != content) {
+          final tmp = File('${file.path}.mochi.tmp');
+          tmp.writeAsStringSync(content, flush: true);
+          try {
+            tmp.renameSync(file.path);
+          } catch (_) {
+            file.writeAsStringSync(content, flush: true);
+            try {
+              tmp.deleteSync();
+            } catch (_) {}
+          }
+          outcome.written++;
+        }
+        final readback = file.readAsStringSync();
+        if (_fingerprint(readback) != _fingerprint(content)) {
+          outcome.failures.add(
+            '$channel:${file.path.split('/').last}'
+            ':readback-mismatch len=${readback.length}/${content.length}',
+          );
+          return false;
+        }
+        done[file.path] = _fingerprint(content);
+        outcome.verified++;
+        return true;
+      } catch (e) {
+        outcome.failures.add(
+          '$channel:${file.path.split('/').last}:${e.runtimeType}',
+        );
+        return false;
+      }
+    }
+
+    void removeFile(String channel, PanChannelOutcome outcome, File file) {
+      try {
+        if (file.existsSync()) {
+          file.deleteSync();
+          outcome.removed++;
+        }
+        if (file.existsSync()) {
+          outcome.failures.add(
+            '$channel:${file.path.split('/').last}:still-present',
+          );
+        } else {
+          outcome.verified++;
+        }
+      } catch (e) {
+        outcome.failures.add(
+          '$channel:${file.path.split('/').last}:${e.runtimeType}',
+        );
+      }
+    }
+
+    Map<String, dynamic> readJsonObject(File file) {
+      try {
+        if (!file.existsSync()) return {};
+        final decoded = jsonDecode(file.readAsStringSync());
+        if (decoded is Map) return decoded.cast<String, dynamic>();
+      } catch (_) {
+        // Corrupt/foreign content: start fresh, our keys win.
+      }
+      return {};
+    }
+
+    final outcomes = <String, PanChannelOutcome>{
+      for (final name in channelNames) name: PanChannelOutcome(),
+    };
+
+    void runChannel(String name, void Function(PanChannelOutcome) body) {
+      final outcome = outcomes[name]!;
+      try {
+        body(outcome);
+      } catch (e) {
+        // Channel-level isolation: record and let the rest run.
+        outcome.failures.add('$name:channel:${e.runtimeType}');
+      }
+    }
+
+    // (a) wex bare-cookie files. Candidate roots mirror the
+    // native spray (filesDir/TV, filesDir/files/TV, getDir("TV")
+    // = app_TV, cacheDir/files/TV); external-files roots remain
+    // native-only (not derivable from Dart).
+    runChannel('wex-files', (outcome) {
+      final roots = [
+        '${r.filesDir}/TV',
+        '${r.filesDir}/files/TV',
+        '${r.appDir}/app_TV',
+        '${r.cacheDir}/files/TV',
+      ];
+      wexFileNames.forEach((driveId, names) {
+        final value = bareCredential(driveId);
+        for (final root in roots) {
+          for (final name in names) {
+            final file = File('$root/$name');
+            if (value.isNotEmpty) {
+              writeVerified('wex-files', outcome, file, value);
+            } else if (removalSweep) {
+              removeFile('wex-files', outcome, file);
+            }
+          }
+        }
+      });
+    });
+
+    // (b) NewWexFnw_preferences: native writes the real
+    // SharedPreferences from the sync file inside every spider
+    // call. Dart verifies the sync file by readback and inspects
+    // the prefs XML (length/fingerprint/field presence only);
+    // editing the XML here would be overwritten by the native
+    // in-process cache and is deliberately not attempted.
+    runChannel('wex-prefs', (outcome) {
+      final expected = preferenceMap();
+      if (syncFile != null) {
+        try {
+          final decoded = jsonDecode(syncFile.readAsStringSync());
+          final map = decoded is Map ? decoded : const {};
+          expected.forEach((key, value) {
+            final got = map[key]?.toString() ?? '';
+            if (_fingerprint(got) == _fingerprint(value)) {
+              outcome.verified++;
+            } else {
+              outcome.failures.add(
+                'wex-prefs:sync-file:$key len=${got.length}/${value.length}',
+              );
+            }
+          });
+        } catch (e) {
+          outcome.failures.add('wex-prefs:sync-file:${e.runtimeType}');
+        }
+      }
+      for (final name in const ['NewWexFnw_preferences', 'NewWexFnw']) {
+        final xml = File('${r.appDir}/shared_prefs/$name.xml');
+        if (!xml.existsSync()) {
+          outcome.notes.add('prefs-xml-absent:$name');
+          continue;
+        }
+        final entries = _parsePrefsXml(xml.readAsStringSync());
+        expected.forEach((key, value) {
+          if (key == seedKey || key == '_mochi_sync_nonce') return;
+          final got = entries[key];
+          if (got == null) {
+            // Native has not run since this login yet; it writes
+            // inside the next spider call. Not a failure here.
+            outcome.notes.add('prefs-missing:$name:$key');
+          } else if (_fingerprint(got) == _fingerprint(value)) {
+            outcome.verified++;
+          } else {
+            outcome.failures.add(
+              'wex-prefs:$name:$key len=${got.length}/${value.length}',
+            );
+          }
+        });
+        for (final key in knownKeys) {
+          final got = entries[key];
+          if (!expected.containsKey(key) &&
+              got != null &&
+              got.isNotEmpty &&
+              !outcome.staleKeys.contains(key)) {
+            outcome.staleKeys.add(key);
+          }
+        }
+      }
+    });
+
+    // (c) aowu: only our known credential filenames are written
+    // or removed; everything else in the directory (the jar's
+    // own jar/db/auth files) is left alone.
+    runChannel('aowu', (outcome) {
+      final roots = [
+        '${r.filesDir}/aowu',
+        '${r.filesDir}/files/aowu',
+        '${r.cacheDir}/files/aowu',
+      ];
+      wexFileNames.forEach((driveId, names) {
+        final value = bareCredential(driveId);
+        final authName = '${aowuAuthStems[driveId]}.auth';
+        for (final root in roots) {
+          for (final name in names) {
+            final file = File('$root/$name');
+            if (value.isNotEmpty) {
+              writeVerified('aowu', outcome, file, value);
+            } else if (removalSweep) {
+              removeFile('aowu', outcome, file);
+            }
+          }
+          final auth = File('$root/$authName');
+          if (value.isNotEmpty) {
+            final full = credentialFor(driveId);
+            writeVerified(
+              'aowu',
+              outcome,
+              auth,
+              jsonEncode({'cookie': full, 'value': full}),
+            );
+          } else if (removalSweep) {
+            removeFile('aowu', outcome, auth);
+          }
+        }
+      });
+    });
+
+    // (d) Pizazz JSON files. Unknown fields are preserved;
+    // quark/UC need nickname/member_type placeholders or the
+    // shell judges the account logged out.
+    runChannel('pizazz', (outcome) {
+      final dir = '${r.cacheDir}/tvbox-ext/TVBox';
+      pizazzFiles.forEach((driveId, name) {
+        final file = File('$dir/$name');
+        final value = bareCredential(driveId);
+        if (value.isEmpty) {
+          removeFile('pizazz', outcome, file);
+          return;
+        }
+        final obj = readJsonObject(file);
+        obj['cookie'] = value;
+        if (driveId == 'quark' || driveId == 'uc') {
+          if ((obj['nickname']?.toString() ?? '').isEmpty) {
+            obj['nickname'] = 'MochiPlay';
+          }
+          if ((obj['member_type']?.toString() ?? '').isEmpty) {
+            obj['member_type'] = '1';
+          }
+        }
+        writeVerified('pizazz', outcome, file, jsonEncode(obj));
+      });
+    });
+
+    // (e) fty Cloud-drive.txt: one JSON object; our keys are
+    // removed for absent drives, unknown keys preserved. An
+    // emptied object stays as `{}` when the file already existed
+    // (fty init reads it unconditionally in some shells).
+    runChannel('fty-cloud-drive', (outcome) {
+      final file = File('${r.filesDir}/tvfan/Cloud-drive.txt');
+      final existed = file.existsSync();
+      final obj = readJsonObject(file);
+      cloudDriveKeys.forEach((driveId, key) {
+        obj.remove(key);
+        final value = bareCredential(driveId);
+        if (value.isNotEmpty) obj[key] = value;
+      });
+      if (obj.isEmpty && !existed) {
+        outcome.verified++;
+        return;
+      }
+      writeVerified('fty-cloud-drive', outcome, file, jsonEncode(obj));
+    });
+
+    // (f) TVBox site-cookie files: bare cookie/token, read back
+    // through the relay `/file` route. Logout writes an empty
+    // placeholder instead of deleting, so that read stays a
+    // 200-empty rather than a 404 the shell may treat as fatal.
+    runChannel('tvbox-site-cookie', (outcome) {
+      final roots = ['${r.filesDir}/TVBox', '${r.cacheDir}/TVBox'];
+      tvboxSiteFiles.forEach((driveId, name) {
+        final value = bareCredential(driveId);
+        for (final root in roots) {
+          writeVerified(
+            'tvbox-site-cookie',
+            outcome,
+            File('$root/$name'),
+            value,
+          );
+        }
+      });
+    });
+
+    if (removalSweep) _removalSignature = signature;
+    final result = PanChannelSyncResult(outcomes);
+    lastChannelResult = result;
+    final summary = '${result.summary()} | ${syncSummary()}';
+    if (summary != _lastChannelSummary || !result.ok) {
+      _lastChannelSummary = summary;
+      ErrorLog.breadcrumb(
+        'pan-channels',
+        summary.trim().endsWith('|')
+            ? '${result.summary()} | （无网盘登录）'
+            : summary,
+      );
+    }
+    return result;
+  }
+
+  /// Parse `<string name="k">v</string>` entries from a
+  /// SharedPreferences XML file (values XML-unescaped).
+  static Map<String, String> _parsePrefsXml(String text) {
+    final out = <String, String>{};
+    for (final m in RegExp(
+      r'<string name="([^"]*)">(.*?)</string>',
+      dotAll: true,
+    ).allMatches(text)) {
+      out[m.group(1)!] = m
+          .group(2)!
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&apos;', "'")
+          .replaceAllMapped(
+            RegExp(r'&#(\d+);'),
+            (e) => String.fromCharCode(int.parse(e.group(1)!)),
+          )
+          .replaceAll('&amp;', '&');
+    }
+    return out;
   }
 
   /// Cookie segment value for [name] in a `a=1; b=2` cookie, or
@@ -316,36 +1117,40 @@ class PanConfigSync {
             '站点线路可能仍报未配置；若播放失败请到网盘页重新登录 115',
           );
         }
+      case 'mobile139':
+        if (!has('authorization')) {
+          warnings.add(
+            '移动云盘 Cookie 缺少 authorization 段，'
+            '站点线路可能仍报未登录；若播放失败请到网盘页重新登录移动云盘',
+          );
+        }
     }
     return warnings;
   }
 
-  /// Merge pan credentials into a site ext. Only empty or
-  /// JSON-object ext is touched — URL/text ext is the spider's own
-  /// parameter and must reach it verbatim. Existing non-empty
-  /// fields in the config win; we only fill gaps.
+  /// Merge pan credentials into a site ext (v0.28.10, MisaTV
+  /// drive_ext.enrichSpiderExt semantics): only JSON-object ext
+  /// is touched — empty ext stays empty (inventing a credential
+  /// JSON changes spider init behaviour) and URL/text ext is the
+  /// spider's own parameter. Current login credentials OVERWRITE
+  /// provider keys: v0.28.9 fill-gaps-only meant a stale cookie
+  /// baked into the config ext could never be replaced.
   static String mergeExt(String ext) {
     if (_credentials.isEmpty) return ext;
     final trimmed = ext.trim();
+    if (!trimmed.startsWith('{')) return ext;
     Map<String, dynamic> map;
-    if (trimmed.isEmpty) {
-      map = <String, dynamic>{};
-    } else if (trimmed.startsWith('{')) {
-      try {
-        final decoded = jsonDecode(trimmed);
-        if (decoded is! Map) return ext;
-        map = decoded.cast<String, dynamic>();
-      } catch (_) {
-        return ext;
-      }
-    } else {
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map) return ext;
+      map = decoded.cast<String, dynamic>();
+    } catch (_) {
       return ext;
     }
     var changed = false;
     _credentials.forEach((driveId, credential) {
       for (final key in extKeys[driveId] ?? const <String>[]) {
-        final existing = map[key]?.toString().trim() ?? '';
-        if (existing.isEmpty) {
+        if (map[key]?.toString() != credential) {
           map[key] = credential;
           changed = true;
         }
@@ -420,5 +1225,97 @@ class PanConfigSync {
               '多半是登录已失效或 Cookie 不完整，请到网盘页重新登录$label后重试'
         : '这条线路需要$label登录：请到网盘页登录$label后重试'
               '（登录一次即可，凭据会自动同步给站点，无需再去配置中心填 Cookie）';
+  }
+
+  /// One-tap resync for the self-check page: rewrite the sync
+  /// file with a fresh nonce so native evicts spider instances
+  /// and rewrites every channel on its next call.
+  static void resyncNow() {
+    writeSyncFile();
+    rewriteSyncFile(force: true);
+    ErrorLog.breadcrumb('pan-sync', '手动重新同步 ${syncSummary()}');
+  }
+
+  /// End-to-end sync self-check (v0.28.10): source credentials,
+  /// sync file, shared_prefs XML readback and bare-cookie file
+  /// channels — lengths and paths only, never values. The user
+  /// can screenshot this instead of exporting logs.
+  static String selfCheckReport() {
+    final b = StringBuffer();
+    b.writeln('同步摘要：${syncSummary().isEmpty ? "（无网盘登录）" : syncSummary()}');
+    final file = syncFile;
+    b.writeln('同步文件：${file.path}');
+    b.writeln(
+      '  存在=${file.existsSync()}'
+      '${file.existsSync() ? " 大小=${file.lengthSync()} 修改=${file.lastModifiedSync()}" : ""}',
+    );
+    if (file.existsSync()) {
+      try {
+        final map = jsonDecode(file.readAsStringSync()) as Map;
+        final quark = map['Wex_quark_cookie']?.toString() ?? '';
+        b.writeln(
+          '  Wex_quark_cookie 长度=${quark.length}'
+          ' __pus=${cookieSegment(quark, "__pus")?.length ?? "缺"}'
+          ' __puus=${cookieSegment(quark, "__puus")?.length ?? "缺"}',
+        );
+      } catch (e) {
+        b.writeln('  同步文件解析失败：$e');
+      }
+    }
+    // cacheDir sibling dirs: ../shared_prefs, ../files
+    final appDir = file.parent.parent.path;
+    for (final name in const ['NewWexFnw_preferences', 'NewWexFnw']) {
+      final xml = File('$appDir/shared_prefs/$name.xml');
+      var len = -1;
+      if (xml.existsSync()) {
+        final text = xml.readAsStringSync();
+        final m = RegExp(
+          r'<string name="Wex_quark_cookie">(.*?)</string>',
+          dotAll: true,
+        ).firstMatch(text);
+        if (m != null) len = m.group(1)!.length;
+      }
+      b.writeln('prefs $name.xml：存在=${xml.existsSync()} 夸克键长度=$len');
+    }
+    for (final rel in const [
+      'files/TV/.quarkcookie',
+      'files/TV/quark_cookie.txt',
+      'files/TV/.ucpancookie',
+      'files/TV/.baiducookie',
+      'files/TV/.115cookie',
+      'files/aowu/quark.auth',
+      'files/tvfan/Cloud-drive.txt',
+      'files/TVBox/bili_cookie.txt',
+      'files/TVBox/115.txt',
+      'files/TVBox/xunlei_token.txt',
+      'files/TVBox/guangya_token.txt',
+    ]) {
+      final f = File('$appDir/$rel');
+      b.writeln(
+        '文件 $rel：存在=${f.existsSync()}'
+        '${f.existsSync() ? " 大小=${f.lengthSync()}" : ""}',
+      );
+    }
+    for (final name in const [
+      'quark_cookie.txt',
+      'uc_cookie.txt',
+      'baidu.txt',
+      'aliyun.txt',
+    ]) {
+      final pizazz = File('${file.parent.path}/tvbox-ext/TVBox/$name');
+      b.writeln(
+        '文件 cache/tvbox-ext/TVBox/$name：'
+        '存在=${pizazz.existsSync()}'
+        '${pizazz.existsSync() ? " 大小=${pizazz.lengthSync()}" : ""}',
+      );
+    }
+    final channels = lastChannelResult;
+    b.writeln(
+      '六通道：${channels == null ? "（尚未运行/无 app 目录）" : channels.summary()}',
+    );
+    if (channels != null && channels.failures.isNotEmpty) {
+      b.writeln('通道失败：${channels.failures.join('；')}');
+    }
+    return b.toString().trimRight();
   }
 }

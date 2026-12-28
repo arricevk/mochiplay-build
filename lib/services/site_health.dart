@@ -107,6 +107,45 @@ enum SiteCheckDepth { quick, deep }
 bool isCodeExecSite(VodSite site) =>
     site.kind == SiteKind.jar || site.kind == SiteKind.drpy;
 
+/// Non-content sites (v0.28.12): TVBox configs ship pseudo-sites
+/// that carry no browsable catalogue — the Wex 配置中心 (pan
+/// login), 更新日期/公告/说明 banners, donation/about entries.
+/// FongMi/MisaTV keep them in the site list for manual entry but
+/// never treat them as a browsable default; MochiPlay used to
+/// auto-switch INTO them (and screen them), producing the
+/// 配置中心加载失败→追剧秒播→更新日期 chain in the user's
+/// screenshot. Manual picks still open them; automatic paths
+/// (fallback candidates, screening, health sorting head) skip.
+bool isNonContentSite(VodSite site) {
+  final api = site.api.toLowerCase();
+  if (api.contains('wexconfig') || api.contains('configcenter')) {
+    return true;
+  }
+  // Strip decoration (emoji/brackets/separators) before matching
+  // so 🐮配置|中心🐮 and 【更新日期:20261224】 both hit.
+  final name = site.name.replaceAll(
+    RegExp(r'[\s【】\[\]（）()|｜·•\-—_🐮💗💥✨⭐🌟🔥🎬📺⚙️🛠]'),
+    '',
+  );
+  const markers = [
+    '配置中心',
+    '更新日期',
+    '更新时间',
+    '公告',
+    '使用说明',
+    '免责声明',
+    '关于我们',
+    '捐赠',
+    '打赏',
+    '官方网站',
+    '备用地址',
+    '防失联',
+    '扫码登录',
+    '网盘登录',
+  ];
+  return markers.any(name.contains);
+}
+
 class SiteHealth {
   const SiteHealth({
     this.status = SiteHealthStatus.unknown,
@@ -1870,7 +1909,9 @@ class SiteHealthService extends ChangeNotifier {
     final seen = <String>{};
     final deduped = <VodSite>[
       for (final site in sites)
-        if (seen.add(site.fingerprint)) site,
+        // 配置中心/公告 pseudo-sites carry no catalogue; screening
+        // them only burns jar-serial time and skews counts.
+        if (!isNonContentSite(site) && seen.add(site.fingerprint)) site,
     ];
     // Playable skip (deep only): a verified site is not
     // re-walked even on 重新梳理； it still counts as done.
@@ -2574,6 +2615,15 @@ List<VodSite> sortSitesByHealth(
   int latency(VodSite s) => healthOf(s).latencyMs ?? 1 << 30;
   double rate(VodSite s) => healthOf(s).successRate ?? 0.5;
   indexed.sort((a, b) {
+    // Non-content pseudo-sites sink below every real site
+    // (v0.28.12) unless the user favourited one deliberately.
+    final na = isNonContentSite(a.$2) && !favoriteKeys.contains(a.$2.key)
+        ? 1
+        : 0;
+    final nb = isNonContentSite(b.$2) && !favoriteKeys.contains(b.$2.key)
+        ? 1
+        : 0;
+    if (na != nb) return na.compareTo(nb);
     final fa = favoriteKeys.contains(a.$2.key) ? 0 : 1;
     final fb = favoriteKeys.contains(b.$2.key) ? 0 : 1;
     if (fa != fb) return fa.compareTo(fb);
@@ -2607,7 +2657,23 @@ List<VodSite> fallbackCandidates(
   };
   for (final site in sites) {
     if (excludeKeys.contains(site.key)) continue;
+    if (isNonContentSite(site)) continue; // 配置中心/公告 never auto
+    // changeable tri-state (v0.28.13): config-locked (0) and
+    // user-closed (2) sites are never auto-switch targets.
+    if (!site.isChangeable) continue;
     final tier = siteHealthTier(healthOf(site), now, ttl);
+    // Recently-failed pending sites cool down (v0.28.12): the
+    // chain used to hop straight back into a site that failed
+    // minutes ago.
+    if (tier == 2) {
+      final h = healthOf(site);
+      final at = h.checkedAt;
+      if (h.failCount > 0 &&
+          at != null &&
+          now.difference(at) < const Duration(minutes: 10)) {
+        continue;
+      }
+    }
     buckets[tier]?.add(site); // noResource: skipped
   }
   for (final tier in [0, 1]) {
@@ -2621,7 +2687,11 @@ List<VodSite> fallbackCandidates(
       );
     });
   }
-  return [...buckets[0]!, ...buckets[1]!, ...buckets[2]!].take(limit).toList();
+  // Verified sites exist: never gamble on pending (v0.28.12).
+  final verified = [...buckets[0]!, ...buckets[1]!];
+  return (verified.isNotEmpty ? verified : buckets[2]!)
+      .take(limit)
+      .toList();
 }
 
 /// Background screening progress for one refreshed source

@@ -8,6 +8,7 @@ import '../models.dart';
 import '../parsers/header_utils.dart';
 import '../parsers/json_catalog_parser.dart';
 import 'code_exec_guard.dart';
+import 'error_log.dart';
 import 'maccms.dart';
 import 'pan_config_sync.dart';
 import 'pan_share.dart';
@@ -30,7 +31,10 @@ import 'pan_share.dart';
 ///   string. `api` is `csp_Xxx` or a fully-qualified class name;
 ///   `method` is one of homeContent / homeVideoContent /
 ///   categoryContent / detailContent / searchContent /
-///   playerContent, with `args` as documented on [SpiderJarClient].
+///   playerContent / action, with `args` as documented on
+///   [SpiderJarClient]. `action` carries `args: {action: String}`
+///   (the 配置中心 card's Vod action string) and returns the
+///   spider's Result JSON (`web`/`msg`/`list`).
 ///   Instances are cached per jar+api+ext+siteKey natively; calls
 ///   run on a background thread with a 20s timeout.
 /// - `clearCache {}` -> `{ok}`: deletes cached jars and instances.
@@ -62,6 +66,53 @@ class SpiderJarInfo {
   final String path;
   final String md5Actual;
   final bool cached;
+}
+
+/// Jar failure categories, mirroring the native
+/// SpiderJarEngine.JarErrorKind tags (【下载失败】etc. prefixed
+/// to native error messages). Log classification only: the
+/// user still sees the full native message.
+enum SpiderJarErrorKind {
+  download('下载失败'),
+  md5Mismatch('md5不符'),
+  notAJar('非jar文件'),
+  shellRejected('壳拒绝'),
+  initFailed('Init失败'),
+  classMissing('类缺失'),
+  dependencyMissing('依赖缺失'),
+  other('spider错误');
+
+  const SpiderJarErrorKind(this.tag);
+  final String tag;
+}
+
+/// Classify a native spider-jar error message by its
+/// 【tag】prefix, falling back to keyword matching for
+/// messages from older native builds without tags.
+SpiderJarErrorKind classifySpiderJarError(String message) {
+  for (final kind in SpiderJarErrorKind.values) {
+    if (message.contains('【${kind.tag}】')) return kind;
+  }
+  if (message.contains('md5 校验失败')) {
+    return SpiderJarErrorKind.md5Mismatch;
+  }
+  if (message.contains('下载 spider jar 失败') ||
+      message.contains('下载到的不是 jar')) {
+    return message.contains('不是 jar')
+        ? SpiderJarErrorKind.notAJar
+        : SpiderJarErrorKind.download;
+  }
+  if (message.contains('找不到 spider 类')) {
+    return SpiderJarErrorKind.classMissing;
+  }
+  if (message.contains('缺少依赖类')) {
+    return SpiderJarErrorKind.dependencyMissing;
+  }
+  if (message.contains('Init 初始化曾失败') ||
+      message.contains('初始化失败')) {
+    return SpiderJarErrorKind.initFailed;
+  }
+  return SpiderJarErrorKind.other;
 }
 
 class SpiderJarService {
@@ -116,6 +167,14 @@ class SpiderJarService {
     Map<String, Object?> args = const {},
     String siteKey = '',
   }) async {
+    // Six-channel pan credential rewrite before EVERY spider
+    // invocation (P0): a jar may have cleared/rewritten the
+    // channel files on the previous call, so login-time sync is
+    // not enough. Best-effort and synchronous; native then
+    // re-asserts NewWexFnw_preferences from the sync file inside
+    // the call. (Proxy HTTP calls into an already-loaded spider
+    // are re-synced natively; Dart cannot intercept those.)
+    PanConfigSync.ensureBeforeSpiderCall();
     final reply = await _invoke('call', {
       'jarPath': jarPath,
       'api': api,
@@ -127,10 +186,53 @@ class SpiderJarService {
     return reply['result']?.toString() ?? '';
   }
 
+  /// Invoke spider.action(actionString) （配置中心链路）; returns
+  /// its raw Result JSON string. Rides the same `call` channel
+  /// method as every spider call, so the native side applies the
+  /// same per-jar serial lock, pan-credential pre-sync and error
+  /// passthrough. Parse with [SpiderJarParser.parseActionResult].
+  Future<String> action({
+    required String jarPath,
+    required String api,
+    required String ext,
+    required String actionString,
+    String siteKey = '',
+  }) => call(
+    jarPath: jarPath,
+    api: api,
+    ext: ext,
+    method: 'action',
+    args: {'action': actionString},
+    siteKey: siteKey,
+  );
+
   /// Max spider reply accepted (v0.22): a jar returning tens of
   /// MB of JSON would OOM the Dart side decoding it. Legit
   /// list/detail replies are far below this.
   static const maxResultChars = 8 * 1024 * 1024;
+
+  /// Jar identity for keyed serialisation (v0.28.11): calls into
+  /// one jar share one Guard shell/Init/native decryptor and must
+  /// not overlap (site switch + picker retest + screening used to
+  /// run two homeContent/Init on the same shell at once). The
+  /// native file is `<md5>.jar` or `<sha256(url)>.jar`, so the
+  /// call key is the file stem; ensureJar keys by declared md5
+  /// when present (same stem), else by URL.
+  static String? _jarKey(String method, Map<String, Object?> arguments) {
+    if (method == 'call') {
+      final path = arguments['jarPath']?.toString() ?? '';
+      final name = path.split('/').last;
+      return name.endsWith('.jar')
+          ? 'jar:${name.substring(0, name.length - 4)}'
+          : 'jar:$path';
+    }
+    if (method == 'ensureJar') {
+      final md5 = arguments['md5']?.toString().trim().toLowerCase() ?? '';
+      if (RegExp(r'^[0-9a-f]{32}$').hasMatch(md5)) return 'jar:$md5';
+      return 'jarurl:${arguments['url']}';
+    }
+    return null;
+  }
 
   Future<Map<String, dynamic>> _invoke(
     String method,
@@ -171,7 +273,37 @@ class SpiderJarService {
       }
     }
 
-    return guarded ? CodeExecGuards.jar.run(invoke) : invoke();
+    if (!guarded) return invoke();
+    // Interactive spider calls breadcrumb start/end (v0.28.11) so
+    // a native crash while switching sites leaves the exact
+    // method/api/site as the last log line; background screening
+    // calls would flood the log and stay silent. Api/site names
+    // only — never ext (it can carry pan credentials).
+    final trace = !CodeExecGuards.inBackgroundZone &&
+        (method == 'call' || method == 'ensureJar');
+    final label = method == 'call'
+        ? '${arguments['method']} api=${arguments['api']} '
+              'site=${arguments['siteKey']}'
+        : 'ensureJar';
+    return CodeExecGuards.jar.run(
+      () async {
+        if (trace) ErrorLog.breadcrumb('spider-call', '开始 $label');
+        try {
+          final reply = await invoke();
+          if (trace) ErrorLog.breadcrumb('spider-call', '完成 $label');
+          return reply;
+        } catch (e) {
+          if (trace) {
+            ErrorLog.breadcrumb(
+              'spider-call',
+              '失败 $label kind=${classifySpiderJarError('$e').tag}：$e',
+            );
+          }
+          rethrow;
+        }
+      },
+      key: _jarKey(method, arguments),
+    );
   }
 }
 
@@ -509,6 +641,21 @@ class SpiderJarClient extends SiteClient {
     return SpiderJarParser.parsePage(text, site, requestedPage: page);
   }
 
+  /// 配置中心 action: hand the card's action string to
+  /// spider.action() and parse its Result. Not a [SiteClient]
+  /// method — only jar spiders implement action; the UI checks
+  /// the client type before calling.
+  Future<SpiderActionResult> action(String actionString) async {
+    final text = await _service.action(
+      jarPath: await _jarPath(),
+      api: site.api,
+      ext: PanConfigSync.mergeExt(site.ext),
+      actionString: actionString,
+      siteKey: site.key,
+    );
+    return SpiderJarParser.parseActionResult(text, site);
+  }
+
   @override
   Future<MediaEntry> detail(MediaEntry entry) async {
     // ext already rides every _call (spider init); the id falls
@@ -685,6 +832,25 @@ class SpiderJarClient extends SiteClient {
       try {
         return await callPlayer(episode.flag, episode.url);
       } catch (e) {
+        // MisaTV jar_spider_android.play retryAuth: logged in but
+        // the shell still answers 未配置 Cookie — it holds the
+        // pre-login snapshot. Force a credential resync (native
+        // evicts instances + rewrites every channel) and retry
+        // exactly once before surfacing auth guidance.
+        if (PanConfigSync.isPanAuthError(e.toString()) &&
+            PanConfigSync.hasAny) {
+          // v0.28.10: refresh the drive session first (absorb
+          // rotated __puus / detect guest state), then force a
+          // resync. Rewriting the same stale cookie never fixed
+          // auth on v0.28.9.
+          final driveId = PanConfigSync.authDriveId(e.toString());
+          if (driveId != null) {
+            await PanConfigSync.refreshSession(driveId);
+          }
+          PanConfigSync.rewriteSyncFile();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          return await callPlayer(episode.flag, episode.url);
+        }
         // v0.28.5 悦悦-class “播放参数错误”: some spiders validate
         // flag/id strictly and reject the exact vod_play_from
         // segment (or want the decoded id). Retry the mainstream
@@ -742,6 +908,45 @@ class SpiderJarClient extends SiteClient {
       rethrow;
     }
   }
+}
+
+/// Web page a spider.action() Result asks the host to open
+/// （扫码登录页）: `web: {url, mode, cookie, header...}`. [mode]
+/// and [cookie] are carried for completeness; the embedded
+/// WebView currently honours url + userAgent only (see vod_tab).
+class SpiderActionWeb {
+  const SpiderActionWeb({
+    required this.url,
+    this.mode = '',
+    this.cookie = '',
+    this.userAgent = '',
+  });
+  final String url;
+  final String mode;
+  final String cookie;
+  final String userAgent;
+}
+
+/// Parsed spider.action() Result: at most one of [web] (open
+/// page), [items] (refresh list, [hasList]) and [msg] (toast)
+/// normally drives the UI, in that priority; a Result may carry
+/// msg alongside web/list as a secondary notice.
+class SpiderActionResult {
+  const SpiderActionResult({
+    this.msg = '',
+    this.web,
+    this.items = const [],
+    this.hasList = false,
+  });
+  final String msg;
+  final SpiderActionWeb? web;
+  final List<MediaEntry> items;
+
+  /// The Result carried a list field (even when empty), so the
+  /// UI should replace the grid rather than treat it as no-op.
+  final bool hasList;
+
+  bool get isEmpty => web == null && !hasList && msg.isEmpty;
 }
 
 /// Pure parsers for spider JSON (unit-tested with fixtures).
@@ -959,6 +1164,61 @@ class SpiderJarParser {
       remoteId: vodId,
       siteKey: site.key,
       siteName: site.name,
+      action: _actionOf(item),
+    );
+  }
+
+  /// Vod action string (`action` / `vod_action`), verbatim: the
+  /// spider owns its encoding, so no trimming beyond the empty
+  /// check. A map/list value (some spiders nest JSON) is
+  /// re-encoded so action() receives an equivalent JSON string.
+  static String _actionOf(Map<String, dynamic> item) {
+    final raw = item['action'] ?? item['vod_action'];
+    if (raw is String) return raw.trim().isEmpty ? '' : raw;
+    if (raw is num) return raw.toString();
+    if (raw is Map || raw is List) return jsonEncode(raw);
+    return '';
+  }
+
+  /// spider.action() Result JSON -> [SpiderActionResult].
+  /// Tolerant like the rest of the parser: `web` as map or bare
+  /// URL string, `msg` aliases, list under the usual keys.
+  /// Empty/`{}` (spider default) parses to an empty result.
+  static SpiderActionResult parseActionResult(String text, VodSite site) {
+    final map = decodeMap(text);
+    SpiderActionWeb? web;
+    final rawWeb = map['web'];
+    if (rawWeb is String && rawWeb.trim().isNotEmpty) {
+      web = SpiderActionWeb(url: rawWeb.trim());
+    } else if (rawWeb is Map) {
+      final m = rawWeb.map((k, v) => MapEntry(k.toString(), v));
+      final url = _s(m, ['url', 'link', 'href']);
+      if (url.isNotEmpty) {
+        final headers = HeaderUtils.parseBlob(m['header'] ?? m['headers']);
+        web = SpiderActionWeb(
+          url: url,
+          mode: _s(m, ['mode']),
+          cookie: _s(m, ['cookie', 'Cookie']).isNotEmpty
+              ? _s(m, ['cookie', 'Cookie'])
+              : (headers['Cookie'] ?? headers['cookie'] ?? ''),
+          userAgent: _s(m, ['ua', 'userAgent', 'user_agent']).isNotEmpty
+              ? _s(m, ['ua', 'userAgent', 'user_agent'])
+              : (headers['User-Agent'] ?? headers['user-agent'] ?? ''),
+        );
+      }
+    }
+    final hasList = [
+      'list',
+      'data',
+      'result',
+      'vods',
+      'items',
+    ].any((k) => map[k] is List);
+    return SpiderActionResult(
+      msg: _s(map, ['msg', 'message', 'tip']),
+      web: web,
+      items: hasList ? _itemsFrom(map, site) : const [],
+      hasList: hasList,
     );
   }
 

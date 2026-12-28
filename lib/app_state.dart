@@ -8,13 +8,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models.dart';
 import 'parsers/content_decoder.dart';
+import 'parsers/json_catalog_parser.dart' show TvBoxConfigExtras;
 import 'parsers/nested_expander.dart';
 import 'parsers/source_adapter.dart';
 import 'parsers/source_diagnostic.dart';
 import 'parsers/url_normalizer.dart';
 import 'parsers/xmltv_parser.dart';
+import 'services/app_info.dart';
 import 'services/cloud_drives.dart';
+import 'services/error_log.dart';
 import 'services/code_exec_guard.dart';
+import 'services/crash_marker.dart';
 import 'services/hls_proxy.dart';
 import 'services/maccms.dart';
 import 'services/pan_config_sync.dart';
@@ -92,6 +96,23 @@ class AppState extends ChangeNotifier {
   bool loading = true;
   bool probing = false;
   final Set<String> refreshing = {};
+
+  /// Latest refresh request queued behind an in-flight refresh of
+  /// the same source (v0.28.11): warehouse selection during a
+  /// refresh used to be silently dropped (refreshSource returned
+  /// early) and then clobbered by the in-flight refresh's stale
+  /// captured record. The queued request re-runs right after.
+  final Map<String, SubscriptionSource> _pendingRefresh = {};
+  final Map<String, Completer<void>> _pendingRefreshDone = {};
+
+  /// Site/source whose load was in flight when the previous
+  /// process died (CrashMarker leftover, v0.28.11). The suspect
+  /// site is not auto-loaded and the suspect source is not
+  /// auto-refreshed this session, breaking the restart crash
+  /// loop; a manual pick/refresh clears the suspicion.
+  String? crashSuspectSiteKey;
+  String? crashSuspectSiteName;
+  String? _crashSuspectSourceId;
   DateTime _lastProgressPublish = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// sourceId -> (expandedLists, totalLists) while refreshing.
@@ -106,6 +127,17 @@ class AppState extends ChangeNotifier {
   final Map<String, List<ParseInterface>> _parsesBySource = {};
   List<ParseInterface> get allParseInterfaces =>
       _parsesBySource.values.expand((e) => e).toList();
+
+  /// Top-level proxy/rules/doh/headers per source (v0.28.13),
+  /// external string-URL refs already fetched+merged during
+  /// refresh. Session-only: a refresh re-fetches them, so
+  /// they are not persisted. Consumers (proxy/DNS/sniff
+  /// injection) read [allConfigExtras].
+  final Map<String, TvBoxConfigExtras> _extrasBySource = {};
+  TvBoxConfigExtras get allConfigExtras => _extrasBySource.values.fold(
+    const TvBoxConfigExtras(),
+    (acc, e) => acc.merge(e),
+  );
 
   /// Callable ordinary interfaces only, deduped (v0.25): what the
   /// manual 解析接口 picker lists and counts report. Aggregate
@@ -580,7 +612,12 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void cancelScreening() => _screeningCancel = true;
+  void cancelScreening() {
+    if (_screeningRunning && !_screeningCancel) {
+      ErrorLog.breadcrumb('screening', '用户取消梳理');
+    }
+    _screeningCancel = true;
+  }
 
   /// Dismiss a finished screening summary.
   void dismissScreening() {
@@ -656,7 +693,16 @@ class AppState extends ChangeNotifier {
       await CodeExecGuards.runBackground(() async {
         while (_screeningQueue.isNotEmpty) {
           final (sourceId, mode) = _screeningQueue.removeAt(0);
+          ErrorLog.breadcrumb(
+            'screening',
+            '开始梳理「${sourceName(sourceId)}」mode=$mode',
+          );
           await _screenSource(sourceId, mode: mode);
+          ErrorLog.breadcrumb(
+            'screening',
+            '梳理结束「${sourceName(sourceId)}」'
+                '${_screeningCancel ? '（已取消）' : ''}',
+          );
           if (_screeningCancel) {
             _screeningQueue.clear();
             break;
@@ -676,8 +722,11 @@ class AppState extends ChangeNotifier {
     // Measure under the current network environment; verdicts
     // land in that bucket only (v0.18).
     final env = await refreshNetworkEnvironment();
+    // Queue-layer non-content filter (v0.28.12): filtering only
+    // inside checkAll desyncs checkpoint totals and the resume
+    // checkpoint never completes.
     final sites = (_sitesBySource[sourceId] ?? const <VodSite>[])
-        .where(siteSupported)
+        .where((s) => siteSupported(s) && !isNonContentSite(s))
         .toList();
     final name = sourceName(sourceId);
     var liveSampled = 0;
@@ -1086,17 +1135,98 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// In-session site override for auto-fallback attempts
+  /// (v0.28.12): attempts must not pollute the persisted
+  /// default; only a successful load persists.
+  String? _sessionSiteKey;
+
   VodSite? get currentSite {
     final supported = supportedSites;
     if (supported.isEmpty) return null;
+    VodSite? byKey(String? key) {
+      for (final site in supported) {
+        if (site.key == key) return site;
+      }
+      return null;
+    }
+
+    final session = byKey(_sessionSiteKey);
+    if (session != null) return session;
+    final persisted = byKey(settings.currentSiteKey);
+    // Default must be browsable (v0.28.12): a persisted
+    // 配置中心/公告 pseudo-site, crash suspect, or fresh
+    // noResource verdict falls through to the best candidate
+    // instead of replaying the failure chain every launch.
+    if (persisted != null &&
+        persisted.key != crashSuspectSiteKey &&
+        !isNonContentSite(persisted) &&
+        // changeable:0 （配置中心等） never becomes the
+        // persisted default (v0.28.13); manual entry goes
+        // through the session override instead.
+        !persisted.changeableLocked &&
+        siteHealth.healthOf(persisted).effectiveLevel !=
+            SiteHealthLevel.noResource) {
+      return persisted;
+    }
+    final candidates = fallbackCandidates(
+      supported,
+      excludeKeys: {?crashSuspectSiteKey},
+      healthOf: siteHealth.healthOf,
+      now: DateTime.now(),
+      limit: 1,
+    );
+    if (candidates.isNotEmpty) return candidates.first;
     for (final site in supported) {
-      if (site.key == settings.currentSiteKey) return site;
+      if (!isNonContentSite(site) && !site.changeableLocked) return site;
+    }
+    for (final site in supported) {
+      if (!site.changeableLocked) return site;
     }
     return supported.first;
   }
 
-  Future<void> selectSite(VodSite site) =>
-      updateSettings(settings.copyWith(currentSiteKey: site.key));
+  Future<void> selectSite(VodSite site, {bool persist = true}) {
+    // A manual pick is explicit intent: it clears crash
+    // suspicion for that site and breadcrumbs the switch so a
+    // native crash during its load is attributable.
+    if (crashSuspectSiteKey == site.key) {
+      crashSuspectSiteKey = null;
+      crashSuspectSiteName = null;
+    }
+    ErrorLog.breadcrumb(
+      'site-switch',
+      '选择站点 ${site.name} kind=${site.kind.name} key=${site.key}',
+    );
+    // changeable:0 sites （配置中心） open for manual entry
+    // but must never persist as the default site
+    // (v0.28.13): route them through the session override
+    // so the next launch returns to a real content site.
+    if (!persist || site.changeableLocked) {
+      _sessionSiteKey = site.key;
+      notifyListeners();
+      return Future.value();
+    }
+    _sessionSiteKey = null;
+    return updateSettings(settings.copyWith(currentSiteKey: site.key));
+  }
+
+  /// User toggle for 换源 (changeable tri-state): closing
+  /// writes 2, reopening writes 1, persisted with the site
+  /// so a config reload merges it back (config 0 still
+  /// wins). A config-locked site (0) refuses the toggle —
+  /// returns false and changes nothing.
+  Future<bool> setSiteChangeable(VodSite site, {required bool enabled}) async {
+    if (site.changeableLocked) return false;
+    final list = _sitesBySource[site.sourceId];
+    if (list == null) return false;
+    final i = list.indexWhere((s) => s.key == site.key);
+    if (i < 0 || list[i].changeableLocked) return false;
+    list[i] = list[i].copyWith(changeable: enabled ? 1 : 2);
+    await _store.saveSites(site.sourceId, list);
+    _invalidateDataCaches();
+    notifyListeners();
+    return true;
+  }
 
   Future<void> toggleFavoriteSite(VodSite site) async {
     final favs = [...settings.favoriteSiteKeys];
@@ -1697,6 +1827,25 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> init() async {
+    // Crash-loop breaker (v0.28.11): a leftover risky-step marker
+    // means the previous process died mid site-load/source-refresh
+    // (native jar crash). Breadcrumb it and do not auto-repeat
+    // that exact step this session.
+    final leftover = CrashMarker.takeLeftover();
+    if (leftover != null) {
+      if (leftover.kind == 'site') {
+        crashSuspectSiteKey = leftover.id;
+        crashSuspectSiteName = leftover.name;
+      } else if (leftover.kind == 'source') {
+        _crashSuspectSourceId = leftover.id;
+      }
+      ErrorLog.breadcrumb(
+        'crash-suspect',
+        '上次进程在${leftover.kind == 'site' ? '加载站点' : '刷新源'} '
+            '「${leftover.name}」阶段 ${leftover.stage} 时中断'
+            '（${leftover.at}），本次不自动重试该步',
+      );
+    }
     settings = _store.loadSettings();
     sources = _store.loadSources();
     favorites = _store.loadFavorites();
@@ -1704,7 +1853,20 @@ class AppState extends ChangeNotifier {
     webDavServers = await _store.loadWebDavServers();
     cloudAccounts = await _store.loadCloudAccounts();
     SpiderSlotCredentials.update(cloudAccounts);
-    PanConfigSync.update(cloudAccounts);
+    // v0.28.11: an unreadable credential blob is not a logout —
+    // keep the previous pan sync instead of clearing every
+    // channel + evicting/re-Init-ing all spiders at startup.
+    PanConfigSync.update(
+      cloudAccounts,
+      authoritative: !_store.cloudAccountsUnreadable,
+    );
+    PanConfigSync.sessionRefresher = refreshPanSession;
+    ErrorLog.breadcrumb(
+      'startup',
+      'MochiPlay ${AppInfo.buildMarker} 网盘同步：'
+      '${_store.cloudAccountsUnreadable ? "凭据读取失败（保留上次同步）" : PanConfigSync.syncSummary().isEmpty ? "无登录" : PanConfigSync.syncSummary()}'
+      '${crashSuspectSiteName != null ? ' 嫌疑站点=$crashSuspectSiteName' : ''}',
+    );
     // Legacy flat health seeds the default environment bucket;
     // per-env buckets (v0.18) overlay it when present.
     health = _store.loadHealth();
@@ -1791,6 +1953,11 @@ class AppState extends ChangeNotifier {
           (settings.autoUpdateHours > 0 &&
               DateTime.now().difference(s.lastUpdated!).inHours >=
                   settings.autoUpdateHours);
+      if (s.id == _crashSuspectSourceId) {
+        // Died refreshing this source last time; manual refresh
+        // still works and clears the suspicion.
+        continue;
+      }
       if (s.builtin || (_entriesBySource[s.id]?.isEmpty ?? true) || stale) {
         // Subscription auto-update only refreshes content; it
         // never triggers screening (v0.16). Standing verdicts
@@ -1867,12 +2034,55 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Refresh one source, serialised per source (v0.28.11). A
+  /// request arriving mid-refresh (warehouse switch, manual
+  /// refresh) is queued with its newest record and re-run right
+  /// after, instead of being dropped and then clobbered by the
+  /// in-flight refresh's stale capture. The returned future
+  /// completes after the queued re-run.
   Future<void> refreshSource(SubscriptionSource source) async {
-    if (refreshing.contains(source.id)) return;
+    if (source.id == _crashSuspectSourceId) {
+      _crashSuspectSourceId = null; // manual intent clears it
+    }
+    if (refreshing.contains(source.id)) {
+      _pendingRefresh[source.id] = source;
+      ErrorLog.breadcrumb(
+        'source-refresh',
+        '「${source.name}」刷新中，新的刷新请求已排队',
+      );
+      return _pendingRefreshDone
+          .putIfAbsent(source.id, Completer<void>.new)
+          .future;
+    }
     refreshing.add(source.id);
     notifyListeners();
     try {
+      var current = source;
+      while (true) {
+        await _refreshSourceOnce(current);
+        final next = _pendingRefresh.remove(source.id);
+        if (next == null) break;
+        current = next;
+      }
+    } finally {
+      refreshing.remove(source.id);
+      refreshProgress.remove(source.id);
+      _publishProgress();
+      notifyListeners();
+      _pendingRefreshDone.remove(source.id)?.complete();
+    }
+  }
+
+  Future<void> _refreshSourceOnce(SubscriptionSource source) async {
+    ErrorLog.breadcrumb('source-refresh', '开始「${source.name}」下载配置');
+    CrashMarker.begin('source', source.id, source.name, 'download');
+    try {
       final fetched = await _fetchContent(source);
+      CrashMarker.stage('source', source.id, 'parse');
+      ErrorLog.breadcrumb(
+        'source-refresh',
+        '「${source.name}」配置已下载（${fetched.info}），开始解析',
+      );
       // Parse big payloads off the UI isolate so scrolling stays smooth.
       var parsed = fetched.text.length > 20000
           ? await compute(_parseInIsolate, (
@@ -1908,6 +2118,13 @@ class AppState extends ChangeNotifier {
         }
       }
       if (parsed.warehouses.isNotEmpty) {
+        CrashMarker.stage('source', source.id, 'warehouses');
+        ErrorLog.breadcrumb(
+          'source-refresh',
+          '「${source.name}」多仓合并：启用 '
+              '${parsed.warehouses.length - disabledWarehouses.length}'
+              '/${parsed.warehouses.length} 个子仓',
+        );
         parsed = await _mergeWarehouses(
           parsed,
           source,
@@ -1924,12 +2141,39 @@ class AppState extends ChangeNotifier {
           // EPG is best-effort; playback never depends on it.
         }
       }
+      // Source deleted mid-refresh: discard everything instead of
+      // resurrecting its entries/sites (v0.28.11).
+      if (!sources.any((s) => s.id == source.id)) {
+        ErrorLog.breadcrumb(
+          'source-refresh',
+          '「${source.name}」已被删除，丢弃本次刷新结果',
+        );
+        return;
+      }
+      CrashMarker.stage('source', source.id, 'save');
+      // Top-level proxy/rules/doh/headers: fetch string-URL
+      // external refs and merge (v0.28.13). Failures drop
+      // just that ref with a note — never block the refresh.
+      var extraNotes = const <String>[];
+      if (!parsed.extras.isEmpty) {
+        final resolved = await parsed.extras.resolvePending(fetch: _siteFetch);
+        _extrasBySource[source.id] = resolved.extras;
+        extraNotes = resolved.notes;
+      } else {
+        _extrasBySource.remove(source.id);
+      }
       // Multi-warehouse refresh always replaces sites/parses, even
       // when empty — disabling warehouses must remove their sites.
       if (parsed.sites.isNotEmpty || parsed.warehouses.isNotEmpty) {
-        _sitesBySource[source.id] = parsed.sites;
+        // Persisted user-closed changeable:2 merges back over
+        // the reloaded config; config changeable:0 wins.
+        final mergedSites = VodSite.mergeUserChangeable(
+          parsed.sites,
+          _sitesBySource[source.id] ?? const [],
+        );
+        _sitesBySource[source.id] = mergedSites;
         _invalidateDataCaches();
-        await _store.saveSites(source.id, parsed.sites);
+        await _store.saveSites(source.id, mergedSites);
       }
       if (parsed.parses.isNotEmpty || parsed.warehouses.isNotEmpty) {
         _parsesBySource[source.id] = parsed.parses;
@@ -1973,6 +2217,7 @@ class AppState extends ChangeNotifier {
           summary,
           if (parsed.epg.isNotEmpty) 'EPG ${parsed.epg.length} 个频道',
           ...parsed.notes,
+          ...extraNotes,
           if (expanded.expandedLists > 0)
             '展开 ${expanded.expandedLists} 个嵌套列表，'
                 '得到 ${expanded.addedChannels} 个频道',
@@ -1992,6 +2237,10 @@ class AppState extends ChangeNotifier {
       } else {
         await _store.saveEntries(source.id, entries);
       }
+      // A warehouse re-selection queued during this refresh owns
+      // the disabled set; do not clobber it with the stale
+      // capture (the queued re-run applies it to the catalog).
+      final queued = _pendingRefresh[source.id];
       _replaceSource(
         source.copyWith(
           lastUpdated: DateTime.now(),
@@ -2000,8 +2249,13 @@ class AppState extends ChangeNotifier {
           diagnostic: diagnostic,
           summary: summary,
           warehouses: warehouses,
-          disabledWarehouseUrls: disabledWarehouses,
+          disabledWarehouseUrls:
+              queued?.disabledWarehouseUrls ?? disabledWarehouses,
         ),
+      );
+      ErrorLog.breadcrumb(
+        'source-refresh',
+        '「${source.name}」刷新完成：$summary',
       );
       // v0.16: refresh/update does NOT screen. Previous verdicts
       // persist by site fingerprint (removed sites stay removed);
@@ -2009,18 +2263,21 @@ class AppState extends ChangeNotifier {
       // taps 梳理源 / 重新梳理.
     } catch (e) {
       final human = humanizeFetchError(e);
-      _replaceSource(
-        source.copyWith(
-          lastError: human,
-          summary: '解析失败：$human',
-          diagnostic: '解析失败：$human\n\n原始异常（可复制反馈）：\n$e',
-        ),
+      ErrorLog.breadcrumb(
+        'source-refresh',
+        '「${source.name}」刷新失败：$human',
       );
+      if (sources.any((s) => s.id == source.id)) {
+        _replaceSource(
+          source.copyWith(
+            lastError: human,
+            summary: '解析失败：$human',
+            diagnostic: '解析失败：$human\n\n原始异常（可复制反馈）：\n$e',
+          ),
+        );
+      }
     } finally {
-      refreshing.remove(source.id);
-      refreshProgress.remove(source.id);
-      _publishProgress();
-      notifyListeners();
+      CrashMarker.end('source', source.id);
     }
   }
 
@@ -2034,6 +2291,7 @@ class AppState extends ChangeNotifier {
     final parses = [...base.parses];
     final epgUrls = [...base.epgUrls];
     final notes = [...base.notes];
+    var extras = base.extras;
     var ok = 0;
     // Cap fan-out: a warehouse list can be huge; 24 sub-configs is
     // already far beyond typical use and keeps refresh bounded.
@@ -2060,6 +2318,7 @@ class AppState extends ChangeNotifier {
         sites.addAll(sub.sites);
         parses.addAll(sub.parses);
         epgUrls.addAll(sub.epgUrls);
+        extras = extras.merge(sub.extras);
         ok++;
       } catch (_) {
         // One dead warehouse never blocks the rest.
@@ -2079,6 +2338,7 @@ class AppState extends ChangeNotifier {
       parses: parses,
       warehouses: base.warehouses,
       epgUrls: epgUrls.toSet().toList(),
+      extras: extras,
     );
   }
 
@@ -2105,6 +2365,21 @@ class AppState extends ChangeNotifier {
           if (disabledUrls.contains(w.url)) w.url,
       ],
     );
+    ErrorLog.breadcrumb(
+      'warehouse-switch',
+      '「${current.name}」仓库选择变更：启用 $enabled/'
+          '${current.warehouses.length}',
+    );
+    // Screening walks the old warehouse's site list; switching
+    // warehouses mid-run would verdict sites that just left the
+    // catalog while the refresh rebuilds it (v0.28.11). Cancel
+    // this source's run/queue; verdicts already landed persist.
+    _screeningQueue.removeWhere((e) => e.$1 == source.id);
+    if (_screeningRunning &&
+        screeningNotifier.value?.sourceId == source.id) {
+      ErrorLog.breadcrumb('screening', '仓库切换，取消「${current.name}」梳理');
+      _screeningCancel = true;
+    }
     _replaceSource(updated);
     notifyListeners();
     await refreshSource(updated);
@@ -2146,6 +2421,7 @@ class AppState extends ChangeNotifier {
     sources = sources.where((s) => s.id != source.id).toList();
     _entriesBySource.remove(source.id);
     _sitesBySource.remove(source.id);
+    _extrasBySource.remove(source.id);
     if (screeningRecords.remove(source.id) != null) {
       await _saveScreeningRecords();
     }
@@ -2360,14 +2636,18 @@ class AppState extends ChangeNotifier {
   /// but the caller should surface the warning so a later spider
   /// auth error is not a mystery.
   Future<List<String>> saveCloudAccount(CloudAccount account) async {
-    cloudAccounts = [
+    final next = [
       for (final a in cloudAccounts)
         if (a.kind != account.kind) a,
       account,
     ];
+    // Persist first (v0.28.8): if the write fails, in-memory state
+    // and the spider sync must not claim a login that a restart
+    // would lose.
+    await _store.saveCloudAccounts(next);
+    cloudAccounts = next;
     SpiderSlotCredentials.update(cloudAccounts);
     PanConfigSync.update(cloudAccounts);
-    await _store.saveCloudAccounts(cloudAccounts);
     notifyListeners();
     return PanConfigSync.credentialWarnings(
       account.kind.name,
@@ -2375,11 +2655,37 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Refresh one drive session (v0.28.10, MisaTV
+  /// refreshDriveSession): probe the member endpoint so rotated
+  /// Set-Cookie segments (__puus) are absorbed, persist the
+  /// refreshed credential and re-sync to spiders. Guest/expired
+  /// sessions return false instead of re-injecting a dead cookie.
+  Future<bool> refreshPanSession(String driveId) async {
+    CloudAccount? account;
+    for (final a in cloudAccounts) {
+      if (a.kind.name == driveId) account = a;
+    }
+    if (account == null || account.credential.isEmpty) return false;
+    try {
+      final refreshed = await CloudDriver.of(account).login();
+      await saveCloudAccount(refreshed);
+      ErrorLog.breadcrumb(
+        'pan-sync',
+        '会话刷新成功 $driveId ${PanConfigSync.syncSummary()}',
+      );
+      return true;
+    } catch (e) {
+      ErrorLog.breadcrumb('pan-sync', '会话刷新失败 $driveId：$e');
+      return false;
+    }
+  }
+
   Future<void> removeCloudAccount(CloudAccount account) async {
-    cloudAccounts = cloudAccounts.where((a) => a.kind != account.kind).toList();
+    final next = cloudAccounts.where((a) => a.kind != account.kind).toList();
+    await _store.saveCloudAccounts(next);
+    cloudAccounts = next;
     SpiderSlotCredentials.update(cloudAccounts);
     PanConfigSync.update(cloudAccounts);
-    await _store.saveCloudAccounts(cloudAccounts);
     notifyListeners();
   }
 

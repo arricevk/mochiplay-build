@@ -6,6 +6,161 @@ import '../services/pan_share.dart';
 import 'header_utils.dart';
 import 'url_normalizer.dart';
 
+/// One pending external reference for a top-level TVBox field
+/// (`proxy`/`rules`/`doh`/`headers` given as a string URL, or
+/// as a string element inside the array): the fetched payload
+/// must be a JSON array of objects, merged into [field].
+class ConfigExternalRef {
+  const ConfigExternalRef(this.field, this.url);
+  final String field;
+  final String url;
+  @override
+  bool operator ==(Object other) =>
+      other is ConfigExternalRef && other.field == field && other.url == url;
+  @override
+  int get hashCode => Object.hash(field, url);
+  @override
+  String toString() => 'ConfigExternalRef($field, $url)';
+}
+
+/// Top-level TVBox network/sniff fields (v0.28.13):
+/// `proxy{name,hosts,urls}`, `rules{name,hosts,regex,script,
+/// click,exclude}`, `doh{name,url,ips}`, `headers{host,header}`.
+/// Each may be an inline array of objects OR a string URL
+/// pointing at a JSON array (elements may likewise be string
+/// URLs). The sync parser keeps inline objects and records
+/// string forms as [pendingRefs]; [resolvePending] actually
+/// fetches and merges them, failures never block the config.
+class TvBoxConfigExtras {
+  const TvBoxConfigExtras({
+    this.proxy = const [],
+    this.rules = const [],
+    this.doh = const [],
+    this.headers = const [],
+    this.pendingRefs = const [],
+  });
+  final List<Map<String, dynamic>> proxy;
+  final List<Map<String, dynamic>> rules;
+  final List<Map<String, dynamic>> doh;
+  final List<Map<String, dynamic>> headers;
+  final List<ConfigExternalRef> pendingRefs;
+
+  static const fields = ['proxy', 'rules', 'doh', 'headers'];
+
+  bool get isEmpty =>
+      proxy.isEmpty &&
+      rules.isEmpty &&
+      doh.isEmpty &&
+      headers.isEmpty &&
+      pendingRefs.isEmpty;
+
+  List<Map<String, dynamic>> listOf(String field) => switch (field) {
+    'proxy' => proxy,
+    'rules' => rules,
+    'doh' => doh,
+    'headers' => headers,
+    _ => const [],
+  };
+
+  /// Union of two extras (multi-warehouse merge): objects
+  /// dedupe by their JSON encoding, refs by field+url.
+  TvBoxConfigExtras merge(TvBoxConfigExtras other) {
+    List<Map<String, dynamic>> union(
+      List<Map<String, dynamic>> a,
+      List<Map<String, dynamic>> b,
+    ) {
+      final seen = <String>{};
+      return [
+        for (final e in [...a, ...b])
+          if (seen.add(jsonEncode(e))) e,
+      ];
+    }
+
+    return TvBoxConfigExtras(
+      proxy: union(proxy, other.proxy),
+      rules: union(rules, other.rules),
+      doh: union(doh, other.doh),
+      headers: union(headers, other.headers),
+      pendingRefs: {...pendingRefs, ...other.pendingRefs}.toList(),
+    );
+  }
+
+  /// Fetch every pending external ref (bounded, concurrent)
+  /// and merge the returned JSON arrays into their fields.
+  /// A fetched payload may itself contain string-URL elements
+  /// — those are followed one more level. Any failure (HTTP
+  /// error, non-JSON, wrong shape) drops just that ref with a
+  /// note; the rest of the config is never blocked.
+  Future<({TvBoxConfigExtras extras, List<String> notes})> resolvePending({
+    required Future<String> Function(Uri uri) fetch,
+    int maxRefs = 12,
+  }) async {
+    if (pendingRefs.isEmpty) return (extras: this, notes: const <String>[]);
+    final notes = <String>[];
+    var current = TvBoxConfigExtras(
+      proxy: proxy,
+      rules: rules,
+      doh: doh,
+      headers: headers,
+    );
+    var queue = {...pendingRefs}.take(maxRefs).toList();
+    if (pendingRefs.length > queue.length) {
+      notes.add('顶层外链过多，仅拉取前 ${queue.length} 个，其余已跳过。');
+    }
+    // Level 0 = refs from the config itself; level 1 = string
+    // elements inside a fetched array. Deeper chains stop.
+    for (var level = 0; level < 2 && queue.isNotEmpty; level++) {
+      final results = await Future.wait([
+        for (final ref in queue)
+          () async {
+            try {
+              final text = await fetch(Uri.parse(ref.url));
+              return (
+                ref: ref,
+                decoded: JsonCatalogParser.decodeTolerant(text),
+                error: null as Object?,
+              );
+            } catch (e) {
+              return (ref: ref, decoded: null, error: e);
+            }
+          }(),
+      ]);
+      final nextQueue = <ConfigExternalRef>[];
+      for (final r in results) {
+        if (r.error != null) {
+          notes.add('顶层外链 ${r.ref.field} 拉取失败（${r.ref.url}），已跳过，不影响配置其余部分。');
+          continue;
+        }
+        final (objects, nestedRefs) = JsonCatalogParser._extrasFromValue(
+          r.ref.field,
+          r.decoded,
+          baseUrl: r.ref.url,
+        );
+        if (objects.isEmpty && nestedRefs.isEmpty) {
+          notes.add('顶层外链 ${r.ref.field} 内容不是 JSON 对象数组（${r.ref.url}），已跳过。');
+          continue;
+        }
+        current = current.merge(
+          TvBoxConfigExtras(
+            proxy: r.ref.field == 'proxy' ? objects : const [],
+            rules: r.ref.field == 'rules' ? objects : const [],
+            doh: r.ref.field == 'doh' ? objects : const [],
+            headers: r.ref.field == 'headers' ? objects : const [],
+          ),
+        );
+        if (objects.isNotEmpty) {
+          notes.add(
+            '顶层外链 ${r.ref.field} 已合并 ${objects.length} 条（${r.ref.url}）。',
+          );
+        }
+        nextQueue.addAll(nestedRefs);
+      }
+      queue = {...nextQueue}.take(maxRefs).toList();
+    }
+    return (extras: current, notes: notes);
+  }
+}
+
 /// Result of parsing a JSON subscription: entries plus human notes
 /// (e.g. TVBox sites that need a spider jar we deliberately do not run).
 class JsonParseResult {
@@ -17,6 +172,7 @@ class JsonParseResult {
     this.parses = const [],
     this.warehouses = const [],
     this.epgUrls = const [],
+    this.extras = const TvBoxConfigExtras(),
   });
   final List<MediaEntry> entries;
   final String formatLabel;
@@ -35,6 +191,10 @@ class JsonParseResult {
 
   /// EPG （节目单） URLs declared on lives/channels, de-duplicated.
   final List<String> epgUrls;
+
+  /// Top-level `proxy`/`rules`/`doh`/`headers`: inline
+  /// objects plus pending string-URL external refs.
+  final TvBoxConfigExtras extras;
 }
 
 /// Tolerant JSON subscription parser. Understands:
@@ -56,8 +216,12 @@ class JsonParseResult {
 /// - CatVod-ish nesting (`{video:{sites:[…]}, live:[…]}`,
 ///   `{data:{sites:…}}`) is unwrapped one level.
 /// - slightly broken JSON: BOM, leading junk, trailing commas.
-/// - `doh` / `proxy` / `flags` / `rules` / `ads` and other TVBox fields
-///   we do not use are ignored, never an error.
+/// - Top-level `proxy` / `rules` / `doh` / `headers` are kept as
+///   [TvBoxConfigExtras]: inline object arrays directly, string
+///   URL forms (whole field or array element) as pending refs
+///   for [TvBoxConfigExtras.resolvePending] to fetch and merge.
+///   `ads` and other unused TVBox fields are ignored, never an
+///   error.
 class JsonCatalogParser {
   static bool looksLikeJson(String content) {
     final head = content.trimLeft().replaceFirst('﻿', '');
@@ -74,8 +238,11 @@ class JsonCatalogParser {
   static List<MediaEntry> parse(String content, {String sourceId = ''}) =>
       parseDetailed(content, sourceId: sourceId).entries;
 
-  static JsonParseResult parseDetailed(String content,
-      {String sourceId = '', String baseUrl = ''}) {
+  static JsonParseResult parseDetailed(
+    String content, {
+    String sourceId = '',
+    String baseUrl = '',
+  }) {
     final decoded = decodeTolerant(content);
     if (decoded is List) {
       final warehouse = _warehouseFromBareList(decoded);
@@ -102,7 +269,16 @@ class JsonCatalogParser {
           (root.containsKey('urls') || root.containsKey('storeHouse')) &&
           !root.containsKey('list') &&
           !root.containsKey('items');
-      if (hasTvBoxKeys || warehouseOnly) {
+      // A config carrying only top-level network fields
+      // (proxy/rules/doh/headers, possibly string-URL form)
+      // is still TVBox; alongside a catalog list those keys
+      // belong to the catalog and must not hijack it.
+      final extrasOnly =
+          TvBoxConfigExtras.fields.any(root.containsKey) &&
+          !root.containsKey('list') &&
+          !root.containsKey('items') &&
+          !root.containsKey('class');
+      if (hasTvBoxKeys || warehouseOnly || extrasOnly) {
         return _parseTvBox(root, sourceId, baseUrl: baseUrl);
       }
     }
@@ -1919,7 +2095,12 @@ class JsonCatalogParser {
           },
           ext: resolveExtPaths(_extString(extRaw), baseUrl: baseUrl),
           searchable: _boolField(m['searchable'], true),
-          quickSearch: _boolField(m['quickSearch'], false),
+          // quickSearch defaults to 1 upstream; an explicit
+          // 0 (drpy templates) stays 0.
+          quickSearch: _boolField(m['quickSearch'], true),
+          // changeable tri-state: 0 config-locked, 1
+          // switchable (default), 2 user-closed.
+          changeable: VodSite.normalizeChangeable(m['changeable']),
           filterable: _boolField(m['filterable'], true),
           categories: _categories(m['categories']),
           // Site jar overrides the global spider as a pair (v0.28.1):
@@ -1984,6 +2165,18 @@ class JsonCatalogParser {
         '在设置开启「Spider jar 支持」并确认后，jar 站点可用。',
       );
     }
+    final extras = _parseExtras(root, baseUrl: baseUrl);
+    if (!extras.isEmpty) {
+      final inline = TvBoxConfigExtras.fields
+          .map((f) => extras.listOf(f).length)
+          .fold(0, (a, b) => a + b);
+      notes.add(
+        '含顶层 proxy/rules/doh/headers 配置'
+        '${inline > 0 ? ' $inline 条' : ''}'
+        '${extras.pendingRefs.isNotEmpty ? '，另有 ${extras.pendingRefs.length} 个外链待拉取合并' : ''}'
+        '。',
+      );
+    }
     final warehouseOnly =
         warehouses.isNotEmpty && sites.isEmpty && entries.isEmpty;
     return JsonParseResult(
@@ -1994,6 +2187,7 @@ class JsonCatalogParser {
       parses: parses,
       warehouses: warehouses,
       epgUrls: epgUrls,
+      extras: extras,
     );
   }
 
@@ -2091,7 +2285,13 @@ class JsonCatalogParser {
     final out = <ParseInterface>[];
     for (final m in _asMapList(root['parses'] ?? root['parse'])) {
       final url = _str(m, ['url', 'api']);
-      if (url.isEmpty) continue;
+      // A url-less entry is only meaningful as an aggregate
+      // strategy: FongMi type:4 parallel (and classic
+      // type:2/3 markers whose word went missing). Ordinary
+      // type:0/1 entries without an address are junk.
+      if (url.isEmpty && ![2, 3, 4].contains(_intValue(m['type'], 0))) {
+        continue;
+      }
       final ext = _extMap(m['ext']);
       final headers = <String, String>{
         ...HeaderUtils.fromConfigMap(m),
@@ -2121,6 +2321,87 @@ class JsonCatalogParser {
     // nested copy) collapses here; cross-source duplicates are
     // deduped again at plan time.
     return dedupeParseInterfaces(out);
+  }
+
+  /// Split one top-level extras value into inline objects and
+  /// pending external refs (v0.28.13). Shapes: array of
+  /// objects, array mixing objects and string URLs, a bare
+  /// string URL, a single object, or a JSON-stringified array.
+  /// Relative string URLs resolve against [baseUrl] (the
+  /// config URL, or the fetched ref's own URL); unresolvable
+  /// or non-URL strings are dropped, never an error.
+  static (List<Map<String, dynamic>>, List<ConfigExternalRef>) _extrasFromValue(
+    String field,
+    dynamic raw, {
+    String baseUrl = '',
+  }) {
+    final objects = <Map<String, dynamic>>[];
+    final refs = <ConfigExternalRef>[];
+    void addString(String s) {
+      final t = s.trim();
+      if (t.isEmpty) return;
+      if (t.startsWith('[') || t.startsWith('{')) {
+        try {
+          final (objs, nested) = _extrasFromValue(
+            field,
+            decodeTolerant(t),
+            baseUrl: baseUrl,
+          );
+          objects.addAll(objs);
+          refs.addAll(nested);
+          return;
+        } catch (_) {
+          return; // not JSON: not a ref either
+        }
+      }
+      final resolved = resolveSiteUrl(t, baseUrl: baseUrl);
+      if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
+        final ref = ConfigExternalRef(field, resolved);
+        if (!refs.contains(ref)) refs.add(ref);
+      }
+    }
+
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is Map) {
+          objects.add(e.cast<String, dynamic>());
+        } else if (e is String) {
+          addString(e);
+        }
+      }
+    } else if (raw is Map) {
+      objects.add(raw.cast<String, dynamic>());
+    } else if (raw is String) {
+      addString(raw);
+    }
+    return (objects, refs);
+  }
+
+  /// Top-level `proxy`/`rules`/`doh`/`headers` of a TVBox
+  /// config, inline + pending external refs.
+  static TvBoxConfigExtras _parseExtras(
+    Map<String, dynamic> root, {
+    String baseUrl = '',
+  }) {
+    final lists = <String, List<Map<String, dynamic>>>{};
+    final refs = <ConfigExternalRef>[];
+    for (final field in TvBoxConfigExtras.fields) {
+      if (!root.containsKey(field)) continue;
+      final (objects, fieldRefs) = _extrasFromValue(
+        field,
+        root[field],
+        baseUrl: baseUrl,
+      );
+      lists[field] = objects;
+      refs.addAll(fieldRefs);
+    }
+    return TvBoxConfigExtras(
+      proxy: lists['proxy'] ?? const [],
+      rules: lists['rules'] ?? const [],
+      doh: lists['doh'] ?? const [],
+      headers: lists['headers'] ?? const [],
+      pendingRefs: refs,
+    );
   }
 
   /// Warehouse entries from `urls` / `storeHouse` in any of their

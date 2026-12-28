@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
+import '../models.dart';
+import '../services/site_health.dart';
 import '../theme.dart';
 import '../widgets/entry_card.dart';
 import '../widgets/mochi_mascot.dart';
@@ -18,10 +20,20 @@ class SearchPage extends StatefulWidget {
 class _SearchPageState extends State<SearchPage> {
   String _query = '';
   Timer? _debounce;
+
+  /// Cross-site aggregate search (v0.28.12, MisaTV-style):
+  /// concurrent site search with streaming results + cancel.
+  /// Local catalog results stay instant; site results append
+  /// as each site answers.
+  final List<MediaEntry> _siteResults = [];
+  bool _siteSearching = false;
+  int _searchGen = 0;
+  String _siteSearchNote = '';
   final _ctrl = TextEditingController();
 
   @override
   void dispose() {
+    _searchGen++; // cancel in-flight aggregate search
     _ctrl.dispose();
     _debounce?.cancel();
     super.dispose();
@@ -37,6 +49,95 @@ class _SearchPageState extends State<SearchPage> {
     ].take(12).toList();
     state.updateSettings(state.settings.copyWith(searchHistory: history));
     setState(() => _query = q);
+    _aggregateSearch(q);
+  }
+
+  Future<void> _aggregateSearch(String q) async {
+    final gen = ++_searchGen;
+    final state = context.read<AppState>();
+    final sites = sortSitesByHealth(
+      state.supportedSites
+          // searchable:0 / changeable:0 （配置中心） never join
+          // aggregate search (v0.28.13).
+          .where(
+            (s) => s.searchable && !s.changeableLocked && !isNonContentSite(s),
+          )
+          .toList(),
+      favoriteKeys: state.settings.favoriteSiteKeys.toSet(),
+      healthOf: state.siteHealth.healthOf,
+      now: DateTime.now(),
+    ).take(12).toList();
+    setState(() {
+      _siteResults.clear();
+      _siteSearching = sites.isNotEmpty;
+      _siteSearchNote = sites.isEmpty ? '' : '正在跨 ${sites.length} 个站点搜索…';
+    });
+    if (sites.isEmpty) return;
+    var next = 0;
+    var answered = 0;
+    Future<void> worker() async {
+      while (next < sites.length) {
+        if (gen != _searchGen || !mounted) return;
+        final site = sites[next++];
+        try {
+          final page = await state
+              .siteClient(site)
+              .search(q)
+              .timeout(const Duration(seconds: 15));
+          if (gen != _searchGen || !mounted) return;
+          answered++;
+          if (page.items.isNotEmpty) {
+            setState(() => _siteResults.addAll(page.items.take(20)));
+          }
+        } catch (_) {
+          answered++;
+        }
+        if (mounted && gen == _searchGen) {
+          setState(
+            () => _siteSearchNote =
+                '跨站搜索 $answered/${sites.length} · 已找到 ${_siteResults.length} 条',
+          );
+        }
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < 4; i++) worker()]);
+    if (mounted && gen == _searchGen) {
+      setState(() => _siteSearching = false);
+    }
+  }
+
+  Future<void> _openSiteResult(MediaEntry entry) async {
+    final state = context.read<AppState>();
+    if (entry.episodes.isNotEmpty) {
+      openPlayer(context, entry);
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Text('正在获取播放地址…'),
+          ],
+        ),
+      ),
+    );
+    try {
+      final full = await state.resolveSiteEntry(entry);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      openPlayer(context, full);
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('获取播放地址失败，可换个结果试试')));
+    }
   }
 
   void _onChanged(String v) {
@@ -82,16 +183,55 @@ class _SearchPageState extends State<SearchPage> {
               Expanded(
                 child: _query.trim().isEmpty
                     ? _historyView(context, state)
-                    : results.isEmpty
-                    ? MochiEmpty(message: '没找到「$_query」相关的内容')
-                    : ListView.builder(
+                    : ListView(
                         padding: const EdgeInsets.fromLTRB(16, 6, 16, 32),
-                        itemExtent: 84,
-                        itemCount: results.length,
-                        itemBuilder: (context, i) => Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: ChannelTile(entry: results[i]),
-                        ),
+                        children: [
+                          if (_siteSearchNote.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Row(
+                                children: [
+                                  if (_siteSearching)
+                                    const SizedBox(
+                                      width: 13,
+                                      height: 13,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    ),
+                                  const SizedBox(width: 7),
+                                  Expanded(child: Text(_siteSearchNote)),
+                                  if (_siteSearching)
+                                    TextButton(
+                                      onPressed: () => setState(() {
+                                        _searchGen++;
+                                        _siteSearching = false;
+                                        _siteSearchNote =
+                                            '跨站搜索已取消 · 已找到 ${_siteResults.length} 条';
+                                      }),
+                                      child: const Text('取消'),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          for (final e in _siteResults)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: ChannelTile(
+                                entry: e,
+                                onTap: () => _openSiteResult(e),
+                              ),
+                            ),
+                          for (final e in results)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: ChannelTile(entry: e),
+                            ),
+                          if (!_siteSearching &&
+                              _siteResults.isEmpty &&
+                              results.isEmpty)
+                            MochiEmpty(message: '没找到「$_query」相关的内容'),
+                        ],
                       ),
               ),
             ],

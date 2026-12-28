@@ -6,9 +6,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../services/crash_marker.dart';
+import '../services/error_log.dart';
 import '../services/perf_profile.dart';
 import '../services/maccms.dart';
 import '../services/site_health.dart';
+import '../services/sniff_service.dart';
+import '../services/spider_jar.dart';
 import '../services/user_source_http.dart';
 import '../theme.dart';
 import '../widgets/entry_card.dart';
@@ -818,10 +822,10 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                             Flexible(
                               child: Text(
                                 siteName!,
-                                // Full current-site name (v0.20): wraps
-                                // to two lines instead of truncating;
-                                // the header row grows only then.
-                                maxLines: 2,
+                                // Single line (v0.28.12): decorated
+                                // names like 🐮【更新日期:…】🐮 used
+                                // to wrap and push the grid down.
+                                maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w800,
@@ -1083,11 +1087,23 @@ class _VodTabState extends State<VodTab> {
   int _pageCount = 1;
   bool _loadingSite = false;
   bool _loadingMore = false;
+
+  /// Load generation (v0.28.11): every site load (manual pick,
+  /// category/filter reload, auto-fallback step) takes the next
+  /// generation; async completions from an older generation are
+  /// discarded instead of writing the previous site's items /
+  /// error / auto-switch over the site the user just picked.
+  /// Switching while a load is in flight supersedes it — the old
+  /// code dropped the new load entirely (`if (_loadingSite)
+  /// return`) and let the stale load finish into the new site.
+  int _siteLoadGen = 0;
+  String? _loadingSiteKey;
   String? _siteError;
 
   /// 「X 加载失败，已切换到 Y」 after an automatic fallback; stays
   /// until dismissed or the user picks a site manually.
   String? _autoSwitchNotice;
+  bool _suspectNoticeDismissed = false;
 
   /// Site the user just picked manually: its first load must not
   /// auto-switch away (explicit choice wins; the error page offers
@@ -1141,9 +1157,12 @@ class _VodTabState extends State<VodTab> {
     final ids = <String?>[null, for (final c in visible) c.id];
     final target = swipeCategoryTarget(ids, _categoryId, delta);
     if (target == null) return false;
+    _siteLoadGen++; // supersede in-flight load (v0.28.11)
     setState(() {
       _categoryId = target.id;
       _loadedSiteKey = null;
+      _loadingSite = false;
+      _loadingSiteKey = null;
       _filterAutoLoads = 0;
     });
     return true;
@@ -1153,10 +1172,15 @@ class _VodTabState extends State<VodTab> {
   /// the extend hints reach the site; local mode just re-filters.
   void _commitContentFilter(VodContentFilter filter) {
     if (filter == _contentFilter) return;
+    if (_siteMode && _keyword.isEmpty) _siteLoadGen++;
     setState(() {
       _contentFilter = filter;
       _filterAutoLoads = 0;
-      if (_siteMode && _keyword.isEmpty) _loadedSiteKey = null;
+      if (_siteMode && _keyword.isEmpty) {
+        _loadedSiteKey = null;
+        _loadingSite = false;
+        _loadingSiteKey = null;
+      }
     });
   }
 
@@ -1167,7 +1191,8 @@ class _VodTabState extends State<VodTab> {
   /// automatic attempts total. The error page shows only when
   /// every attempt failed. Real load results feed site health.
   Future<void> _loadSite(AppState state, VodSite site) async {
-    if (_loadingSite) return;
+    final gen = ++_siteLoadGen;
+    bool stale() => !mounted || gen != _siteLoadGen;
     // A content-filter reload is a deliberate interaction with
     // this site: never auto-switch away from it (v0.20).
     final autoFallback =
@@ -1177,6 +1202,7 @@ class _VodTabState extends State<VodTab> {
         !_contentFilter.isActive;
     setState(() {
       _loadingSite = true;
+      _loadingSiteKey = site.key;
       _siteError = null;
       _items = [];
       _page = 1;
@@ -1188,27 +1214,79 @@ class _VodTabState extends State<VodTab> {
     try {
       while (true) {
         tried.add(current.key);
+        // Non-content pseudo-site on entry （配置中心/更新日期）:
+        // skip straight to a real candidate without recording a
+        // failure or showing a switch notice (v0.28.12). Manual
+        // picks (autoFallback false) still open it.
+        if (autoFallback && isNonContentSite(current)) {
+          final candidates = fallbackCandidates(
+            state.supportedSites,
+            excludeKeys: {
+              ...tried,
+              if (state.crashSuspectSiteKey != null) state.crashSuspectSiteKey!,
+            },
+            healthOf: state.siteHealth.healthOf,
+            now: DateTime.now(),
+            limit: 1,
+          );
+          if (candidates.isEmpty) {
+            setState(() => _siteError = '当前是「${current.name}」，没有可浏览的站点');
+            return;
+          }
+          ErrorLog.breadcrumb(
+            'site-load',
+            '跳过非内容站点「${current.name}」→「${candidates.first.name}」',
+          );
+          await state.selectSite(candidates.first);
+          if (stale()) return;
+          current = candidates.first;
+          continue;
+        }
         if (mounted) setState(() => _loadedSiteKey = current.key);
+        ErrorLog.breadcrumb(
+          'site-load',
+          '开始加载「${current.name}」kind=${current.kind.name} '
+              'key=${current.key} gen=$gen',
+        );
+        final attemptKey = current.key;
+        CrashMarker.begin('site', attemptKey, current.name, 'home');
         final start = DateTime.now();
         try {
           final client = state.siteClient(current);
-          final cats = await client.categories().catchError(
-            (_) => <MacCmsCategory>[],
-          );
-          final page = await _fetchPage(client, 1);
-          if (!mounted) return;
+          CrashMarker.stage('site', attemptKey, 'categories');
+          // Categories are optional chrome: 3s cap, never block
+          // the home list behind them (v0.28.12).
+          final cats = await client
+              .categories()
+              .timeout(const Duration(seconds: 3))
+              .catchError((_) => <MacCmsCategory>[]);
+          if (stale()) return;
+          CrashMarker.stage('site', attemptKey, 'home-list');
+          // Per-attempt budget (v0.28.12): jar first load gets
+          // 25s (download+Init), HTTP 12s; the chain no longer
+          // spins for minutes across 3 sites.
+          final page = await _fetchPage(
+            client,
+            1,
+          ).timeout(Duration(seconds: isCodeExecSite(current) ? 25 : 12));
+          if (stale()) return;
           if (autoFallback && page.items.isEmpty) {
             // An empty home page is a dead site for browsing
             // purposes; fall through to the fallback path.
             throw Exception('首页无内容');
           }
-          if (autoFallback) {
-            state.siteHealth.recordResult(
-              current,
-              ok: true,
-              latencyMs: DateTime.now().difference(start).inMilliseconds,
-            );
-          }
+          state.siteHealth.recordResult(
+            current,
+            ok: true,
+            latencyMs: DateTime.now().difference(start).inMilliseconds,
+          );
+          // Persist only the site that actually loaded.
+          if (autoFallback) await state.selectSite(current);
+          ErrorLog.breadcrumb(
+            'site-load',
+            '「${current.name}」加载完成 ${page.items.length} 条 '
+                '${DateTime.now().difference(start).inMilliseconds}ms',
+          );
           setState(() {
             _categories = cats.isNotEmpty ? cats : page.categories;
             _items = page.items;
@@ -1217,16 +1295,21 @@ class _VodTabState extends State<VodTab> {
           });
           return;
         } catch (e) {
-          if (!mounted) return;
+          if (stale()) return;
           final reason = readableHealthReason(e);
+          ErrorLog.breadcrumb('site-load', '「${current.name}」加载失败：$reason');
           failures.add('「${current.name}」$reason');
-          if (autoFallback) {
-            state.siteHealth.recordResult(current, ok: false, reason: reason);
-          }
+          state.siteHealth.recordResult(current, ok: false, reason: reason);
           final candidates = autoFallback && tried.length < 3
               ? fallbackCandidates(
                   state.supportedSites,
-                  excludeKeys: tried,
+                  excludeKeys: {
+                    ...tried,
+                    // Never auto-fall-back into the site the last
+                    // process died loading (crash-loop breaker).
+                    if (state.crashSuspectSiteKey != null)
+                      state.crashSuspectSiteKey!,
+                  },
                   healthOf: state.siteHealth.healthOf,
                   now: DateTime.now(),
                   limit: 3 - tried.length,
@@ -1243,20 +1326,29 @@ class _VodTabState extends State<VodTab> {
           }
           final next = candidates.first;
           final notice = '「${current.name}」加载失败，已切换到「${next.name}」';
+          ErrorLog.breadcrumb('site-load', '自动切换：$notice');
           setState(() {
             _autoSwitchNotice = notice;
             _categories = [];
           });
-          ScaffoldMessenger.of(context)
-            ..hideCurrentSnackBar()
-            ..showSnackBar(SnackBar(content: Text(notice)));
-          await state.selectSite(next);
-          if (!mounted) return;
+          // Notice row only (v0.28.12): the duplicate SnackBar
+          // stacked with the row + screening bar in screenshots.
+          await state.selectSite(next, persist: false);
+          if (stale()) return;
           current = next;
+        } finally {
+          CrashMarker.end('site', attemptKey);
         }
       }
     } finally {
-      if (mounted) setState(() => _loadingSite = false);
+      // Only the current generation owns the loading flag; a
+      // superseded load must not clear the new load's spinner.
+      if (mounted && gen == _siteLoadGen) {
+        setState(() {
+          _loadingSite = false;
+          _loadingSiteKey = null;
+        });
+      }
     }
   }
 
@@ -1291,10 +1383,16 @@ class _VodTabState extends State<VodTab> {
       return;
     }
     setState(() => _loadingMore = true);
+    final gen = _siteLoadGen;
+    final siteKey = site.key;
     try {
       final client = state.siteClient(site);
       final next = await _fetchPage(client, _page + 1);
-      if (!mounted) return;
+      // Site switched mid-page: never append the old site's page
+      // to the new site's grid (v0.28.11).
+      if (!mounted || gen != _siteLoadGen || _loadedSiteKey != siteKey) {
+        return;
+      }
       setState(() {
         _items = [..._items, ...next.items];
         _page = next.page;
@@ -1308,6 +1406,12 @@ class _VodTabState extends State<VodTab> {
   }
 
   Future<void> _openSiteEntry(AppState state, MediaEntry entry) async {
+    // 配置中心 card (Vod action): never detail/playback — hand
+    // the action string to spider.action() (TVBox contract).
+    if (entry.isAction) {
+      await _openActionEntry(state, entry);
+      return;
+    }
     if (entry.episodes.isNotEmpty) {
       openPlayer(context, entry);
       return;
@@ -1339,6 +1443,86 @@ class _VodTabState extends State<VodTab> {
     }
   }
 
+  /// spider.action() dispatch for a 配置中心 card. Result
+  /// priority web > list > msg (msg also shown alongside the
+  /// others when present). The web page （扫码登录） opens in the
+  /// existing native WebView (SniffActivity via SniffService —
+  /// CloudLoginActivity is allow-listed to official drive hosts
+  /// only, so it cannot take a spider-supplied URL); media hits
+  /// it records are irrelevant here and discarded. Result.web
+  /// cookie/mode are parsed but not injectable through that
+  /// channel yet.
+  Future<void> _openActionEntry(AppState state, MediaEntry entry) async {
+    void snack(String message) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }
+
+    final site = entry.siteKey.isNotEmpty
+        ? state.allSites.where((s) => s.key == entry.siteKey).firstOrNull ??
+              state.currentSite
+        : state.currentSite;
+    if (site == null) {
+      snack('没有可用的站点，无法打开「${entry.title}」');
+      return;
+    }
+    final client = state.siteClient(site);
+    if (client is! SpiderJarClient) {
+      snack('「${entry.title}」需要 spider jar 站点，当前站点不支持配置中心');
+      return;
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const AlertDialog(
+        content: Row(
+          children: [
+            CircularProgressIndicator(),
+            SizedBox(width: 16),
+            Text('正在打开配置中心…'),
+          ],
+        ),
+      ),
+    );
+    SpiderActionResult result;
+    try {
+      result = await client.action(entry.action);
+    } catch (e) {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      snack('配置中心打开失败：${humanizeNetworkError(e)}');
+      return;
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    final web = result.web;
+    if (web != null) {
+      if (result.msg.isNotEmpty) snack(result.msg);
+      try {
+        await SniffService().webViewScrape(web.url, userAgent: web.userAgent);
+      } catch (e) {
+        snack('打开登录页失败：${humanizeNetworkError(e)}');
+      }
+      return;
+    }
+    if (result.hasList) {
+      // Refresh the grid with the returned Vod list (folder-style
+      // 配置中心 navigation); single page, no pagination.
+      _siteLoadGen++;
+      setState(() {
+        _items = result.items;
+        _page = 1;
+        _pageCount = 1;
+        _siteError = null;
+      });
+      if (result.msg.isNotEmpty) snack(result.msg);
+      return;
+    }
+    snack(result.msg.isNotEmpty ? result.msg : '「${entry.title}」没有返回内容');
+  }
+
   Future<void> _showSitePicker(AppState state) async {
     // Recent picks + remembered scroll position (v0.21) must be
     // loaded before the sheet's first frame so it opens already
@@ -1364,12 +1548,18 @@ class _VodTabState extends State<VodTab> {
     );
     if (chosen != null && mounted) {
       _manualSiteKey = chosen.key;
+      // Supersede any in-flight load now (v0.28.11): its late
+      // completion/fallback must not overwrite this pick.
+      _siteLoadGen++;
       await state.selectSite(chosen);
+      if (!mounted) return;
       setState(() {
         _categoryId = null;
         _keyword = '';
         _loadedSiteKey = null;
         _autoSwitchNotice = null;
+        _loadingSite = false;
+        _loadingSiteKey = null;
       });
     }
   }
@@ -1384,7 +1574,9 @@ class _VodTabState extends State<VodTab> {
       // (_loadingSite guard: auto-fallback changes the current site
       // mid-load and drives the next attempt itself.)
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_loadingSite && _loadedSiteKey != site.key) {
+        if (mounted &&
+            _loadedSiteKey != site.key &&
+            _loadingSiteKey != site.key) {
           _loadSite(state, site);
         }
       });
@@ -1417,9 +1609,12 @@ class _VodTabState extends State<VodTab> {
                     builder: (_) => _KeywordDialog(initial: _keyword),
                   );
                   if (kw != null && mounted) {
+                    _siteLoadGen++;
                     setState(() {
                       _keyword = kw.trim();
                       _loadedSiteKey = null;
+                      _loadingSite = false;
+                      _loadingSiteKey = null;
                     });
                   }
                 }
@@ -1436,16 +1631,26 @@ class _VodTabState extends State<VodTab> {
             for (final c in visibleCategories) (id: c.id, label: c.name),
           ],
           selectedCategoryId: _categoryId,
-          onCategoryChanged: (id) => setState(() {
-            _categoryId = id;
-            _loadedSiteKey = null;
-            _filterAutoLoads = 0;
-          }),
+          onCategoryChanged: (id) {
+            _siteLoadGen++;
+            setState(() {
+              _categoryId = id;
+              _loadedSiteKey = null;
+              _loadingSite = false;
+              _loadingSiteKey = null;
+              _filterAutoLoads = 0;
+            });
+          },
           keyword: _keyword,
-          onClearKeyword: () => setState(() {
-            _keyword = '';
-            _loadedSiteKey = null;
-          }),
+          onClearKeyword: () {
+            _siteLoadGen++;
+            setState(() {
+              _keyword = '';
+              _loadedSiteKey = null;
+              _loadingSite = false;
+              _loadingSiteKey = null;
+            });
+          },
         ),
         // Selected content-filter chips (v0.20): only while a
         // filter is active, so the header keeps its v0.19 height
@@ -1509,7 +1714,47 @@ class _VodTabState extends State<VodTab> {
                     ),
                   ),
           ),
-        if (_autoSwitchNotice != null && _siteMode)
+        if (!_suspectNoticeDismissed &&
+            state.crashSuspectSiteName != null &&
+            _siteMode)
+          SizedBox(
+            height: 28,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    size: 15,
+                    color: MochiColors.teal,
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      '上次在加载「${state.crashSuspectSiteName}」时闪退，'
+                      '已跳过自动加载；可手动选择该站点重试',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  VodHeaderIconButton(
+                    icon: Icons.close_rounded,
+                    onPressed: () =>
+                        setState(() => _suspectNoticeDismissed = true),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        // One notice row at a time (v0.28.12): crash-suspect
+        // outranks auto-switch; dismissing it reveals the next.
+        if (_autoSwitchNotice != null &&
+            _siteMode &&
+            (_suspectNoticeDismissed || state.crashSuspectSiteName == null))
           SizedBox(
             height: 28,
             child: Padding(
@@ -1753,7 +1998,32 @@ class _VodTabState extends State<VodTab> {
 
   Widget _siteBody(BuildContext context, AppState state, VodSite site) {
     if (_loadingSite && _items.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 14),
+            Text(
+              '正在加载「${site.name}」…',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'jar 站点首次加载需下载并初始化，可能需要十几秒',
+              style: TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 12),
+            MochiButton(
+              label: '换站点',
+              icon: Icons.swap_horiz_rounded,
+              onPressed: () => _showSitePicker(state),
+            ),
+          ],
+        ),
+      );
     }
     if (_siteError != null && _items.isEmpty) {
       return MochiEmpty(
@@ -1780,7 +2050,10 @@ class _VodTabState extends State<VodTab> {
     // no-poster/dead + optional aggregate by title.
     final cards = state.displayEntries(
       applyVodContentFilter(
-        _items.where((e) => !state.isHiddenNoPosterOrDead(e)).toList(),
+        // 配置中心 cards often have no poster; never hide them.
+        _items
+            .where((e) => e.isAction || !state.isHiddenNoPosterOrDead(e))
+            .toList(),
         _contentFilter,
       ),
     );

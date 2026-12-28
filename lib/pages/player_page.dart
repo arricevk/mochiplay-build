@@ -3327,13 +3327,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
     // Whatever the outcome, the sites this search actually
     // contacted (mirror searchAcrossSites' candidate pick:
-    // searchable, not the current site, first 12) have had
-    // their one search this round and are never searched
-    // again; unsearched sites remain for a later round stage,
-    // bounded by the switch cap.
+    // searchable + changeable, not the current site, first
+    // 12) have had their one search this round and are never
+    // searched again; unsearched sites remain for a later
+    // round stage, bounded by the switch cap.
     for (final site
         in candidateSites
-            .where((s) => s.key != fromSiteKey && s.searchable)
+            .where(
+              (s) => s.key != fromSiteKey && s.searchable && s.isChangeable,
+            )
             .take(12)) {
       _recovery.visitedSiteKeys.add(site.key);
     }

@@ -528,7 +528,7 @@ class PlaybackFallbackChain {
     this.parseResolver,
     this.scrapePage,
     this.webViewSniff,
-    this.sitePlayTimeout = const Duration(seconds: 15),
+    this.sitePlayTimeout = const Duration(seconds: 45),
     this.parseTimeout = const Duration(seconds: 8),
     this.scrapeTimeout = const Duration(seconds: 15),
     this.webViewTimeout = const Duration(seconds: 120),
@@ -636,11 +636,17 @@ class PlaybackFallbackChain {
           ParseKind.jsonAggregate ||
           ParseKind.parallel ||
           ParseKind.sequence => 1,
-          ParseKind.normal => -1,
+          ParseKind.normal || ParseKind.jarJson || ParseKind.mix => -1,
         },
     }..remove(-1);
+    // FongMi jarJson/mix (type2/3 with a real URL) are
+    // Json-shaped interfaces: they belong to the Json pool
+    // an aggregate marker expands to (v0.28.13).
     bool inPool(ParseInterface p) =>
-        poolTypes.isEmpty || poolTypes.contains(p.type);
+        poolTypes.isEmpty ||
+        poolTypes.contains(p.type) ||
+        (poolTypes.contains(1) &&
+            (p.kind == ParseKind.jarJson || p.kind == ParseKind.mix));
 
     final strategy = aggregates.any((a) => a.kind == ParseKind.parallel)
         ? ParseStrategy.parallel
@@ -1898,7 +1904,9 @@ Future<CrossSiteMatch?> searchAcrossSites({
   void Function(VodSite site, Object error)? onSiteError,
 }) async {
   final candidates = sites
-      .where((s) => s.key != excludeSiteKey && s.searchable)
+      // Auto 换源 respects the changeable tri-state: locked
+      // (0, 配置中心） and user-closed (2) sites are skipped.
+      .where((s) => s.key != excludeSiteKey && s.searchable && s.isChangeable)
       .take(maxSites)
       .toList();
   if (candidates.isEmpty || title.trim().isEmpty) return null;

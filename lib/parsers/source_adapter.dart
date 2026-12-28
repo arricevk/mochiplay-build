@@ -19,6 +19,7 @@ class ParsedSource {
     this.parses = const [],
     this.warehouses = const [],
     this.epgUrls = const [],
+    this.extras = const TvBoxConfigExtras(),
   });
   final List<MediaEntry> entries;
 
@@ -33,6 +34,10 @@ class ParsedSource {
   final List<WarehouseRef> warehouses;
   List<String> get warehouseUrls => [for (final w in warehouses) w.url];
   final List<String> epgUrls;
+
+  /// Top-level proxy/rules/doh/headers (inline + pending
+  /// string-URL external refs; see TvBoxConfigExtras).
+  final TvBoxConfigExtras extras;
 }
 
 /// Format auto-detection + parsing. Detection is content-based (the
@@ -128,6 +133,7 @@ class SourceAdapters {
       parses: r.parses,
       warehouses: r.warehouses,
       epgUrls: r.epgUrls,
+      extras: r.extras,
     );
   }
 
