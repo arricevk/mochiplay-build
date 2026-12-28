@@ -39,6 +39,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import java.util.zip.ZipFile
 
 /**
@@ -157,6 +158,10 @@ object SpiderJarEngine {
      * can never run homeContent concurrently with Init, a second
      * loader creation, or another site of the same jar. */
     private val initLock = ReentrantLock()
+    // v0.28.16 switch-crash gate (mirrors SpiderNativeFix):
+    // invokes hold read, credential write sync holds write.
+    private val spiderGate = ReentrantReadWriteLock(true)
+    @Volatile private var panVerifyFailedHash: String? = null
     private val loaderLocks: MutableMap<ClassLoader, ReentrantLock> =
         Collections.synchronizedMap(WeakHashMap())
     private val loaderCreateLocks = ConcurrentHashMap<String, Any>()
@@ -785,7 +790,6 @@ object SpiderJarEngine {
      *   key length read back; state changes breadcrumb into
      *   mochiplay_errors.log. Lengths only, never values.
      */
-    @Synchronized
     private fun syncPanConfig() {
         val ctx = appContext
         if (ctx == null) {
@@ -832,15 +836,38 @@ object SpiderJarEngine {
             val hash = sha256Hex(text)
             val changed = hash != panSyncHash
             val quarkInFile = values["Wex_quark_cookie"]?.length ?: -1
-            syncPanFiles(ctx, values)
+            // v0.28.16: unchanged fast path is read-only; verify
+            // failure rewrites once per hash; write path holds
+            // the gate write lock vs in-flight invokes.
             if (!changed && prefsHoldCredentials(ctx, values)) {
-                val jarPrefers = syncJarPrefers(values)
-                panSyncDiag(
-                    ctx, "skip:unchanged-verified jarPrefers=$jarPrefers",
-                    quarkPrefLen(ctx), quarkInFile, 0
-                )
+                panSyncDiag(ctx, "skip:unchanged-verified jarPrefers=0",
+                    quarkPrefLen(ctx), quarkInFile, 0)
                 return
             }
+            if (!changed && hash == panVerifyFailedHash) {
+                panSyncDiag(ctx, "skip:verify-failed-once jarPrefers=0",
+                    quarkPrefLen(ctx), quarkInFile, 0)
+                return
+            }
+            val gateLocked = try {
+                spiderGate.writeLock().tryLock(10, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt(); return
+            }
+            if (!gateLocked) {
+                panSyncDiag(ctx, "skip:sync-busy jarPrefers=0",
+                    quarkPrefLen(ctx), quarkInFile, 0)
+                return
+            }
+            try {
+            val changedNow = hash != panSyncHash
+            if (!changedNow && prefsHoldCredentials(ctx, values)) {
+                panSyncDiag(ctx, "skip:unchanged-verified jarPrefers=0",
+                    quarkPrefLen(ctx), quarkInFile, 0)
+                return
+            }
+            if (!changedNow) panVerifyFailedHash = hash
+            syncPanFiles(ctx, values)
             val reason = when {
                 changed && panSyncHash == null -> "write:first-sync"
                 changed -> "write:changed"
@@ -894,7 +921,7 @@ object SpiderJarEngine {
             // syncPanConfig and must hit unchanged-verified.
             panSyncHash = hash
             var evicted = 0
-            if (changed && !panSyncReentering) {
+            if (changedNow && !panSyncReentering) {
                 panSyncReentering = true
                 try {
                     synchronized(cacheLock) {
@@ -924,6 +951,9 @@ object SpiderJarEngine {
                 "$reason jarPrefers=$jarPrefers file=${file.absolutePath}",
                 quarkPrefLen(ctx), quarkInFile, evicted
             )
+            } finally {
+                spiderGate.writeLock().unlock()
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "pan config sync failed: ${readable(t)}")
             panSyncDiag(ctx, "fail:${readable(t)}", quarkPrefLen(ctx), -1, 0)
@@ -1196,26 +1226,16 @@ object SpiderJarEngine {
         ctx: Context,
         values: Map<String, String>
     ): Boolean = try {
-        listOf(
-            "NewWexFnw_preferences",
-            ctx.packageName + "_preferences"
-        ).all { name ->
-            val prefs = ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
-            values.entries
-                .filter {
-                    it.key != panSeedKey &&
-                        it.key != "_mochi_sync_nonce"
-                }
-                .all { prefs.getString(it.key, null) == it.value } &&
-                // Per-drive logout: absent drives' keys must
-                // actually be gone, or unchanged-verified would
-                // skip the removal forever.
-                panStaleKeys(values).all {
-                    // Empty string counts as removed: jar
-                    // Prefers without remove() clears via
-                    // put(key, "").
-                    prefs.getString(it, null).isNullOrEmpty()
-                }
+        // v0.28.16: primary Wex table, presence only (spiders
+        // rotate/write back their own keys; exact match loops).
+        val prefs = ctx.getSharedPreferences(
+            "NewWexFnw_preferences", Context.MODE_PRIVATE)
+        val creds = values.entries.filter {
+            it.key != panSeedKey && it.key != "_mochi_sync_nonce" }
+        if (creds.isEmpty()) {
+            prefs.getString("Wex_quark_cookie", null).isNullOrEmpty()
+        } else {
+            creds.all { !prefs.getString(it.key, null).isNullOrEmpty() }
         }
     } catch (_: Throwable) {
         false
@@ -1362,6 +1382,7 @@ object SpiderJarEngine {
         if (!locked) {
             throw SpiderException("spider jar 正忙（同 jar 其它站点执行中），请稍后再试")
         }
+        spiderGate.readLock().lock()
         val result = try {
             synchronized(instance) {
                 withContextClassLoader(instance.javaClass.classLoader) {
@@ -1369,6 +1390,7 @@ object SpiderJarEngine {
                 }
             }
         } finally {
+            spiderGate.readLock().unlock()
             lock.unlock()
         }
         if (result.length > MAX_RESULT_CHARS) {
@@ -3115,6 +3137,11 @@ object SpiderJarEngine {
      * Every jar call runs with the jar loader as TCCL.
      */
     private fun invokeProxy(params: HashMap<String, String>): Any? {
+        spiderGate.readLock().lock()
+        try { return invokeProxyLocked(params) }
+        finally { spiderGate.readLock().unlock() }
+    }
+    private fun invokeProxyLocked(params: HashMap<String, String>): Any? {
         val siteKey = params["siteKey"] ?: params["__siteKey"]
         val api = params["__api"]
         if (!siteKey.isNullOrEmpty() || !api.isNullOrEmpty()) {
