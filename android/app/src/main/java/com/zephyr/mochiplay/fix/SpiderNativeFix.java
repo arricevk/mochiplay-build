@@ -1756,12 +1756,18 @@ public final class SpiderNativeFix {
             provider.put("aliyun", firstOf(values,
                     "Wex_ali_token", "Wex_alipan_token", "aliyun"));
             provider.put("bili", firstOf(values, "Wex_bili_cookie"));
-            provider.put("pan139", firstOf(values,
-                    "Wex_139_cookie", "139_cookie", "mobile139"));
-            provider.put("pan189", firstOf(values,
-                    "Wex_pan189_cookie", "tianyi_cookie", "tianyi"));
+            // v0.28.27: provider names double as aowu .auth
+            // stems; mirror Dart aowuAuthStems (mobile139/tianyi,
+            // not pan139/pan189).
+            provider.put("mobile139", firstOf(values,
+                    "Wex_139_cookie", "Wex_ydyun_cookie", "139_cookie",
+                    "mobile139"));
+            provider.put("tianyi", firstOf(values,
+                    "Wex_pan189_cookie", "Wex_tianyi_cookie",
+                    "tianyi_cookie", "tianyi"));
             provider.put("pan123", firstOf(values,
-                    "Wex_123_Login", "123_cookie", "pan123"));
+                    "Wex_123_Login", "Wex_pan123_cookie", "123_cookie",
+                    "pan123"));
 
             String[][] fileNames = {
                     {"quark", ".quarkcookie", "quark_cookie.txt"},
@@ -1775,6 +1781,12 @@ public final class SpiderNativeFix {
                             "guangya_token.txt", "guangya_cookie.txt",
                             "guangya.txt"},
                     {"bili", "bili_cookie.txt", ".bilicookie"},
+                    {"aliyun", ".alitoken", "aliyun_token.txt",
+                            "ali_token.txt"},
+                    {"mobile139", ".139cookie", "139_cookie.txt"},
+                    {"tianyi", ".189cookie", "189_cookie.txt",
+                            "tianyi_cookie.txt"},
+                    {"pan123", ".123cookie", "123_cookie.txt"},
             };
             java.util.LinkedHashSet<File> roots =
                     new java.util.LinkedHashSet<File>();
@@ -1846,6 +1858,9 @@ public final class SpiderNativeFix {
                     {"uc", "uc_cookie.txt"},
                     {"baidu", "baidu.txt"},
                     {"aliyun", "aliyun.txt"},
+                    {"pan123", "123_cookie.txt"},
+                    {"tianyi", "189_cookie.txt"},
+                    {"mobile139", "139_cookie.txt"},
             };
             for (String[] entry : pizazzNames) {
                 String value = provider.get(entry[0]);
@@ -1894,6 +1909,10 @@ public final class SpiderNativeFix {
                             {"bili", "biliCookie"},
                             {"thunder", "xunleiToken"},
                             {"guangya", "guangyaToken"},
+                            {"aliyun", "aliyunToken"},
+                            {"pan123", "123Cookie"},
+                            {"tianyi", "189Cookie"},
+                            {"mobile139", "139Cookie"},
                     };
                     for (String[] kv : cdKeys) {
                         obj.remove(kv[1]);
@@ -1910,6 +1929,18 @@ public final class SpiderNativeFix {
                         provider.get("bili"));
                 writePanFile(new File(tvbox, "115.txt"),
                         provider.get("115"));
+                writePanFile(new File(tvbox, "xunlei_token.txt"),
+                        provider.get("thunder"));
+                writePanFile(new File(tvbox, "guangya_token.txt"),
+                        provider.get("guangya"));
+                writePanFile(new File(tvbox, "aliyun_token.txt"),
+                        provider.get("aliyun"));
+                writePanFile(new File(tvbox, "123_cookie.txt"),
+                        provider.get("pan123"));
+                writePanFile(new File(tvbox, "189_cookie.txt"),
+                        provider.get("tianyi"));
+                writePanFile(new File(tvbox, "139_cookie.txt"),
+                        provider.get("mobile139"));
             }
         } catch (Throwable t) {
             Log.w(TAG, "pan file sync failed: " + readable(t));

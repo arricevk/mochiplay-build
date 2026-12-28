@@ -3877,6 +3877,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         ep,
         accounts: state.cloudAccounts,
       );
+      // Persist rotated credentials (Aliyun/123) even on failure.
+      await state.persistPanResolveAccount(result);
       if (_disposed || seq != _openSeq || !_isActivePlayer) return;
       if (result.isReady) {
         ep = ep.copyWith(

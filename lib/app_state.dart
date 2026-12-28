@@ -1410,6 +1410,7 @@ class AppState extends ChangeNotifier {
       episode,
       accounts: cloudAccounts,
     );
+    await persistPanResolveAccount(result);
     if (!result.isReady) throw Exception(result.message);
     return Episode(
       name: episode.name,
@@ -1474,6 +1475,7 @@ class AppState extends ChangeNotifier {
     final panTarget = PanShare.fromEpisode(resolved ?? episode);
     if (panTarget != null && panTarget.shareId.isNotEmpty) {
       final pan = await PanShare.resolve(panTarget, accounts: cloudAccounts);
+      await persistPanResolveAccount(pan);
       if (pan.isReady) {
         return Episode(
           name: episode.name,
@@ -2795,8 +2797,46 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     return PanConfigSync.credentialWarnings(
       account.kind.name,
-      account.credential,
+      // 123: the synced credential is extra['token'], not the
+      // phone in credential — warning on the phone would fire
+      // on every good password login.
+      account.kind.name == 'pan123'
+          ? (account.extra['token'] ?? '')
+          : account.credential,
     );
+  }
+
+  /// Persist a credential rotated during host pan resolution
+  /// (v0.28.27: Aliyun refresh_token rotation, 123 re-login
+  /// token). No-op when the driver left the account unchanged;
+  /// saveCloudAccount re-syncs the new credential to spiders.
+  Future<void> persistPanResolveAccount(PanResolveResult result) async {
+    final updated = result.account;
+    if (updated == null) return;
+    CloudAccount? stored;
+    for (final a in cloudAccounts) {
+      if (a.kind == updated.kind) stored = a;
+    }
+    if (stored == null) return;
+    final sameExtra =
+        stored.extra.length == updated.extra.length &&
+        stored.extra.entries.every((e) => updated.extra[e.key] == e.value);
+    if (stored.credential == updated.credential &&
+        stored.displayName == updated.displayName &&
+        sameExtra) {
+      return;
+    }
+    // Never let an empty rotated credential erase a stored one.
+    if (updated.credential.isEmpty && stored.credential.isNotEmpty) return;
+    try {
+      await saveCloudAccount(updated);
+      ErrorLog.breadcrumb(
+        'pan-sync',
+        '解析后回写凭据 ${updated.kind.name} ${PanConfigSync.syncSummary()}',
+      );
+    } catch (e) {
+      ErrorLog.breadcrumb('pan-sync', '解析后回写凭据失败 ${updated.kind.name}：$e');
+    }
   }
 
   /// Refresh one drive session (v0.28.10, MisaTV
@@ -2809,7 +2849,12 @@ class AppState extends ChangeNotifier {
     for (final a in cloudAccounts) {
       if (a.kind.name == driveId) account = a;
     }
-    if (account == null || account.credential.isEmpty) return false;
+    // 123 web login: credential is empty, token lives in extra.
+    if (account == null ||
+        (account.credential.isEmpty &&
+            (account.extra['token']?.isEmpty ?? true))) {
+      return false;
+    }
     try {
       final refreshed = await CloudDriver.of(account).login();
       await saveCloudAccount(refreshed);

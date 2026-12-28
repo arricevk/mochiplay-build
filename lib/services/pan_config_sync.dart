@@ -231,8 +231,7 @@ class PanConfigSync {
     }
     final future = () async {
       try {
-        return await refresher(driveId)
-            .timeout(const Duration(seconds: 25));
+        return await refresher(driveId).timeout(const Duration(seconds: 25));
       } catch (_) {
         return false;
       } finally {
@@ -337,13 +336,11 @@ class PanConfigSync {
           a.kind.name: _accountCredential(a),
     };
     if (!authoritative && next.isEmpty && _credentials.isNotEmpty) {
-      ErrorLog.breadcrumb(
-        'pan-sync',
-        '凭据读取不完整，保留上次同步 ${syncSummary()}',
-      );
+      ErrorLog.breadcrumb('pan-sync', '凭据读取不完整，保留上次同步 ${syncSummary()}');
       return;
     }
-    final changed = next.length != _credentials.length ||
+    final changed =
+        next.length != _credentials.length ||
         next.entries.any((e) => _credentials[e.key] != e.value);
     _credentials = next;
     if (changed) {
@@ -358,6 +355,16 @@ class PanConfigSync {
   /// v0.28.5 skipped those accounts entirely.
   static String _accountCredential(CloudAccount a) {
     final credential = a.credential.trim();
+    // 123 (v0.28.27): credential is the account (phone/email),
+    // the usable token is extra['token'] — syncing the phone
+    // number as Wex_123_Login left spiders with a non-token.
+    // A bare JWT-shaped credential (pasted token) still syncs;
+    // a phone with no token syncs nothing rather than garbage.
+    if (a.kind.name == 'pan123') {
+      final token = a.extra['token']?.trim() ?? '';
+      if (token.isNotEmpty) return token;
+      return credential.startsWith('eyJ') ? credential : '';
+    }
     final raw = credential.isNotEmpty
         ? credential
         : a.extra['token']?.trim() ?? '';
@@ -404,6 +411,13 @@ class PanConfigSync {
       value = value.substring(1, value.length - 1).trim();
     }
     value = value.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+    // 139 (v0.28.27): sync only the single Basic authorization
+    // segment — %3A colons decoded, duplicates dropped, mail/SSO
+    // segments left behind. Spiders parse exactly this shape.
+    if (driveId == 'mobile139') {
+      final single = mobile139SyncCredential(value);
+      return single.isNotEmpty ? single : value;
+    }
     if (!cookieDrives.contains(driveId) || !value.contains('=')) {
       return value;
     }
@@ -683,6 +697,11 @@ class PanConfigSync {
     'uc': 'uc_cookie.txt',
     'baidu': 'baidu.txt',
     'aliyun': 'aliyun.txt',
+    // v0.28.27: four-drive file-channel completion (mirrored
+    // natively in SpiderJarEngine / SpiderNativeFix).
+    'pan123': '123_cookie.txt',
+    'tianyi': '189_cookie.txt',
+    'mobile139': '139_cookie.txt',
   };
 
   /// fty `tvfan/Cloud-drive.txt` JSON keys per drive. The first
@@ -710,6 +729,11 @@ class PanConfigSync {
     'pan115': '115.txt',
     'xunlei': 'xunlei_token.txt',
     'guangya': 'guangya_token.txt',
+    // v0.28.27 four-drive completion.
+    'aliyun': 'aliyun_token.txt',
+    'pan123': '123_cookie.txt',
+    'tianyi': '189_cookie.txt',
+    'mobile139': '139_cookie.txt',
   };
 
   /// The bare form of a drive credential for file channels:
@@ -1180,9 +1204,18 @@ class PanConfigSync {
           );
         }
       case 'tianyi':
-        if (!has('COOKIE_LOGIN_USER') && !has('SSON')) {
+        // Per-segment (v0.28.27): COOKIE_LOGIN_USER carries the
+        // sessionKey, SSON the SSO session — spiders need both,
+        // and naming the missing one beats a generic warning.
+        if (!has('COOKIE_LOGIN_USER')) {
           warnings.add(
-            '天翼 Cookie 缺少 COOKIE_LOGIN_USER 段，'
+            '天翼 Cookie 缺少 COOKIE_LOGIN_USER 段（sessionKey），'
+            '站点线路可能仍报未登录；若播放失败请到网盘页重新登录天翼云盘',
+          );
+        }
+        if (!has('SSON')) {
+          warnings.add(
+            '天翼 Cookie 缺少 SSON 段，'
             '站点线路可能仍报未登录；若播放失败请到网盘页重新登录天翼云盘',
           );
         }
@@ -1191,6 +1224,25 @@ class PanConfigSync {
           warnings.add(
             '移动云盘 Cookie 缺少 authorization 段，'
             '站点线路可能仍报未登录；若播放失败请到网盘页重新登录移动云盘',
+          );
+        } else if (mobile139Authorization(value).isEmpty) {
+          warnings.add(
+            '移动云盘 authorization 段不是 Basic pc:… 形态，'
+            '站点线路可能仍报未登录；若播放失败请到网盘页重新登录移动云盘',
+          );
+        }
+      case 'aliyun':
+        if (value.contains('=') && value.contains(';')) {
+          warnings.add(
+            '阿里云盘凭据不是 refresh_token 形态，'
+            '站点线路可能仍报未配置；若播放失败请到网盘页重新登录阿里云盘',
+          );
+        }
+      case 'pan123':
+        if (!value.startsWith('eyJ') && value.length < 16) {
+          warnings.add(
+            '123 云盘凭据不是 token 形态（可能存的是手机号），'
+            '站点线路可能仍报未登录；若播放失败请到网盘页重新登录 123 云盘',
           );
         }
     }
@@ -1243,13 +1295,33 @@ class PanConfigSync {
         m.contains('quark') ||
         m.contains('baidu') ||
         m.contains('夸克') ||
-        m.contains('百度');
+        m.contains('百度') ||
+        // v0.28.27 four-drive completion: 阿里 token, 139/移动,
+        // 天翼/189, 123 auth messages must also fail fast to
+        // 网盘 login guidance instead of burning parse interfaces.
+        m.contains('阿里') ||
+        m.contains('aliyun') ||
+        m.contains('alipan') ||
+        m.contains('token') ||
+        m.contains('139') ||
+        m.contains('移动') ||
+        m.contains('caiyun') ||
+        m.contains('天翼') ||
+        m.contains('189') ||
+        m.contains('123');
     if (!panWord) return false;
     return m.contains('没有配置') ||
         m.contains('未配置') ||
         m.contains('请先') && m.contains('登录') ||
-        m.contains('cookie') &&
-            (m.contains('失效') || m.contains('过期') || m.contains('无效'));
+        m.contains('未登录') ||
+        m.contains('登录失效') ||
+        m.contains('登录过期') ||
+        (m.contains('cookie') || m.contains('token')) &&
+            (m.contains('失效') ||
+                m.contains('过期') ||
+                m.contains('无效') ||
+                m.contains('expired') ||
+                m.contains('invalid'));
   }
 
   /// Drive named by an auth msg, for the guidance text.
@@ -1312,6 +1384,24 @@ class PanConfigSync {
   static String selfCheckReport() {
     final b = StringBuffer();
     b.writeln('同步摘要：${syncSummary().isEmpty ? "（无网盘登录）" : syncSummary()}');
+    // Four-drive credential presence (v0.28.27): lengths and
+    // paired-segment lengths only, so a 139/189/阿里/123 login
+    // that synced a half credential is visible in a screenshot.
+    for (final driveId in const ['aliyun', 'mobile139', 'tianyi', 'pan123']) {
+      final credential = credentialFor(driveId);
+      if (credential.isEmpty) {
+        b.writeln('凭据 $driveId：未登录/未同步');
+        continue;
+      }
+      final segments = summarySegments[driveId];
+      final detail = segments == null
+          ? ''
+          : ' ${segments.map((name) {
+              final segment = cookieSegment(credential, name);
+              return segment == null ? '$name:缺' : '$name:len=${segment.length}';
+            }).join(' ')}';
+      b.writeln('凭据 $driveId：len=${credential.length}$detail');
+    }
     final file = syncFile;
     b.writeln('同步文件：${file.path}');
     b.writeln(
@@ -1327,6 +1417,15 @@ class PanConfigSync {
           ' __pus=${cookieSegment(quark, "__pus")?.length ?? "缺"}'
           ' __puus=${cookieSegment(quark, "__puus")?.length ?? "缺"}',
         );
+        for (final key in const [
+          'Wex_ali_token',
+          'Wex_139_cookie',
+          'Wex_pan189_cookie',
+          'Wex_123_Login',
+        ]) {
+          final value = map[key]?.toString() ?? '';
+          b.writeln('  $key 长度=${value.length}');
+        }
       } catch (e) {
         b.writeln('  同步文件解析失败：$e');
       }
@@ -1358,6 +1457,18 @@ class PanConfigSync {
       'files/TVBox/115.txt',
       'files/TVBox/xunlei_token.txt',
       'files/TVBox/guangya_token.txt',
+      // v0.28.27 four-drive file channels.
+      'files/TV/.alitoken',
+      'files/TV/.139cookie',
+      'files/TV/139_cookie.txt',
+      'files/TV/.189cookie',
+      'files/TV/189_cookie.txt',
+      'files/TV/.123cookie',
+      'files/TV/123_cookie.txt',
+      'files/TVBox/aliyun_token.txt',
+      'files/TVBox/139_cookie.txt',
+      'files/TVBox/189_cookie.txt',
+      'files/TVBox/123_cookie.txt',
     ]) {
       final f = File('$appDir/$rel');
       b.writeln(
@@ -1370,6 +1481,9 @@ class PanConfigSync {
       'uc_cookie.txt',
       'baidu.txt',
       'aliyun.txt',
+      '139_cookie.txt',
+      '189_cookie.txt',
+      '123_cookie.txt',
     ]) {
       final pizazz = File('${file.parent.path}/tvbox-ext/TVBox/$name');
       b.writeln(

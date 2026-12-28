@@ -394,6 +394,51 @@ abstract class CloudDriver {
 
   Map<String, String> get cookieHeaders => {'Cookie': account.credential};
 
+  /// Follow redirect hops manually (bounded) and return the final
+  /// URL. Some drives (123) hand back a redirector URL whose 302
+  /// Location is the real CDN link; players that do not follow
+  /// redirects on the stream URL then fail on the redirector.
+  /// A Range: bytes=0-0 GET is used and the body is cancelled
+  /// immediately, so a direct 200 does not download the file.
+  /// Any failure returns the last URL seen unchanged.
+  Future<String> resolveRedirect(
+    String url, {
+    Map<String, String> headers = const {},
+    int maxHops = 3,
+  }) async {
+    var current = url;
+    for (var hop = 0; hop < maxHops; hop++) {
+      final uri = Uri.tryParse(current);
+      if (uri == null || !uri.hasScheme) return current;
+      try {
+        final request = http.Request('GET', uri)
+          ..followRedirects = false
+          ..headers.addAll({
+            'User-Agent': userAgent,
+            ...extraHeaders,
+            ...headers,
+            if (!headers.containsKey('Range')) 'Range': 'bytes=0-0',
+          });
+        final streamed = await _client
+            .send(request)
+            .timeout(const Duration(seconds: 15));
+        final sub = streamed.stream.listen(null);
+        await sub.cancel();
+        final location = streamed.headers['location'] ?? '';
+        if (streamed.statusCode >= 300 &&
+            streamed.statusCode < 400 &&
+            location.isNotEmpty) {
+          current = uri.resolve(location).toString();
+          continue;
+        }
+        return current;
+      } catch (_) {
+        return current;
+      }
+    }
+    return current;
+  }
+
   static CloudDriver of(CloudAccount account, [http.Client? client]) =>
       switch (account.kind) {
         CloudKind.aliyun => AliyunDriver(account, client),
@@ -437,9 +482,14 @@ class AliyunDriver extends CloudDriver {
     if (access.isEmpty) {
       throw Exception('阿里云盘登录失败：${j['message'] ?? 'refresh_token 无效'}');
     }
+    // refresh_token rotates on every exchange; an empty/missing
+    // rotated value must never overwrite the stored one, or the
+    // next launch has no credential at all (v0.28.27).
+    final rotated = j['refresh_token']?.toString().trim() ?? '';
+    final nick = j['nick_name']?.toString().trim() ?? '';
     account = account.copyWith(
-      credential: j['refresh_token']?.toString() ?? account.credential,
-      displayName: j['nick_name']?.toString() ?? account.displayName,
+      credential: rotated.isNotEmpty ? rotated : account.credential,
+      displayName: nick.isNotEmpty ? nick : account.displayName,
       extra: {...account.extra, 'accessToken': access},
     );
     final info = await req(
@@ -464,17 +514,54 @@ class AliyunDriver extends CloudDriver {
     if (_access.isEmpty || _driveId.isEmpty) await login();
   }
 
+  /// Authed Aliyun call. The cached access_token expires (~2h)
+  /// while extra keeps replaying it, so a 401/403 (or an
+  /// AccessTokenExpired business code) refreshes via login()
+  /// once and retries — login() also rotates refresh_token into
+  /// [account], which PanResolveResult carries back for
+  /// persistence (v0.28.27).
+  Future<Map<String, dynamic>> _api(
+    String url,
+    Object? body,
+    String what, {
+    String shareToken = '',
+  }) async {
+    await _ensure();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final r = await req(
+        'POST',
+        Uri.parse(url),
+        headers: {
+          ..._auth,
+          if (shareToken.isNotEmpty) 'x-share-token': shareToken,
+        },
+        body: body,
+      );
+      final expired =
+          r.statusCode == 401 ||
+          r.statusCode == 403 ||
+          (r.statusCode < 400 &&
+              (r.body.contains('AccessTokenExpired') ||
+                  r.body.contains('TokenExpired') ||
+                  r.body.contains('access_token expired')));
+      if (expired && attempt == 0) {
+        await login();
+        continue;
+      }
+      return jsonOf(r, what);
+    }
+    throw Exception('$what失败：access_token 刷新后仍被拒绝，请重新登录阿里云盘');
+  }
+
   @override
   Future<List<CloudFile>> list(String parentId) async {
     await _ensure();
     final files = <CloudFile>[];
     var marker = '';
     for (var page = 0; page < 10; page++) {
-      final r = await req(
-        'POST',
-        Uri.parse('https://api.aliyundrive.com/adrive/v3/file/list'),
-        headers: _auth,
-        body: jsonEncode({
+      final j = await _api(
+        'https://api.aliyundrive.com/adrive/v3/file/list',
+        jsonEncode({
           'drive_id': _driveId,
           'parent_file_id': parentId,
           'limit': 200,
@@ -482,8 +569,8 @@ class AliyunDriver extends CloudDriver {
           'order_direction': 'ASC',
           if (marker.isNotEmpty) 'marker': marker,
         }),
+        '读取目录',
       );
-      final j = jsonOf(r, '读取目录');
       for (final e in (j['items'] as List? ?? const [])) {
         if (e is! Map) continue;
         files.add(
@@ -503,18 +590,15 @@ class AliyunDriver extends CloudDriver {
 
   @override
   Future<List<CloudFile>> search(String keyword) async {
-    await _ensure();
-    final r = await req(
-      'POST',
-      Uri.parse('https://api.aliyundrive.com/adrive/v3/file/search'),
-      headers: _auth,
-      body: jsonEncode({
+    final j = await _api(
+      'https://api.aliyundrive.com/adrive/v3/file/search',
+      jsonEncode({
         'drive_id': _driveId,
         'query': 'name match "$keyword"',
         'limit': 100,
       }),
+      '搜索',
     );
-    final j = jsonOf(r, '搜索');
     return [
       for (final e in (j['items'] as List? ?? const []))
         if (e is Map)
@@ -529,14 +613,11 @@ class AliyunDriver extends CloudDriver {
 
   @override
   Future<CloudStream> streamUrl(CloudFile file) async {
-    await _ensure();
-    final r = await req(
-      'POST',
-      Uri.parse('https://api.aliyundrive.com/v2/file/get_download_url'),
-      headers: _auth,
-      body: jsonEncode({'drive_id': _driveId, 'file_id': file.id}),
+    final j = await _api(
+      'https://api.aliyundrive.com/v2/file/get_download_url',
+      jsonEncode({'drive_id': _driveId, 'file_id': file.id}),
+      '获取播放地址',
     );
-    final j = jsonOf(r, '获取播放地址');
     final url = j['url']?.toString() ?? '';
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
     return CloudStream(url, {
@@ -558,9 +639,7 @@ class AliyunDriver extends CloudDriver {
     final tj = jsonOf(tr, '阿里云盘分享解析');
     final shareToken = tj['share_token']?.toString() ?? '';
     if (shareToken.isEmpty) {
-      throw Exception(
-        '阿里云盘分享解析失败：${tj['message'] ?? '分享不存在或提取码错误'}',
-      );
+      throw Exception('阿里云盘分享解析失败：${tj['message'] ?? '分享不存在或提取码错误'}');
     }
     // Walk the share (bounded) for the largest video file.
     CloudFile? best;
@@ -569,19 +648,18 @@ class AliyunDriver extends CloudDriver {
     while (queue.isNotEmpty && visited < 20) {
       final parent = queue.removeAt(0);
       visited++;
-      final r = await req(
-        'POST',
-        Uri.parse('https://api.aliyundrive.com/adrive/v3/file/list_by_share'),
-        headers: {..._auth, 'x-share-token': shareToken},
-        body: jsonEncode({
+      final j = await _api(
+        'https://api.aliyundrive.com/adrive/v3/file/list_by_share',
+        jsonEncode({
           'share_id': shareId,
           'parent_file_id': parent,
           'limit': 100,
           'order_by': 'name',
           'order_direction': 'ASC',
         }),
+        '阿里云盘分享解析',
+        shareToken: shareToken,
       );
-      final j = jsonOf(r, '阿里云盘分享解析');
       for (final e in (j['items'] as List? ?? const [])) {
         if (e is! Map) continue;
         final f = CloudFile(
@@ -600,19 +678,16 @@ class AliyunDriver extends CloudDriver {
     if (best == null) throw Exception('阿里云盘分享里没有可播放的视频文件');
     // Direct share download first (no transfer needed).
     try {
-      final dr = await req(
-        'POST',
-        Uri.parse(
-          'https://api.aliyundrive.com/v2/file/get_share_link_download_url',
-        ),
-        headers: {..._auth, 'x-share-token': shareToken},
-        body: jsonEncode({
+      final dj = await _api(
+        'https://api.aliyundrive.com/v2/file/get_share_link_download_url',
+        jsonEncode({
           'file_id': best.id,
           'share_id': shareId,
           'expire_sec': 600,
         }),
+        '阿里云盘分享解析',
+        shareToken: shareToken,
       );
-      final dj = jsonOf(dr, '阿里云盘分享解析');
       final durl = dj['download_url']?.toString() ?? '';
       if (durl.isNotEmpty) {
         return CloudStream(durl, {
@@ -624,19 +699,17 @@ class AliyunDriver extends CloudDriver {
       // fall through to transfer
     }
     // Transfer into own drive, then take the direct link.
-    final cr = await req(
-      'POST',
-      Uri.parse('https://api.aliyundrive.com/adrive/v2/file/copy'),
-      headers: _auth,
-      body: jsonEncode({
+    final cj = await _api(
+      'https://api.aliyundrive.com/adrive/v2/file/copy',
+      jsonEncode({
         'file_id': best.id,
         'share_id': shareId,
         'auto_rename': true,
         'to_drive_id': _driveId,
         'to_parent_file_id': 'root',
       }),
+      '阿里云盘转存',
     );
-    final cj = jsonOf(cr, '阿里云盘转存');
     final savedId = cj['file_id']?.toString() ?? '';
     if (savedId.isEmpty) {
       throw Exception('阿里云盘转存失败：${cj['message'] ?? '未知错误'}');
@@ -795,8 +868,7 @@ class QuarkDriver extends CloudDriver {
         final f = _file(e);
         if (f.isDirectory) {
           queue.add(f.id);
-        } else if (f.isVideo &&
-            (best == null || f.size > best.file.size)) {
+        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
           best = (
             file: f,
             token: e['share_fid_token']?.toString() ?? '',
@@ -887,9 +959,7 @@ class Pan115Driver extends CloudDriver {
   Pan115Driver(super.account, [super.client]);
 
   @override
-  Map<String, String> get extraHeaders => const {
-    'Referer': 'https://115.com/',
-  };
+  Map<String, String> get extraHeaders => const {'Referer': 'https://115.com/'};
 
   @override
   String get rootId => '0';
@@ -1143,6 +1213,177 @@ class TianyiDriver extends CloudDriver {
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['res_message'] ?? ''}');
     return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
   }
+
+  /// sessionKey for the open/share APIs: the COOKIE_LOGIN_USER
+  /// segment value (web login stores the session key there).
+  /// Sent as a header alongside the cookie; absent = cookie only.
+  String get _sessionKey {
+    for (final part in account.credential.split(';')) {
+      final eq = part.indexOf('=');
+      if (eq > 0 && part.substring(0, eq).trim() == 'COOKIE_LOGIN_USER') {
+        var v = part.substring(eq + 1).trim();
+        try {
+          v = Uri.decodeComponent(v);
+        } catch (_) {}
+        return v;
+      }
+    }
+    return '';
+  }
+
+  Map<String, String> _shareHeaders(String shareCode) => {
+    ..._h,
+    'Referer': 'https://cloud.189.cn/web/share?code=$shareCode',
+    if (_sessionKey.isNotEmpty) 'SessionKey': _sessionKey,
+  };
+
+  Map<String, dynamic> _shareJson(http.Response r, String what) {
+    final j = jsonOf(r, what);
+    final resCode = j['res_code']?.toString() ?? '';
+    if (resCode.isNotEmpty && resCode != '0') {
+      throw Exception(
+        '$what失败（res_code $resCode）：'
+        '${j['res_message'] ?? j['errorMsg'] ?? '分享不存在、提取码错误或登录已失效'}',
+      );
+    }
+    return j;
+  }
+
+  /// Host share resolution (v0.28.27), the catvod Pan189 flow:
+  /// getShareInfoByCodeV2 (share code -> shareId/root file) ->
+  /// listShareDir walk for the largest video ->
+  /// getNewVlcVideoPlayUrl, with getFileDownloadUrl as fallback.
+  /// [shareId] here is the share code from the link
+  /// (/web/share?code=<code> or /t/<code>); [code] is the
+  /// extraction/access code.
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    final shareCode = shareId.trim();
+    final accessCode = code.trim();
+    final noCache = DateTime.now().millisecondsSinceEpoch;
+    final infoR = await req(
+      'GET',
+      Uri.parse(
+        'https://cloud.189.cn/api/open/share/getShareInfoByCodeV2.action'
+        '?key=${Uri.encodeQueryComponent(shareCode)}'
+        '&shareDirFileId=&shareId=&shareMode=3'
+        '&accessCode=${Uri.encodeQueryComponent(accessCode)}'
+        '&noCache=$noCache',
+      ),
+      headers: _shareHeaders(shareCode),
+    );
+    final info = _shareJson(infoR, '天翼云盘分享解析');
+    final numericShareId = (info['shareId'] ?? info['share_id'] ?? '')
+        .toString();
+    if (numericShareId.isEmpty) {
+      throw Exception(
+        '天翼云盘分享解析失败：${info['res_message'] ?? '未返回 shareId，分享不存在或提取码错误'}',
+      );
+    }
+    final rootFileId = (info['fileId'] ?? info['file_id'] ?? '').toString();
+    final rootName = (info['fileName'] ?? info['file_name'] ?? '').toString();
+    final rootIsFolder =
+        info['isFolder'] == true ||
+        info['isFolder']?.toString() == '1' ||
+        info['fileType']?.toString() == 'folder';
+    CloudFile? best;
+    if (!rootIsFolder && rootFileId.isNotEmpty) {
+      final f = CloudFile(
+        id: rootFileId,
+        name: rootName,
+        isDirectory: false,
+        size:
+            (info['fileSize'] as num?)?.toInt() ??
+            int.tryParse(info['fileSize']?.toString() ?? '') ??
+            0,
+      );
+      if (f.isVideo || rootName.isEmpty) best = f;
+    }
+    if (best == null) {
+      final queue = <String>[rootFileId];
+      var visited = 0;
+      while (queue.isNotEmpty && visited < 20) {
+        final parent = queue.removeAt(0);
+        visited++;
+        final r = await req(
+          'GET',
+          Uri.parse(
+            'https://cloud.189.cn/api/open/share/listShareDir.action'
+            '?shareId=$numericShareId&fileId=$parent&shareMode=3'
+            '&accessCode=${Uri.encodeQueryComponent(accessCode)}'
+            '&orderBy=filename&descending=false'
+            '&pageNum=1&pageSize=100&noCache=$noCache',
+          ),
+          headers: _shareHeaders(shareCode),
+        );
+        final j = _shareJson(r, '天翼云盘分享解析');
+        final ao = j['fileListAO'] as Map?;
+        if (ao == null) {
+          throw Exception('天翼云盘分享解析失败：未返回文件列表，登录可能已失效，请重新登录天翼云盘');
+        }
+        for (final e
+            in (ao['folderList'] as List? ?? const []).whereType<Map>()) {
+          queue.add(e['id'].toString());
+        }
+        for (final e
+            in (ao['fileList'] as List? ?? const []).whereType<Map>()) {
+          final f = _file(e, false);
+          if (f.isVideo && (best == null || f.size > best.size)) best = f;
+        }
+      }
+    }
+    if (best == null) throw Exception('天翼云盘分享里没有可播放的视频文件');
+    // VLC play URL first (original-quality stream), download URL
+    // as fallback.
+    try {
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://cloud.189.cn/api/open/file/getNewVlcVideoPlayUrl.action'
+          '?fileId=${best.id}&shareId=$numericShareId&shareMode=3'
+          '&dt=1&type=4&noCache=$noCache',
+        ),
+        headers: _shareHeaders(shareCode),
+      );
+      final j = _shareJson(r, '天翼云盘分享解析');
+      String urlOf(Object? v) =>
+          v is Map ? (v['url'] ?? '').toString() : (v ?? '').toString();
+      final url = [
+        urlOf(j['normal']),
+        urlOf(j['high']),
+        urlOf(j['low']),
+        urlOf(j['url']),
+        urlOf(j['playUrl']),
+      ].firstWhere((u) => u.startsWith('http'), orElse: () => '');
+      if (url.isNotEmpty) {
+        return CloudStream(url, {
+          'User-Agent': _ua,
+          'Cookie': account.credential,
+          'Referer': 'https://cloud.189.cn/',
+        });
+      }
+    } catch (_) {
+      // fall through to the download URL
+    }
+    final r = await req(
+      'GET',
+      Uri.parse(
+        'https://cloud.189.cn/api/portal/getFileDownloadUrl.action'
+        '?fileId=${best.id}&shareId=$numericShareId&dt=3&flag=1',
+      ),
+      headers: _shareHeaders(shareCode),
+    );
+    final j = _shareJson(r, '天翼云盘分享解析');
+    final url = (j['fileDownloadUrl'] ?? '').toString();
+    if (url.isEmpty) {
+      throw Exception('天翼云盘分享解析失败：${j['res_message'] ?? '未返回播放地址，登录可能已失效'}');
+    }
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Cookie': account.credential,
+      'Referer': 'https://cloud.189.cn/',
+    });
+  }
 }
 
 // ---------------------------------------------------------------- 百度
@@ -1243,9 +1484,9 @@ class BaiduDriver extends CloudDriver {
         final html = String.fromCharCodes(ir.bodyBytes);
         t =
             RegExp(r'"t"\s*:\s*"?(\d+)"?').firstMatch(html)?.group(1) ??
-            RegExp(
-              r'locals\.set\(\x27servertime\x27,\s*(\d{13})',
-            ).firstMatch(html)?.group(1) ??
+            RegExp(r'locals\.set\(\x27servertime\x27,\s*(\d{13})')
+                .firstMatch(html)
+                ?.group(1) ??
             '';
       } catch (_) {}
       final vr = await req(
@@ -1325,8 +1566,7 @@ class BaiduDriver extends CloudDriver {
       headers: headers,
     );
     final bj = jsonOf(br, '百度转存');
-    final bdstoken =
-        (bj['result'] as Map?)?['bdstoken']?.toString() ?? '';
+    final bdstoken = (bj['result'] as Map?)?['bdstoken']?.toString() ?? '';
     final tr = await req(
       'POST',
       Uri.parse(
@@ -1391,7 +1631,11 @@ class Pan123Driver extends CloudDriver {
     final j = jsonOf(r, '123 云盘登录');
     final token = (j['data'] as Map?)?['token']?.toString() ?? '';
     if (token.isEmpty) {
-      throw Exception('123 云盘登录失败：${j['message'] ?? '账号或密码错误'}');
+      final code = j['code']?.toString() ?? '';
+      throw Exception(
+        '123 云盘登录失败${code.isEmpty ? '' : '（code $code）'}：'
+        '${j['message'] ?? '账号或密码错误'}',
+      );
     }
     account = account.copyWith(extra: {...account.extra, 'token': token});
     return account;
@@ -1399,6 +1643,68 @@ class Pan123Driver extends CloudDriver {
 
   Future<void> _ensure() async {
     if (_token.isEmpty) await login();
+  }
+
+  /// True when a 123 payload says the token is dead (business
+  /// code 401 / token-expired message), as opposed to a share or
+  /// file error that re-login cannot fix.
+  static bool _tokenExpired(Map<String, dynamic> j, int status) {
+    if (status == 401) return true;
+    final code = j['code']?.toString() ?? '';
+    final message = (j['message'] ?? '').toString().toLowerCase();
+    return code == '401' ||
+        message.contains('token') &&
+            (message.contains('过期') ||
+                message.contains('失效') ||
+                message.contains('expired') ||
+                message.contains('invalid')) ||
+        message.contains('未登录') ||
+        message.contains('请先登录') ||
+        message.contains('登录已过期');
+  }
+
+  /// One authed 123 call with business-code passthrough and
+  /// token-expired re-login (v0.28.27): code != 0 used to be
+  /// swallowed as an empty list / missing direct link, hiding
+  /// the real reason (提取码错误 / 风控 / token 过期). When the
+  /// token is dead and a password is stored, sign in again once
+  /// and retry; the fresh token lands in [account].extra and is
+  /// carried back by PanResolveResult for persistence.
+  Future<Map<String, dynamic>> _api(
+    String what,
+    Future<http.Response> Function() call,
+  ) async {
+    await _ensure();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final r = await call();
+      Map<String, dynamic> j;
+      try {
+        j = jsonOf(r, what);
+      } catch (_) {
+        if (r.statusCode == 401 &&
+            attempt == 0 &&
+            account.password.isNotEmpty) {
+          await _relogin();
+          continue;
+        }
+        rethrow;
+      }
+      final code = j['code'];
+      if (code == null || code == 0 || code == '0') return j;
+      if (_tokenExpired(j, r.statusCode) &&
+          attempt == 0 &&
+          account.password.isNotEmpty) {
+        await _relogin();
+        continue;
+      }
+      throw Exception('$what失败（code $code）：${j['message'] ?? '123 接口返回异常'}');
+    }
+    throw Exception('$what失败：token 重新登录后仍被拒绝，请重新登录 123 云盘');
+  }
+
+  Future<void> _relogin() async {
+    account = account.copyWith(extra: {...account.extra, 'token': ''});
+    await login();
   }
 
   CloudFile _file(Map e) => CloudFile(
@@ -1410,19 +1716,20 @@ class Pan123Driver extends CloudDriver {
 
   @override
   Future<List<CloudFile>> list(String parentId) async {
-    await _ensure();
     final files = <CloudFile>[];
     for (var page = 1; page <= 10; page++) {
-      final r = await req(
-        'GET',
-        Uri.parse(
-          'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
-          '&next=0&orderBy=file_id&orderDirection=desc'
-          '&parentFileId=$parentId&trashed=false&Page=$page',
+      final j = await _api(
+        '读取目录',
+        () => req(
+          'GET',
+          Uri.parse(
+            'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+            '&next=0&orderBy=file_id&orderDirection=desc'
+            '&parentFileId=$parentId&trashed=false&Page=$page',
+          ),
+          headers: _h,
         ),
-        headers: _h,
       );
-      final j = jsonOf(r, '读取目录');
       final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
       files.addAll(list.whereType<Map>().map(_file));
       if (list.length < 100) break;
@@ -1432,71 +1739,107 @@ class Pan123Driver extends CloudDriver {
 
   @override
   Future<List<CloudFile>> search(String keyword) async {
-    await _ensure();
-    final r = await req(
-      'GET',
-      Uri.parse(
-        'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
-        '&next=0&orderBy=file_id&orderDirection=desc&parentFileId=0'
-        '&trashed=false&SearchData=${Uri.encodeQueryComponent(keyword)}',
+    final j = await _api(
+      '搜索',
+      () => req(
+        'GET',
+        Uri.parse(
+          'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+          '&next=0&orderBy=file_id&orderDirection=desc&parentFileId=0'
+          '&trashed=false&SearchData=${Uri.encodeQueryComponent(keyword)}',
+        ),
+        headers: _h,
       ),
-      headers: _h,
     );
-    final j = jsonOf(r, '搜索');
     final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
     return list.whereType<Map>().map(_file).toList();
   }
 
+  /// Direct-link fields across 123 hosts: DownloadUrl may itself
+  /// be a redirector, redirect_url (when present) is the last
+  /// hop, and params= carries the real URL base64-encoded.
+  String _directUrl(Map<String, dynamic> j) {
+    final data = j['data'] as Map? ?? const {};
+    var url =
+        (data['redirect_url'] ??
+                data['RedirectUrl'] ??
+                data['redirectUrl'] ??
+                data['DownloadUrl'] ??
+                data['DownloadURL'] ??
+                data['downloadUrl'] ??
+                '')
+            .toString();
+    final params = Uri.tryParse(url)?.queryParameters['params'] ?? '';
+    if (params.isNotEmpty) {
+      try {
+        final decoded = utf8.decode(base64Decode(base64.normalize(params)));
+        if (decoded.startsWith('http')) url = decoded;
+      } catch (_) {}
+    }
+    return url;
+  }
+
   @override
   Future<CloudStream> streamUrl(CloudFile file) async {
-    await _ensure();
-    final r = await req(
-      'POST',
-      Uri.parse('https://www.123pan.com/b/api/file/download_info'),
-      headers: _h,
-      body: jsonEncode({
-        'driveId': 0,
-        'fileId': int.tryParse(file.id) ?? file.id,
-        'type': 0,
-        'fileName': file.name,
-        'etag': '',
-        's3keyFlag': '',
-        'size': file.size,
-      }),
+    final j = await _api(
+      '获取播放地址',
+      () => req(
+        'POST',
+        Uri.parse('https://www.123pan.com/b/api/file/download_info'),
+        headers: _h,
+        body: jsonEncode({
+          'driveId': 0,
+          'fileId': int.tryParse(file.id) ?? file.id,
+          'type': 0,
+          'fileName': file.name,
+          'etag': '',
+          's3keyFlag': '',
+          'size': file.size,
+        }),
+      ),
     );
-    final j = jsonOf(r, '获取播放地址');
-    final url = (j['data'] as Map?)?['DownloadUrl']?.toString() ?? '';
+    var url = _directUrl(j);
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
+    // Last hop: follow the redirector 302 to the CDN link.
+    url = await resolveRedirect(
+      url,
+      headers: {'Referer': 'https://yun.123pan.com/'},
+    );
     return CloudStream(url, {'User-Agent': _ua});
   }
 
   @override
   Future<CloudStream> resolveShare(String shareId, String code) async {
-    await _ensure();
     ({CloudFile file, String etag, String s3keyFlag})? best;
     final queue = <String>['0'];
     var visited = 0;
     while (queue.isNotEmpty && visited < 20) {
       final parent = queue.removeAt(0);
       visited++;
-      final r = await req(
-        'GET',
-        Uri.parse(
-          'https://www.123pan.com/b/api/share/get?limit=100&next=1'
-          '&orderBy=share_id&orderDirection=desc&shareKey=$shareId'
-          '&ParentFileId=$parent&Page=1'
-          '${code.isEmpty ? '' : '&SharePwd=${Uri.encodeQueryComponent(code)}'}',
+      // Parameter set aligned with the web share page (v0.28.27):
+      // event/operateType/inDirectSpace included, SharePwd always
+      // sent (empty when the share has no extraction code).
+      final j = await _api(
+        '123 分享解析',
+        () => req(
+          'GET',
+          Uri.parse(
+            'https://www.123pan.com/b/api/share/get?limit=100&next=1'
+            '&orderBy=file_id&orderDirection=desc'
+            '&shareKey=${Uri.encodeQueryComponent(shareId)}'
+            '&ParentFileId=$parent&Page=1'
+            '&SharePwd=${Uri.encodeQueryComponent(code)}'
+            '&event=homeListFile&operateType=1&inDirectSpace=false',
+          ),
+          headers: _h,
         ),
-        headers: _h,
       );
-      final j = jsonOf(r, '123 分享解析');
       final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
       for (final e in list.whereType<Map>()) {
         final f = _file(e);
         if (f.isDirectory) {
           queue.add(f.id);
-        } else if (f.isVideo &&
-            (best == null || f.size > best.file.size)) {
+        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
           best = (
             file: f,
             etag: e['Etag']?.toString() ?? '',
@@ -1508,36 +1851,31 @@ class Pan123Driver extends CloudDriver {
     if (best == null) {
       throw Exception('123 分享里没有可播放的视频文件（或提取码错误）');
     }
-    final r = await req(
-      'POST',
-      Uri.parse('https://www.123pan.com/b/api/share/download/info'),
-      headers: _h,
-      body: jsonEncode({
-        'shareKey': shareId,
-        'SharePwd': code,
-        'etag': best.etag,
-        'fileId': int.tryParse(best.file.id) ?? best.file.id,
-        's3keyFlag': best.s3keyFlag,
-        'size': best.file.size,
-      }),
+    final chosen = best;
+    final j = await _api(
+      '123 分享解析',
+      () => req(
+        'POST',
+        Uri.parse('https://www.123pan.com/b/api/share/download/info'),
+        headers: _h,
+        body: jsonEncode({
+          'shareKey': shareId,
+          'SharePwd': code,
+          'etag': chosen.etag,
+          'fileId': int.tryParse(chosen.file.id) ?? chosen.file.id,
+          's3keyFlag': chosen.s3keyFlag,
+          'size': chosen.file.size,
+        }),
+      ),
     );
-    final j = jsonOf(r, '123 分享解析');
-    var url =
-        ((j['data'] as Map?)?['DownloadUrl'] ??
-                (j['data'] as Map?)?['DownloadURL'] ??
-                '')
-            .toString();
+    var url = _directUrl(j);
     if (url.isEmpty) {
       throw Exception('123 分享解析失败：${j['message'] ?? '未返回直链'}');
     }
-    // params= carries the real URL base64-encoded on some hosts.
-    final params = Uri.tryParse(url)?.queryParameters['params'] ?? '';
-    if (params.isNotEmpty) {
-      try {
-        final decoded = utf8.decode(base64Decode(params));
-        if (decoded.startsWith('http')) url = decoded;
-      } catch (_) {}
-    }
+    url = await resolveRedirect(
+      url,
+      headers: {'Referer': 'https://yun.123pan.com/'},
+    );
     return CloudStream(url, {
       'User-Agent': _ua,
       'Referer': 'https://yun.123pan.com/',
@@ -1658,22 +1996,49 @@ String _mobile139Token(String raw) {
 String normalizeMobile139Credential(String credential) {
   final token = mobile139Authorization(credential);
   if (token.isEmpty) return '';
-  final text = credential.trim();
-  final hasSegment = text.split(';').any((part) {
-    final eq = part.indexOf('=');
-    return eq > 0 &&
-        part.substring(0, eq).trim().toLowerCase() == 'authorization' &&
-        _mobile139Token(part.substring(eq + 1)).isNotEmpty;
-  });
-  if (hasSegment && text.contains('authorization=Basic%20$token')) return text;
-  // Only the space is encoded, matching the web page's own cookie
-  // shape (`authorization=Basic%20pc:<account>:…`) that spider
-  // pan139 parsers expect; encoding the colons risks a parser that
-  // splits on `pc:` verbatim.
+  // Canonical single authorization segment (v0.28.27): only the
+  // space is encoded, matching the web page's own cookie shape
+  // (`authorization=Basic%20pc:<account>:…`) that spider pan139
+  // parsers expect. A harvested value with %3A-encoded colons
+  // (`Basic%20pc%3A…`) or duplicate authorization segments (host
+  // harvests merged last-wins can repeat it) is rebuilt: colons
+  // literal, exactly one authorization segment, other segments
+  // kept first-occurrence. Returning the harvested string
+  // verbatim used to sync the %3A/duplicate shape to spiders,
+  // which then judged the cookie unconfigured.
   final segment = 'authorization=Basic%20$token';
-  // A bare token / header line is not a cookie string worth keeping.
+  final text = credential.trim();
   final looksLikeCookie = text.contains('=') && !text.contains('\n');
-  return looksLikeCookie ? '$text; $segment' : segment;
+  if (!looksLikeCookie) return segment;
+  final seen = <String>{};
+  final parts = <String>[];
+  var placed = false;
+  for (final part in text.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    final name = part.substring(0, eq).trim();
+    final value = part.substring(eq + 1).trim();
+    if (name.isEmpty || value.isEmpty) continue;
+    if (name.toLowerCase() == 'authorization') {
+      if (!placed) {
+        parts.add(segment);
+        placed = true;
+      }
+      continue;
+    }
+    if (!seen.add(name)) continue;
+    parts.add('$name=$value');
+  }
+  if (!placed) parts.add(segment);
+  return parts.join('; ');
+}
+
+/// The single-segment form synced to spiders (v0.28.27): only
+/// `authorization=Basic%20pc:…`, no mail/SSO segments. '' when
+/// the credential carries no usable authorization.
+String mobile139SyncCredential(String credential) {
+  final token = mobile139Authorization(credential);
+  return token.isEmpty ? '' : 'authorization=Basic%20$token';
 }
 
 /// Account (phone) embedded in the `pc:<account>:…` token, '' when
@@ -1898,6 +2263,27 @@ class Mobile139Driver extends CloudDriver {
     final url = ((j['data'] as Map?)?['downloadURL'] ?? '').toString();
     if (url.isEmpty) throw Exception('获取播放地址失败（实验性支持）');
     return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+
+  /// Host share resolution (v0.28.27): the shareweb outlink API
+  /// (getOutLinkInfoV6) takes an AES-encrypted payload whose
+  /// signing shape is not wired host-side yet, so this fails
+  /// with the explicit reason instead of the generic
+  /// 尚未接通 skeleton. The credential itself is synced to
+  /// spiders as the single Basic segment, so site pan139 lines
+  /// resolve inside the spider; a bare share link can be
+  /// transferred in the official page and played from 网盘.
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    if (mobile139Authorization(account.credential).isEmpty) {
+      throw Exception('移动云盘未登录或 authorization 已失效，请到网盘页重新登录移动云盘');
+    }
+    throw Exception(
+      '移动云盘分享链接宿主暂无法直接解析（shareweb 接口需 AES 签名）：'
+      '站点移动云盘线路会用已同步的登录凭据在站点内解析；'
+      '裸分享链接请先打开转存到自己的移动云盘，再到网盘页播放'
+      '${code.isEmpty ? '' : '（提取码 $code）'}',
+    );
   }
 }
 
@@ -2679,8 +3065,7 @@ class UcDriver extends CloudDriver {
         );
         if (f.isDirectory) {
           queue.add(f.id);
-        } else if (f.isVideo &&
-            (best == null || f.size > best.file.size)) {
+        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
           best = (
             file: f,
             token: e['share_fid_token']?.toString() ?? '',

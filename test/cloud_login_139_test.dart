@@ -41,8 +41,9 @@ void main() {
       final appended = normalizeMobile139Credential(
         'Os_SSo_Sid=a; authorization=Basic $_token',
       );
-      // Segment already present (unencoded) -> verbatim.
-      expect(appended, contains('authorization=Basic $_token'));
+      // v0.28.27: rebuilt to the canonical single segment
+      // (Basic%20, literal colons) spiders parse.
+      expect(appended, contains('authorization=Basic%20$_token'));
       final bare = normalizeMobile139Credential(_token);
       expect(mobile139Authorization(bare), _token);
       expect(bare, startsWith('authorization='));

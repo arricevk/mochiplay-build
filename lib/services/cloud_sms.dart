@@ -141,11 +141,16 @@ extension CloudLoginInfo on CloudKind {
       'https://webapi.115.com/',
       'https://passport.115.com/',
     ],
+    // Parent/SSO hosts first, cloud.189.cn last (v0.28.27):
+    // harvest merges last-wins, so the freshest host-only
+    // COOKIE_LOGIN_USER/SSON pair must come from cloud itself,
+    // not be overwritten by a stale parent-domain segment.
     CloudKind.tianyi => const [
       'https://189.cn/',
-      'https://cloud.189.cn/',
       'https://m.cloud.189.cn/',
       'https://open.e.189.cn/',
+      'https://cloud.189.cn/',
+      'https://cloud.189.cn/web/',
     ],
     CloudKind.baidu => const [
       'https://pan.baidu.com/',
@@ -230,10 +235,13 @@ extension CloudLoginInfo on CloudKind {
     CloudKind.quark => const ['__pus', '__puus'],
     CloudKind.baidu => const ['BDUSS', 'STOKEN'],
     CloudKind.pan115 => const ['UID', 'SEID', 'CID'],
-    // Tianyi: auto-return once the SSO cookie lands; manual 完成
-    // not hard-blocked (successCookieMarkers stays empty) in case
-    // the segment name drifts — driver login() verifies.
-    CloudKind.tianyi => const ['COOKIE_LOGIN_USER'],
+    // Tianyi (v0.28.27): auto-return only once BOTH segments
+    // land — COOKIE_LOGIN_USER (sessionKey) and SSON (SSO
+    // session); returning on the first alone harvested a half
+    // credential spiders rejected. Manual 完成 is not
+    // hard-blocked (successCookieMarkers stays empty) in case a
+    // segment name drifts — driver login() verifies.
+    CloudKind.tianyi => const ['COOKIE_LOGIN_USER', 'SSON'],
     _ => successCookieMarkers,
   };
 
@@ -661,7 +669,7 @@ class GuangyaDeviceLogin {
     'Referer': 'https://www.guangyapan.com/',
     'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-            '(KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+        '(KHTML, like Gecko) Chrome/126.0 Safari/537.36',
   };
 
   Future<({String deviceCode, String userCode, String authUrl})>

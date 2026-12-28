@@ -1003,7 +1003,19 @@ object SpiderJarEngine {
                     first("Wex_guangya_token", "Wex_GuangYa_Cache", "guangya")
                 ),
                 "aliyun" to first("Wex_ali_token", "Wex_alipan_token", "aliyun"),
-                "bili" to first("Wex_bili_cookie")
+                "bili" to first("Wex_bili_cookie"),
+                // v0.28.27 four-drive file-channel completion.
+                // Provider names double as aowu .auth stems and
+                // mirror Dart PanConfigSync.aowuAuthStems.
+                "mobile139" to first(
+                    "Wex_139_cookie", "Wex_ydyun_cookie", "139_cookie", "mobile139"
+                ),
+                "tianyi" to first(
+                    "Wex_pan189_cookie", "Wex_tianyi_cookie", "tianyi_cookie", "tianyi"
+                ),
+                "pan123" to first(
+                    "Wex_123_Login", "Wex_pan123_cookie", "123_cookie", "pan123"
+                )
             )
             val fileNames = listOf(
                 "quark" to listOf(".quarkcookie", "quark_cookie.txt"),
@@ -1012,7 +1024,11 @@ object SpiderJarEngine {
                 "115" to listOf(".115cookie", "115_cookie.txt", "115.txt"),
                 "thunder" to listOf(".xunleitoken", ".xunleicookie", "xunlei_token.txt", "xunlei_cookie.txt", "xunlei.txt"),
                 "guangya" to listOf(".guangyatoken", ".guangyacookie", "guangya_token.txt", "guangya_cookie.txt", "guangya.txt"),
-                "bili" to listOf("bili_cookie.txt", ".bilicookie")
+                "bili" to listOf("bili_cookie.txt", ".bilicookie"),
+                "aliyun" to listOf(".alitoken", "aliyun_token.txt", "ali_token.txt"),
+                "mobile139" to listOf(".139cookie", "139_cookie.txt"),
+                "tianyi" to listOf(".189cookie", "189_cookie.txt", "tianyi_cookie.txt"),
+                "pan123" to listOf(".123cookie", "123_cookie.txt")
             )
             // No keep-on-empty: an absent drive's files are
             // deleted even when other drives stay logged in
@@ -1103,7 +1119,10 @@ object SpiderJarEngine {
             val pizazz = File(ctx.cacheDir, "tvbox-ext/TVBox")
             for ((prov, name) in listOf(
                 "quark" to "quark_cookie.txt", "uc" to "uc_cookie.txt",
-                "baidu" to "baidu.txt", "aliyun" to "aliyun.txt"
+                "baidu" to "baidu.txt", "aliyun" to "aliyun.txt",
+                "pan123" to "123_cookie.txt",
+                "tianyi" to "189_cookie.txt",
+                "mobile139" to "139_cookie.txt"
             )) {
                 val value = provider[prov] ?: ""
                 val file = File(pizazz, name)
@@ -1131,7 +1150,9 @@ object SpiderJarEngine {
                         "quark" to "quarkCookie", "uc" to "ucCookie",
                         "baidu" to "baiduCookie", "115" to "115Cookie",
                         "bili" to "biliCookie", "thunder" to "xunleiToken",
-                        "guangya" to "guangyaToken"
+                        "guangya" to "guangyaToken",
+                        "aliyun" to "aliyunToken", "pan123" to "123Cookie",
+                        "tianyi" to "189Cookie", "mobile139" to "139Cookie"
                     )) {
                         obj.remove(key)
                         val v = provider[prov] ?: ""
@@ -1144,6 +1165,12 @@ object SpiderJarEngine {
                 // an empty/stale cookie for spiders to read.
                 write(File(tvbox, "bili_cookie.txt"), provider["bili"] ?: "")
                 write(File(tvbox, "115.txt"), provider["115"] ?: "")
+                write(File(tvbox, "xunlei_token.txt"), provider["thunder"] ?: "")
+                write(File(tvbox, "guangya_token.txt"), provider["guangya"] ?: "")
+                write(File(tvbox, "aliyun_token.txt"), provider["aliyun"] ?: "")
+                write(File(tvbox, "123_cookie.txt"), provider["pan123"] ?: "")
+                write(File(tvbox, "189_cookie.txt"), provider["tianyi"] ?: "")
+                write(File(tvbox, "139_cookie.txt"), provider["mobile139"] ?: "")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "pan file sync failed: ${readable(t)}")

@@ -1,6 +1,8 @@
 /// Cloud-drive share lines (v0.20): recognition + resolve skeleton.
 library;
 
+import 'package:http/http.dart' as http;
+
 import '../models.dart';
 import 'cloud_drives.dart';
 
@@ -72,6 +74,7 @@ class PanResolveResult {
     this.info,
     this.url = '',
     this.headers = const {},
+    this.account,
   });
 
   final PanResolveStatus status;
@@ -83,6 +86,16 @@ class PanResolveResult {
   /// Direct stream URL when [status] is ready.
   final String url;
   final Map<String, String> headers;
+
+  /// Account as the driver left it (v0.28.27): Aliyun refresh
+  /// rotates refresh_token and 123 re-login mints a fresh token
+  /// during resolution; without carrying the updated account
+  /// back for persistence the rotation was lost and the next
+  /// launch replayed the dead credential. Callers persist it
+  /// when it differs from the stored account. Set on failure
+  /// too — a rotation that happened before the failure is still
+  /// the only valid credential.
+  final CloudAccount? account;
 
   bool get isReady => status == PanResolveStatus.ready && url.isNotEmpty;
 
@@ -470,6 +483,7 @@ class PanShare {
   static Future<PanResolveResult> resolve(
     PanShareInfo info, {
     required List<CloudAccount> accounts,
+    http.Client? client,
   }) async {
     final label = info.driveLabel;
     CloudAccount? account;
@@ -502,21 +516,23 @@ class PanShare {
             '请确认已在网盘页登录$label后重试，或换一条线路',
       );
     }
+    final driver = CloudDriver.of(account, client);
     try {
-      final stream = await CloudDriver.of(account)
-          .resolveShare(info.shareId, info.code);
+      final stream = await driver.resolveShare(info.shareId, info.code);
       return PanResolveResult(
         status: PanResolveStatus.ready,
         info: info,
         message: '$label解析成功',
         url: stream.url,
         headers: stream.headers,
+        account: driver.account,
       );
     } catch (e) {
       final reason = e.toString().replaceFirst('Exception: ', '');
       return PanResolveResult(
         status: PanResolveStatus.failed,
         info: info,
+        account: driver.account,
         message: reason.contains('尚未接通')
             ? '已登录$label，但该网盘分享解析尚未接通：'
                   '请先打开分享链接转存到自己的$label，再到网盘页播放$codeNote'
@@ -529,6 +545,7 @@ class PanShare {
   static Future<PanResolveResult> resolveEpisode(
     Episode episode, {
     required List<CloudAccount> accounts,
+    http.Client? client,
   }) async {
     final info = fromEpisode(episode);
     if (info == null) {
@@ -537,6 +554,6 @@ class PanShare {
         message: '这条线路不是网盘分享线路',
       );
     }
-    return resolve(info, accounts: accounts);
+    return resolve(info, accounts: accounts, client: client);
   }
 }
