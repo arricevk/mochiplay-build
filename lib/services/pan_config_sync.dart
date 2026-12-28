@@ -283,6 +283,7 @@ class PanConfigSync {
       return;
     }
     _lastRewriteAt = at;
+    _lastEnsureAt = null;
     _syncNonce++;
     writeSyncFile();
   }
@@ -345,7 +346,10 @@ class PanConfigSync {
     final changed = next.length != _credentials.length ||
         next.entries.any((e) => _credentials[e.key] != e.value);
     _credentials = next;
-    if (changed) _lastRewriteAt = null;
+    if (changed) {
+      _lastRewriteAt = null;
+      _lastEnsureAt = null;
+    }
     writeSyncFile();
   }
 
@@ -423,6 +427,8 @@ class PanConfigSync {
     _credentials = const {};
     _lastSummary = '';
     _lastRewriteAt = null;
+    _lastEnsureAt = null;
+    _lastEnsureSignature = null;
     _refreshInFlight.clear();
     rootsOverrideForTest = null;
     lastChannelResult = null;
@@ -561,10 +567,38 @@ class PanConfigSync {
   /// then native re-asserts the preferences from the sync file
   /// inside the call. Synchronous and best-effort: failures are
   /// recorded in [lastChannelResult], never thrown into the call.
+  /// v0.28.23 fluency: the six-channel rewrite + readback verify
+  /// ran synchronously before EVERY spider call (dozens of file
+  /// reads/writes on the UI isolate per site switch — the
+  /// pan-channels breadcrumb in every log). Credentials change
+  /// rarely; when the signature is unchanged and the last full
+  /// run is fresh, skip. Login/logout/rotation (update),
+  /// auth-retry (rewriteSyncFile) and manual resync clear the
+  /// stamp, so a real change still re-asserts immediately, and
+  /// native still re-asserts prefs from the sync file per call.
+  static const ensureThrottle = Duration(seconds: 30);
+  static DateTime? _lastEnsureAt;
+  static String? _lastEnsureSignature;
+
   static PanChannelSyncResult? ensureBeforeSpiderCall({
     PanChannelRoots? roots,
     File? file,
-  }) => writeSyncFileTo(file ?? syncFile, roots: roots);
+    DateTime? now,
+  }) {
+    final at = now ?? DateTime.now();
+    final signature = _credentialSignature();
+    final last = _lastEnsureAt;
+    if (file == null &&
+        roots == null &&
+        last != null &&
+        _lastEnsureSignature == signature &&
+        at.difference(last) < ensureThrottle) {
+      return lastChannelResult;
+    }
+    _lastEnsureAt = at;
+    _lastEnsureSignature = signature;
+    return writeSyncFileTo(file ?? syncFile, roots: roots);
+  }
 
   /// Test seam: channel roots to use instead of deriving them
   /// from the sync file location.

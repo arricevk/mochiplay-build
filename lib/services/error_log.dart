@@ -181,24 +181,35 @@ class ErrorLog {
   /// 设置 → 错误日志. Async record() may never flush before a
   /// native crash. Callers must not include credentials or full
   /// signed URLs — stage + host only.
+  /// Cached log size so breadcrumb does not stat the file on
+  /// every call (v0.28.23): breadcrumbs fire per spider call and
+  /// the existsSync+lengthSync+fsync trio on the UI isolate was
+  /// a visible jank source while switching sites.
+  static int? _approxSize;
+
   static void breadcrumb(String stage, [String detail = '']) {
     try {
       final f = _file;
-      // v0.28.11: breadcrumbs now trace every site-switch step, so
-      // the file needs the same cap record() has — rotate to the
-      // newest half past 512 KiB instead of growing unbounded
-      // (native pan-sync diag already stops writing past that).
-      if (f.existsSync() && f.lengthSync() > 512 * 1024) {
+      _approxSize ??= f.existsSync() ? f.lengthSync() : 0;
+      // Rotate to the newest half past 512 KiB (v0.28.11 cap),
+      // checked against the cached counter, not the filesystem.
+      if (_approxSize! > 512 * 1024) {
         final text = f.readAsStringSync();
         final keep = text.length > 256 * 1024
             ? text.substring(text.length - 256 * 1024)
             : text;
-        f.writeAsStringSync(keep, flush: true);
+        f.writeAsStringSync(keep);
+        _approxSize = keep.length;
       }
       final line =
           '[${DateTime.now().toIso8601String()}] breadcrumb: $stage'
           '${detail.isEmpty ? '' : ' $detail'}\n---\n';
-      f.writeAsStringSync(line, mode: FileMode.append, flush: true);
+      // No fsync (v0.28.23): the append lands in the OS page
+      // cache synchronously, which survives a process crash
+      // (SIGSEGV) — only power loss could drop it. flush:true
+      // forced a disk sync per spider call on the main isolate.
+      f.writeAsStringSync(line, mode: FileMode.append);
+      _approxSize = _approxSize! + line.length;
     } catch (_) {}
   }
 
@@ -229,6 +240,7 @@ class ErrorLog {
     try {
       final f = _file;
       if (await f.exists()) await f.delete();
+      _approxSize = 0;
     } catch (_) {}
   }
 

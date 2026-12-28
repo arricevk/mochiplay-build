@@ -254,7 +254,13 @@ class StaleSpiderCallException implements Exception {
 /// never overlap each other. drpy stays 2 (WebView sessions are
 /// isolated processes; no crash evidence against it).
 abstract final class CodeExecGuards {
-  static final jar = CodeExecGuard(label: 'spider jar', maxConcurrent: 1);
+  static final jar = CodeExecGuard(
+    label: 'spider jar',
+    maxConcurrent: 1,
+    // v0.28.23: queued background work gives up after 6s instead
+    // of piling stale site probes ahead of the user.
+    acquireTimeout: Duration(seconds: 6),
+  );
   static final drpy = CodeExecGuard(label: 'drpy JS');
 
   /// Interactive jar epoch (v0.28.17): bumped on site/warehouse

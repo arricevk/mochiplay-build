@@ -53,6 +53,30 @@ Future<void> main() async {
   });
 }
 
+/// Main-isolate jank watchdog (v0.28.23): a 500ms heartbeat
+/// whose drift exposes UI-thread stalls （卡死 reports). On a
+/// >2s stall it breadcrumbs the gap and sheds the image cache
+/// so the next frame is not competing with poster decodes.
+void _startJankWatchdog() {
+  var last = DateTime.now();
+  var stalls = 0;
+  Timer.periodic(const Duration(milliseconds: 500), (_) {
+    final now = DateTime.now();
+    final gap = now.difference(last);
+    last = now;
+    if (gap > const Duration(seconds: 2)) {
+      stalls++;
+      ErrorLog.breadcrumb(
+        'jank-watchdog',
+        '主线程停顿 ${gap.inMilliseconds}ms（第 $stalls 次）',
+      );
+      try {
+        PaintingBinding.instance.imageCache.clear();
+      } catch (_) {}
+    }
+  });
+}
+
 Future<void> _main() async {
   WidgetsFlutterBinding.ensureInitialized();
   // Bound poster memory by perf tier: standard 140 images/40MB
@@ -64,6 +88,7 @@ Future<void> _main() async {
   // by severity on both tiers (halved caps, clear at critical);
   // the lifecycle observer restores full caps on resume.
   PerfProfile.standard.applyToImageCache();
+  _startJankWatchdog();
   PerfProfileService.instance.installTrimHandler(HlsProxy.instance.trimCaches);
   WidgetsBinding.instance.addObserver(PerfProfileService.instance);
   // Friendly fallback instead of the red error screen. The raw

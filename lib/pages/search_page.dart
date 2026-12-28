@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../services/aggregate_search.dart';
 import '../services/perf_profile.dart';
 import '../services/site_health.dart';
 import '../theme.dart';
@@ -67,7 +68,7 @@ class _SearchPageState extends State<SearchPage> {
       favoriteKeys: state.settings.favoriteSiteKeys.toSet(),
       healthOf: state.siteHealth.healthOf,
       now: DateTime.now(),
-    ).take(12).toList();
+    ).take(20).toList();
     setState(() {
       _siteResults.clear();
       _siteSearching = sites.isNotEmpty;
@@ -84,7 +85,7 @@ class _SearchPageState extends State<SearchPage> {
           final page = await state
               .siteClient(site)
               .search(q)
-              .timeout(const Duration(seconds: 15));
+              .timeout(const Duration(seconds: 12));
           if (gen != _searchGen || !mounted) return;
           answered++;
           if (page.items.isNotEmpty) {
@@ -96,7 +97,7 @@ class _SearchPageState extends State<SearchPage> {
         if (mounted && gen == _searchGen) {
           setState(
             () => _siteSearchNote =
-                '跨站搜索 $answered/${sites.length} · 已找到 ${_siteResults.length} 条',
+                '跨站搜索 $answered/${sites.length} · 已找到 ${_hits.length} 部（去重后）',
           );
         }
       }
@@ -109,6 +110,12 @@ class _SearchPageState extends State<SearchPage> {
       setState(() => _siteSearching = false);
     }
   }
+
+  /// Deduped + ranked cross-site hits (v0.28.23), recomputed
+  /// per build from the streaming raw results — cheap at this
+  /// size and keeps ordering live as sites answer.
+  List<AggregateHit> get _hits =>
+      shapeAggregateResults(_query, _siteResults);
 
   Future<void> _openSiteResult(MediaEntry entry) async {
     final state = context.read<AppState>();
@@ -154,6 +161,7 @@ class _SearchPageState extends State<SearchPage> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final results = state.search(_query);
+    final hits = _hits;
     return Scaffold(
       body: MochiBackground(
         child: SafeArea(
@@ -174,7 +182,7 @@ class _SearchPageState extends State<SearchPage> {
                         onChanged: _onChanged,
                         onSubmitted: _submit,
                         decoration: const InputDecoration(
-                          hintText: '搜索频道、影片、分组…',
+                          hintText: '搜电影 / 电视剧名，跨站聚合搜索…',
                           prefixIcon: Icon(Icons.search_rounded),
                         ),
                       ),
@@ -197,10 +205,10 @@ class _SearchPageState extends State<SearchPage> {
                         ),
                         itemCount:
                             (_siteSearchNote.isNotEmpty ? 1 : 0) +
-                            _siteResults.length +
+                            hits.length +
                             results.length +
                             (!_siteSearching &&
-                                    _siteResults.isEmpty &&
+                                    hits.isEmpty &&
                                     results.isEmpty
                                 ? 1
                                 : 0),
@@ -210,17 +218,26 @@ class _SearchPageState extends State<SearchPage> {
                             if (i == 0) return _siteSearchHeader();
                             i--;
                           }
-                          if (i < _siteResults.length) {
-                            final e = _siteResults[i];
+                          if (i < hits.length) {
+                            final hit = hits[i];
+                            final e = hit.entry;
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 10),
                               child: ChannelTile(
                                 entry: e,
+                                subtitle: [
+                                  if (e.siteName.isNotEmpty) e.siteName,
+                                  if (e.year.isNotEmpty) e.year,
+                                  if (e.area.isNotEmpty) e.area,
+                                  if (e.remarks.isNotEmpty) e.remarks,
+                                  if (hit.sourceCount > 1)
+                                    '${hit.sourceCount} 个站点有此片',
+                                ].join(' · '),
                                 onTap: () => _openSiteResult(e),
                               ),
                             );
                           }
-                          i -= _siteResults.length;
+                          i -= hits.length;
                           if (i < results.length) {
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 10),

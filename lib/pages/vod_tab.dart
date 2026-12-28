@@ -15,6 +15,7 @@ import '../services/sniff_service.dart';
 import '../services/spider_jar.dart';
 import '../services/user_source_http.dart';
 import '../theme.dart';
+import 'search_page.dart';
 import '../widgets/entry_card.dart';
 import '../widgets/glass.dart';
 import '../widgets/mochi_mascot.dart';
@@ -863,6 +864,16 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                         : Icons.star_border_rounded,
                     iconColor: isFavoriteSite ? const Color(0xFFB9974F) : null,
                     onPressed: onToggleFavoriteSite,
+                  ),
+                  // Aggregate search entry (v0.28.23): search one
+                  // film/series across all sites, distinct from
+                  // the in-site keyword search below.
+                  VodHeaderIconButton(
+                    tooltip: '聚合搜索（跨站搜电影/电视剧）',
+                    icon: Icons.travel_explore_rounded,
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const SearchPage()),
+                    ),
                   ),
                   if (onSearch != null)
                     VodHeaderIconButton(

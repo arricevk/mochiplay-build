@@ -246,8 +246,15 @@ class SpiderJarService {
     // reply can never hang the caller forever. Metadata calls
     // (jarInfo/proxyInfo/clearCache) stay unguarded and fast.
     final guarded = method == 'call' || method == 'ensureJar';
+    // v0.28.23: background （梳理/预加载） calls cap at 10s so a
+    // hung site frees the single jar slot for the user quickly
+    // (log: homeContent 20s timeouts serially blocking taps);
+    // interactive calls keep 30s. Native may still finish the
+    // abandoned call in its own thread; its result is discarded.
     final timeout = method == 'ensureJar'
         ? const Duration(seconds: 135)
+        : CodeExecGuards.inBackgroundZone
+        ? const Duration(seconds: 10)
         : const Duration(seconds: 30);
     Future<Map<String, dynamic>> invoke() async {
       try {
