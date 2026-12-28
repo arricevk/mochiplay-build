@@ -101,7 +101,7 @@ void main() {
   test('prefetchStartLimit yields for VOD demand, not for live', () {
     expect(
       prefetchStartLimit(concurrency: 6, demandInFlight: 1, isLive: false),
-      2,
+      4,
     );
     expect(
       prefetchStartLimit(concurrency: 6, demandInFlight: 0, isLive: false),

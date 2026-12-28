@@ -54,8 +54,8 @@ class HlsProxy {
   /// Live budgets come from [PerfProfileService.current]: smooth
   /// （流畅/低端） tier prefetches 5 segments at concurrency 3 into a
   /// 32 MiB cache instead of 10/6/64 MiB (v0.18, cap v0.24).
-  static const prefetchAhead = 10;
-  static const prefetchConcurrency = 6;
+  static const prefetchAhead = 16;
+  static const prefetchConcurrency = 8;
 
   /// Standard-tier GLOBAL proxy cache cap (all sessions summed).
   static const cacheCapBytes = 64 * 1024 * 1024;
@@ -76,7 +76,7 @@ class HlsProxy {
   static const fileBlockBytes = 4 * 1024 * 1024;
 
   /// Standard-tier file blocks prefetched ahead of the read pos.
-  static const filePrefetchBlocks = 2;
+  static const filePrefetchBlocks = 4;
 
   PerfProfile get _profile => PerfProfileService.instance.current;
 
@@ -1159,7 +1159,10 @@ int prefetchStartLimit({
   required bool isLive,
 }) {
   if (isLive || demandInFlight <= 0) return concurrency;
-  return concurrency < 2 ? concurrency : 2;
+  // v0.28.21: cap 2 starved WiFi throughput; reserve 2 slots for
+  // demand, keep the rest of the pipe busy.
+  final yielded = concurrency - 2;
+  return yielded < 2 ? 2 : yielded;
 }
 
 /// Adaptive prefetch window/concurrency with hysteresis (v0.20).
@@ -1183,8 +1186,8 @@ class PrefetchAdaptation {
 
   (int, int) _target(double speedBps) => switch (speedBps) {
     <= 0 => (baseWindow, baseConcurrency),
-    >= 8 * 1024 * 1024 => (16, 8),
-    >= 2 * 1024 * 1024 => (12, 6),
+    >= 8 * 1024 * 1024 => (24, 12),
+    >= 2 * 1024 * 1024 => (16, 8),
     < 512 * 1024 => (8, 4),
     _ => (baseWindow, baseConcurrency),
   };

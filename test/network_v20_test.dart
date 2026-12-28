@@ -56,7 +56,7 @@ void main() {
       expect(a.update(3 * 1024 * 1024), isFalse);
       expect((a.window, a.concurrency), (10, 6));
       expect(a.update(3 * 1024 * 1024), isTrue);
-      expect((a.window, a.concurrency), (12, 6));
+      expect((a.window, a.concurrency), (16, 8));
     });
 
     test('oscillating samples never flip the tier', () {
@@ -70,7 +70,7 @@ void main() {
     test('decisive fast/slow samples apply immediately', () {
       final a = PrefetchAdaptation(baseWindow: 10, baseConcurrency: 6);
       expect(a.update(20 * 1024 * 1024), isTrue);
-      expect((a.window, a.concurrency), (16, 8));
+      expect((a.window, a.concurrency), (24, 12));
       expect(a.update(100 * 1024), isTrue);
       expect((a.window, a.concurrency), (8, 4));
     });

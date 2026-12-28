@@ -528,16 +528,19 @@ String normalizeLocalProxyPlayUrl(String url) {
   final tier = bufferTier.clamp(0, 2);
   final tierMul = [0.5, 1.0, 2.0][tier];
   var forward = ((live ? 32 : bufferMb) * tierMul).round();
-  forward = forward.clamp(16, smooth ? 64 : 128);
-  if (viaProxy && forward > 32) forward = 32;
+  forward = forward.clamp(16, smooth ? 96 : 256);
+  // v0.28.21 WiFi throughput: proxy cap 32->96 (smooth 48); the old
+  // cap made mpv pause-wait while the pipe was idle.
+  final proxyCap = smooth ? 48 : 96;
+  if (viaProxy && forward > proxyCap) forward = proxyCap;
   var back = (forward / 2).round();
-  if (viaProxy && back > 16) back = 16;
-  final cacheSecs = live ? [10, 20, 30][tier] : [15, 30, 60][tier];
+  if (viaProxy && back > proxyCap ~/ 2) back = proxyCap ~/ 2;
+  final cacheSecs = live ? [10, 20, 30][tier] : [20, 45, 90][tier];
   return (
     forwardMb: forward,
     backMb: back,
     cacheSecs: cacheSecs,
-    readaheadSecs: (cacheSecs / 2).round(),
+    readaheadSecs: (cacheSecs * 2 / 3).round(),
   );
 }
 
@@ -4267,7 +4270,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     await set('hr-seek', live ? 'no' : 'yes');
     await set('force-seekable', 'no');
     await set('demuxer-seekable-cache', live ? 'no' : 'yes');
-    await set('cache-pause-wait', '1');
+    await set('cache-pause-wait', smooth ? '1' : '2');
     await set('ytdl', 'no');
     await set('hls-bitrate', _effectiveQuality.mpvHlsBitrate);
     await set('audio-delay', (settings.audioDelayMs / 1000).toString());

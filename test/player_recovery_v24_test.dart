@@ -125,7 +125,7 @@ void main() {
   });
 
   group('mpv cache plan (v0.24)', () {
-    test('proxy: forward ≤32, back ≤16, no perfMode doubling', () {
+    test('proxy smooth: forward ≤48, back ≤24 (v0.28.21)', () {
       final plan = mpvCachePlan(
         live: false,
         viaProxy: true,
@@ -133,8 +133,8 @@ void main() {
         bufferMb: 64,
         bufferTier: 2,
       );
-      expect(plan.forwardMb, lessThanOrEqualTo(32));
-      expect(plan.backMb, lessThanOrEqualTo(16));
+      expect(plan.forwardMb, lessThanOrEqualTo(48));
+      expect(plan.backMb, lessThanOrEqualTo(24));
     });
 
     test('direct default: 64 forward / 32 back', () {
@@ -157,7 +157,7 @@ void main() {
         bufferMb: 64,
         bufferTier: 2,
       );
-      expect(smooth.forwardMb, 64); // 64*2 clamped, not doubled again
+      expect(smooth.forwardMb, 96); // 64*2 clamped, not doubled again
       final standard = mpvCachePlan(
         live: false,
         viaProxy: false,
@@ -185,7 +185,7 @@ void main() {
           bufferMb: 64,
           bufferTier: 0,
         ).cacheSecs,
-        15,
+        20,
       );
       expect(
         mpvCachePlan(
@@ -195,7 +195,7 @@ void main() {
           bufferMb: 64,
           bufferTier: 2,
         ).cacheSecs,
-        60,
+        90,
       );
       final live = mpvCachePlan(
         live: true,

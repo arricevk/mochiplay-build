@@ -279,8 +279,10 @@ class SpiderJarService {
     // method/api/site as the last log line; background screening
     // calls would flood the log and stay silent. Api/site names
     // only — never ext (it can carry pan credentials).
-    final trace = !CodeExecGuards.inBackgroundZone &&
-        (method == 'call' || method == 'ensureJar');
+    final trace = (method == 'call' || method == 'ensureJar') &&
+        (!CodeExecGuards.inBackgroundZone ||
+            arguments['method'] == 'homeVideoContent' ||
+            arguments['method'] == 'homeContent');
     final label = method == 'call'
         ? '${arguments['method']} api=${arguments['api']} '
               'site=${arguments['siteKey']}'

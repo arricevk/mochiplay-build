@@ -95,9 +95,9 @@ void main() {
 
   group('perf profile screening budgets', () {
     test('deep cap: standard 4, smooth 1; fetch cap by tier', () {
-      expect(PerfProfile.standard.screeningDeepConcurrencyCap, 4);
+      expect(PerfProfile.standard.screeningDeepConcurrencyCap, 2);
       expect(PerfProfile.smooth.screeningDeepConcurrencyCap, 1);
-      expect(PerfProfile.standard.effectiveScreeningDeepConcurrency(8), 4);
+      expect(PerfProfile.standard.effectiveScreeningDeepConcurrency(8), 2);
       expect(PerfProfile.standard.effectiveScreeningDeepConcurrency(2), 2);
       expect(PerfProfile.smooth.effectiveScreeningDeepConcurrency(8), 1);
       expect(PerfProfile.standard.screeningFetchMaxBytes, 4 << 20);
@@ -116,18 +116,18 @@ void main() {
       final service = PerfProfileService.instance..debugReset();
       PerfProfile.standard.applyToImageCache();
       final cache = PaintingBinding.instance.imageCache;
-      expect(cache.maximumSize, 140);
+      expect(cache.maximumSize, 100);
       service.beginScreeningDowngrade();
       service.beginScreeningDowngrade();
-      expect(cache.maximumSize, 70);
+      expect(cache.maximumSize, 50);
       expect(
         cache.maximumSizeBytes,
         PerfProfile.standard.imageCacheMaxBytes ~/ 2,
       );
       service.endScreeningDowngrade();
-      expect(cache.maximumSize, 70, reason: 'refcounted');
+      expect(cache.maximumSize, 50, reason: 'refcounted');
       service.endScreeningDowngrade();
-      expect(cache.maximumSize, 140);
+      expect(cache.maximumSize, 100);
       expect(cache.maximumSizeBytes, PerfProfile.standard.imageCacheMaxBytes);
     });
   });

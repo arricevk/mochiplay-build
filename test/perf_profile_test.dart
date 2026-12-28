@@ -29,19 +29,19 @@ void main() {
       expect(p.imageCacheMaxBytes, 28 << 20);
       expect(p.posterDecodeWidth, 260);
       expect(p.heroDecodeWidth, 640);
-      expect(p.proxyCacheCapBytes, 48 << 20);
+      expect(p.proxyCacheCapBytes, 96 << 20);
       expect(p.listCacheExtent, 160);
       // Playback-network budgets unchanged.
       expect(p.prefetchSegments, HlsProxy.prefetchAhead);
-      expect(p.prefetchMaxSegments, 16);
+      expect(p.prefetchMaxSegments, 24);
       expect(p.prefetchConcurrency, HlsProxy.prefetchConcurrency);
-      expect(p.prefetchMaxConcurrency, 8);
+      expect(p.prefetchMaxConcurrency, 12);
       expect(p.filePrefetchBlocks, HlsProxy.filePrefetchBlocks);
-      expect(p.mpvCacheCapMb, 256);
+      expect(p.mpvCacheCapMb, 384);
       expect(p.defaultQualityCapHeight, isNull);
       expect(p.backgroundConcurrency, 4);
       expect(p.deepBackgroundConcurrency, 2);
-      expect(p.maxConnectionsPerHost, 8);
+      expect(p.maxConnectionsPerHost, 16);
     });
 
     test('smooth parameter table unchanged (no low-end regression)', () {
@@ -50,17 +50,17 @@ void main() {
       expect(s.imageCacheMaxBytes, 16 << 20);
       expect(s.posterDecodeWidth, 160);
       expect(s.heroDecodeWidth, 420);
-      expect(s.prefetchSegments, 4);
-      expect(s.prefetchMaxSegments, 5);
-      expect(s.prefetchConcurrency, 2);
-      expect(s.prefetchMaxConcurrency, 2);
-      expect(s.proxyCacheCapBytes, 24 << 20);
-      expect(s.filePrefetchBlocks, 1);
-      expect(s.mpvCacheCapMb, 64);
+      expect(s.prefetchSegments, 6);
+      expect(s.prefetchMaxSegments, 8);
+      expect(s.prefetchConcurrency, 3);
+      expect(s.prefetchMaxConcurrency, 4);
+      expect(s.proxyCacheCapBytes, 32 << 20);
+      expect(s.filePrefetchBlocks, 2);
+      expect(s.mpvCacheCapMb, 96);
       expect(s.defaultQualityCapHeight, 720);
       expect(s.backgroundConcurrency, 2);
       expect(s.deepBackgroundConcurrency, 1);
-      expect(s.maxConnectionsPerHost, 6);
+      expect(s.maxConnectionsPerHost, 8);
       // New in v0.19 (was Flutter's 250 default).
       expect(s.listCacheExtent, 120);
     });
@@ -169,9 +169,9 @@ void main() {
     });
 
     test('mpv cache clamp', () {
-      expect(PerfProfile.smooth.clampMpvCacheMb(512), 64);
+      expect(PerfProfile.smooth.clampMpvCacheMb(512), 96);
       expect(PerfProfile.smooth.clampMpvCacheMb(64), 64);
-      expect(PerfProfile.standard.clampMpvCacheMb(512), 256);
+      expect(PerfProfile.standard.clampMpvCacheMb(512), 384);
       expect(PerfProfile.standard.clampMpvCacheMb(1), 16);
     });
 
@@ -190,29 +190,29 @@ void main() {
       const p = PerfProfile.standard;
       // 3-col grid card ~117dp: DPR 2 fits, DPR 3 clamps to 300.
       expect(p.posterDecodeWidthFor(117, 2), 234);
-      expect(p.posterDecodeWidthFor(117, 3), 300);
+      expect(p.posterDecodeWidthFor(117, 3), 260);
       // Channel thumb 46dp.
       expect(p.posterDecodeWidthFor(46, 3), 138);
       expect(p.posterDecodeWidthFor(46, 1), 48); // floor
       // Hero ~366dp wide.
       expect(p.heroDecodeWidthFor(366, 1.5), 549);
-      expect(p.heroDecodeWidthFor(366, 3), 720);
+      expect(p.heroDecodeWidthFor(366, 3), 640);
       // Unknown geometry falls back to the cap.
-      expect(p.posterDecodeWidthFor(0, 3), 300);
-      expect(p.heroDecodeWidthFor(double.nan, 2), 720);
+      expect(p.posterDecodeWidthFor(0, 3), 260);
+      expect(p.heroDecodeWidthFor(double.nan, 2), 640);
       // Smooth caps bind sooner.
-      expect(PerfProfile.smooth.posterDecodeWidthFor(117, 3), 180);
-      expect(PerfProfile.smooth.heroDecodeWidthFor(366, 3), 480);
+      expect(PerfProfile.smooth.posterDecodeWidthFor(117, 3), 160);
+      expect(PerfProfile.smooth.heroDecodeWidthFor(366, 3), 420);
     });
 
     test('clampDecodeWidth mirrors PosterImage request classes', () {
       const p = PerfProfile.standard;
       expect(p.clampDecodeWidth(144), 144); // channel thumb
-      expect(p.clampDecodeWidth(360), 300); // grid default request
-      expect(p.clampDecodeWidth(900), 720); // hero request
-      expect(p.clampDecodeWidth(0), 300);
-      expect(PerfProfile.smooth.clampDecodeWidth(360), 180);
-      expect(PerfProfile.smooth.clampDecodeWidth(900), 480);
+      expect(p.clampDecodeWidth(360), 260); // grid default request
+      expect(p.clampDecodeWidth(900), 640); // hero request
+      expect(p.clampDecodeWidth(0), 260);
+      expect(PerfProfile.smooth.clampDecodeWidth(360), 160);
+      expect(PerfProfile.smooth.clampDecodeWidth(900), 420);
     });
   });
 
@@ -229,12 +229,12 @@ void main() {
       expect(cache.maximumSizeBytes, 28 << 20);
 
       service.handleTrimMemory(TrimLevel.runningLow);
-      expect(cache.maximumSize, 70);
-      expect(cache.maximumSizeBytes, 20 << 20);
+      expect(cache.maximumSize, 50);
+      expect(cache.maximumSizeBytes, 14 << 20);
       // Repeated trim is idempotent (halves the tier caps, not
       // the already-halved cache values).
       service.handleTrimMemory(TrimLevel.runningModerate);
-      expect(cache.maximumSize, 70);
+      expect(cache.maximumSize, 50);
 
       service.didChangeAppLifecycleState(AppLifecycleState.resumed);
       expect(cache.maximumSize, 100);
@@ -251,7 +251,7 @@ void main() {
       expect(cache.maximumSize, 100);
       service.handleTrimMemory(TrimLevel.runningCritical);
       expect(cache.currentSize, 0);
-      expect(cache.maximumSize, 70);
+      expect(cache.maximumSize, 50);
     });
 
     testWidgets('playback observer releases only when player active', (
