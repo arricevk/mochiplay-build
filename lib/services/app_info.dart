@@ -6,8 +6,8 @@ import 'package:http/http.dart' as http;
 /// Version read from the installed package (Android PackageInfo via
 /// platform channel), with a compile-time fallback for tests.
 class AppInfo {
-  static const fallbackVersion = '0.28.14';
-  static const buildMarker = 'v0.28.14-panfix';
+  static const fallbackVersion = '0.28.15';
+  static const buildMarker = 'v0.28.15-switchfix';
   static const _channel = MethodChannel('mochiplay/app_info');
   static String? _cached;
 

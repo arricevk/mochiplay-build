@@ -902,7 +902,12 @@ object SpiderJarEngine {
                         instances.clear()
                     }
                     lastUsedInstance = null
-                    reinitLoaders()
+                    // v0.28.15: do NOT re-run jar Init here. First
+                    // successful sync (path fix) made this fire during
+                    // site switch, resetting Guard shell statics/native
+                    // state while in-flight spider calls used them ->
+                    // process crash. Evict only; next ensureJar/creation
+                    // inits naturally after sync.
                 } finally {
                     panSyncReentering = false
                 }
