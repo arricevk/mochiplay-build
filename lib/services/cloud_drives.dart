@@ -124,9 +124,9 @@ extension CloudKindInfo on CloudKind {
           '复制完整 Cookie（需含 SESSDATA）粘贴到这里。'
           '哔哩哔哩不是网盘：登录后可浏览收藏夹/历史记录、搜索视频并播放。',
     CloudKind.guangya =>
-      '实验性：推荐用上方官方登录页。手动粘贴时可贴含 access_token / '
-          'refresh_token / client_id 的 JSON，或单独的 access_token；'
-          '只有 Cookie 时光鸭接口可能不认，会给出可读错误。',
+      '实验性：推荐用上方手机号 + 短信验证码登录。手动粘贴时可贴含 '
+          'access_token / refresh_token / client_id 的 JSON，或单独的 '
+          'access_token；只有 Cookie 时光鸭接口可能不认，会给出可读错误。',
     CloudKind.yihaopan =>
       '蜘蛛源取流账户槽位：没有可浏览的网盘接口。在电脑浏览器登录一号盘后，'
           '按 F12 → 网络，复制完整 Cookie 粘贴到这里保存。'
@@ -385,7 +385,38 @@ abstract class CloudDriver {
 
   Map<String, dynamic> jsonOf(http.Response r, String what) {
     if (r.statusCode >= 400) {
-      throw Exception('$what失败：HTTP ${r.statusCode}，凭据可能已过期，请重新登录');
+      // v0.28.28: an HTTP error is not proof the credential died.
+      // 400/404/5xx are interface errors (wrong host/path/params,
+      // server fault) — saying 凭据过期 sent the user re-logging
+      // in for a bug on our side （天翼 400 / 123 404 screenshots).
+      // Only 401 reads as an auth rejection here; drivers with a
+      // business-code channel refine further themselves.
+      var detail = '';
+      try {
+        final decoded = jsonDecode(
+          utf8.decode(r.bodyBytes, allowMalformed: true),
+        );
+        if (decoded is Map) {
+          detail =
+              (decoded['message'] ??
+                      decoded['msg'] ??
+                      decoded['error_description'] ??
+                      decoded['res_message'] ??
+                      decoded['error'] ??
+                      '')
+                  .toString()
+                  .trim();
+        }
+      } catch (_) {}
+      final suffix = detail.isEmpty ? '' : '（$detail）';
+      if (r.statusCode == 401) {
+        throw Exception('$what失败：HTTP 401，登录凭据可能已过期，请重新登录$suffix');
+      }
+      throw Exception(
+        '$what失败：HTTP ${r.statusCode}，接口返回错误'
+        '（非凭据过期判定，可能是接口地址/参数变化或服务端异常），'
+        '请稍后重试；反复出现请截图反馈$suffix',
+      );
     }
     final decoded = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
     if (decoded is! Map) throw Exception('$what失败：返回格式异常');
@@ -1131,9 +1162,16 @@ class TianyiDriver extends CloudDriver {
   @override
   String get rootId => '-11';
 
+  /// Portal list/search/download headers (v0.28.28): listFiles
+  /// answered HTTP 400 to a bare Cookie request; the web file page
+  /// also sends the session key (COOKIE_LOGIN_USER value) as a
+  /// SessionKey header and itself as Referer. Share calls keep
+  /// their own Referer via [_shareHeaders].
   Map<String, String> get _h => {
     ...cookieHeaders,
     'Accept': 'application/json;charset=UTF-8',
+    'Referer': 'https://cloud.189.cn/web/main/file/folder/-11',
+    if (_sessionKey.isNotEmpty) 'SessionKey': _sessionKey,
   };
 
   @override
@@ -1164,7 +1202,28 @@ class TianyiDriver extends CloudDriver {
       );
       final j = jsonOf(r, '天翼云盘读取目录');
       final ao = j['fileListAO'] as Map?;
-      if (ao == null) throw Exception('天翼云盘登录失效：Cookie 已过期');
+      if (ao == null) {
+        // v0.28.28: no fileListAO is not automatically an expired
+        // cookie — surface the business code/message, and only
+        // call it 登录失效 when the payload actually says so.
+        final resCode = j['res_code']?.toString() ?? '';
+        final msg = (j['res_message'] ?? j['errorMsg'] ?? j['message'] ?? '')
+            .toString()
+            .trim();
+        final authLike =
+            msg.contains('登录') ||
+            msg.contains('过期') ||
+            msg.toLowerCase().contains('session') ||
+            resCode == 'InvalidSessionKey';
+        throw Exception(
+          authLike
+              ? '天翼云盘登录失效：${msg.isEmpty ? 'Cookie 已过期' : msg}，请重新登录'
+              : '天翼云盘读取目录失败'
+                    '${resCode.isEmpty ? '' : '（res_code $resCode）'}：'
+                    '${msg.isEmpty ? '接口未返回文件列表' : msg}'
+                    '（接口返回异常，非凭据过期判定）',
+        );
+      }
       final folders = ao['folderList'] as List? ?? const [];
       final fileList = ao['fileList'] as List? ?? const [];
       files.addAll(folders.whereType<Map>().map((e) => _file(e, true)));
@@ -1598,6 +1657,52 @@ class BaiduDriver extends CloudDriver {
 }
 
 // ---------------------------------------------------------------- 123
+/// CRC-32 (IEEE, reflected poly 0xEDB88320) as an unsigned value —
+/// the checksum the 123 web client signs requests with.
+int pan123Crc32(List<int> bytes) {
+  var crc = 0xFFFFFFFF;
+  for (final b in bytes) {
+    crc ^= b & 0xFF;
+    for (var i = 0; i < 8; i++) {
+      crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+    }
+  }
+  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+/// 123 request signing (v0.28.28, interface facts aligned with the
+/// OpenList 123 driver `signPath`/`GetApi`, AGPL — re-implemented
+/// here, see THIRD-PARTY-NOTICES.md): every API request carries a
+/// query pair whose KEY is the time signature and whose value is
+/// `timestamp-random-dataSign`, where
+/// - timeSign = CRC32 of the CST (UTC+8) `yyyyMMddHHmm` digits each
+///   mapped through a fixed letter table,
+/// - dataSign = CRC32 of `timestamp|random|path|web|3|timeSign`.
+/// Without it (and on the old www host) list answered HTTP 404.
+/// [now]/[random] are injectable for tests; production uses the
+/// wall clock and a fresh random per request (retries re-sign).
+Uri pan123SignedUri(Uri uri, {DateTime? now, int? random}) {
+  const table = 'adefghlmyijnopkqrstubcvwsz';
+  final instant = (now ?? DateTime.now()).toUtc();
+  final timestamp = instant.millisecondsSinceEpoch ~/ 1000;
+  final cst = instant.add(const Duration(hours: 8));
+  String two(int v) => v.toString().padLeft(2, '0');
+  final stamp =
+      '${cst.year.toString().padLeft(4, '0')}${two(cst.month)}'
+      '${two(cst.day)}${two(cst.hour)}${two(cst.minute)}';
+  final mapped = stamp.split('').map((d) => table[int.parse(d)]).join();
+  final timeSign = pan123Crc32(mapped.codeUnits).toString();
+  final rand = random ?? (Random().nextDouble() * 1e7).round();
+  final data = '$timestamp|$rand|${uri.path}|web|3|$timeSign';
+  final dataSign = pan123Crc32(data.codeUnits).toString();
+  return uri.replace(
+    queryParameters: {
+      ...uri.queryParameters,
+      timeSign: '$timestamp-$rand-$dataSign',
+    },
+  );
+}
+
 class Pan123Driver extends CloudDriver {
   Pan123Driver(super.account, [super.client]);
 
@@ -1606,27 +1711,56 @@ class Pan123Driver extends CloudDriver {
   @override
   String get rootId => '0';
 
+  /// Web-client identity (v0.28.28): API host is yun.123pan.com
+  /// (www answered 404), login host login.123pan.com; every
+  /// request is signPath-signed via [pan123SignedUri].
   Map<String, String> get _h => {
     'Authorization': 'Bearer $_token',
     'platform': 'web',
+    'app-version': '3',
+    'Origin': 'https://yun.123pan.com',
+    'Referer': 'https://yun.123pan.com/',
     'Content-Type': 'application/json',
   };
+
+  Uri _signed(String url) => pan123SignedUri(Uri.parse(url));
 
   @override
   Future<CloudAccount> login() async {
     if (_token.isNotEmpty && account.password.isEmpty) {
-      await list(rootId); // throws if the token is dead
+      // Verify a pasted/web token against user/info (v0.28.28),
+      // not list: list conflated interface 404s with dead tokens.
+      await _api(
+        '123 云盘验证登录',
+        () => req(
+          'GET',
+          _signed('https://yun.123pan.com/b/api/user/info'),
+          headers: _h,
+        ),
+      );
       return account;
     }
+    final user = account.credential.trim();
+    final isEmail = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(user);
     final r = await req(
       'POST',
-      Uri.parse('https://www.123pan.com/b/api/user/sign_in'),
-      headers: {'Content-Type': 'application/json', 'platform': 'web'},
-      body: jsonEncode({
-        'passport': account.credential.trim(),
-        'password': account.password,
-        'remember': true,
-      }),
+      _signed('https://login.123pan.com/api/user/sign_in'),
+      headers: {
+        'Content-Type': 'application/json',
+        'platform': 'web',
+        'app-version': '3',
+        'Origin': 'https://yun.123pan.com',
+        'Referer': 'https://yun.123pan.com/',
+      },
+      body: jsonEncode(
+        isEmail
+            ? {'mail': user, 'password': account.password, 'type': 2}
+            : {
+                'passport': user,
+                'password': account.password,
+                'remember': true,
+              },
+      ),
     );
     final j = jsonOf(r, '123 云盘登录');
     final token = (j['data'] as Map?)?['token']?.toString() ?? '';
@@ -1638,6 +1772,20 @@ class Pan123Driver extends CloudDriver {
       );
     }
     account = account.copyWith(extra: {...account.extra, 'token': token});
+    // sign_in success already proves the credential; user/info is
+    // a best-effort confirmation here so an interface hiccup on
+    // that one endpoint cannot discard a fresh token (the UI also
+    // saves before verifying, v0.28.28).
+    try {
+      await _api(
+        '123 云盘验证登录',
+        () => req(
+          'GET',
+          _signed('https://yun.123pan.com/b/api/user/info'),
+          headers: _h,
+        ),
+      );
+    } catch (_) {}
     return account;
   }
 
@@ -1670,6 +1818,9 @@ class Pan123Driver extends CloudDriver {
   /// token is dead and a password is stored, sign in again once
   /// and retry; the fresh token lands in [account].extra and is
   /// carried back by PanResolveResult for persistence.
+  /// v0.28.28: HTTP errors are decoded for their business
+  /// code/message instead of being flattened by jsonOf, and
+  /// 400/404 read as interface errors, not expired credentials.
   Future<Map<String, dynamic>> _api(
     String what,
     Future<http.Response> Function() call,
@@ -1677,27 +1828,39 @@ class Pan123Driver extends CloudDriver {
     await _ensure();
     for (var attempt = 0; attempt < 2; attempt++) {
       final r = await call();
-      Map<String, dynamic> j;
+      Map<String, dynamic> j = {};
       try {
-        j = jsonOf(r, what);
-      } catch (_) {
-        if (r.statusCode == 401 &&
-            attempt == 0 &&
-            account.password.isNotEmpty) {
-          await _relogin();
-          continue;
-        }
-        rethrow;
-      }
+        final decoded = jsonDecode(
+          utf8.decode(r.bodyBytes, allowMalformed: true),
+        );
+        if (decoded is Map) j = decoded.cast<String, dynamic>();
+      } catch (_) {}
       final code = j['code'];
-      if (code == null || code == 0 || code == '0') return j;
+      final okCode = code == null || code == 0 || code == '0';
+      if (r.statusCode < 400 && okCode) return j;
       if (_tokenExpired(j, r.statusCode) &&
           attempt == 0 &&
           account.password.isNotEmpty) {
         await _relogin();
         continue;
       }
-      throw Exception('$what失败（code $code）：${j['message'] ?? '123 接口返回异常'}');
+      final message = (j['message'] ?? '').toString().trim();
+      if (_tokenExpired(j, r.statusCode)) {
+        throw Exception(
+          '$what失败：123 登录已过期，请重新登录'
+          '${message.isEmpty ? '' : '（$message）'}',
+        );
+      }
+      if (r.statusCode >= 400) {
+        throw Exception(
+          '$what失败：HTTP ${r.statusCode}，123 接口返回错误'
+          '（非凭据过期判定，可能是接口地址/签名/参数变化），请稍后重试'
+          '${message.isEmpty ? '' : '（$message）'}',
+        );
+      }
+      throw Exception(
+        '$what失败（code $code）：${message.isEmpty ? '123 接口返回异常' : message}',
+      );
     }
     throw Exception('$what失败：token 重新登录后仍被拒绝，请重新登录 123 云盘');
   }
@@ -1722,10 +1885,12 @@ class Pan123Driver extends CloudDriver {
         '读取目录',
         () => req(
           'GET',
-          Uri.parse(
-            'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+          _signed(
+            'https://yun.123pan.com/b/api/file/list/new?driveId=0&limit=100'
             '&next=0&orderBy=file_id&orderDirection=desc'
-            '&parentFileId=$parentId&trashed=false&Page=$page',
+            '&parentFileId=$parentId&trashed=false&Page=$page'
+            '&OnlyLookAbnormalFile=0&event=homeListFile&operateType=4'
+            '&inDirectSpace=false',
           ),
           headers: _h,
         ),
@@ -1743,10 +1908,12 @@ class Pan123Driver extends CloudDriver {
       '搜索',
       () => req(
         'GET',
-        Uri.parse(
-          'https://www.123pan.com/b/api/file/list/new?driveId=0&limit=100'
+        _signed(
+          'https://yun.123pan.com/b/api/file/list/new?driveId=0&limit=100'
           '&next=0&orderBy=file_id&orderDirection=desc&parentFileId=0'
-          '&trashed=false&SearchData=${Uri.encodeQueryComponent(keyword)}',
+          '&trashed=false&SearchData=${Uri.encodeQueryComponent(keyword)}'
+          '&OnlyLookAbnormalFile=0&event=homeListFile&operateType=4'
+          '&inDirectSpace=false',
         ),
         headers: _h,
       ),
@@ -1785,7 +1952,7 @@ class Pan123Driver extends CloudDriver {
       '获取播放地址',
       () => req(
         'POST',
-        Uri.parse('https://www.123pan.com/b/api/file/download_info'),
+        _signed('https://yun.123pan.com/b/api/file/download_info'),
         headers: _h,
         body: jsonEncode({
           'driveId': 0,
@@ -1823,8 +1990,8 @@ class Pan123Driver extends CloudDriver {
         '123 分享解析',
         () => req(
           'GET',
-          Uri.parse(
-            'https://www.123pan.com/b/api/share/get?limit=100&next=1'
+          _signed(
+            'https://yun.123pan.com/b/api/share/get?limit=100&next=1'
             '&orderBy=file_id&orderDirection=desc'
             '&shareKey=${Uri.encodeQueryComponent(shareId)}'
             '&ParentFileId=$parent&Page=1'
@@ -1856,7 +2023,7 @@ class Pan123Driver extends CloudDriver {
       '123 分享解析',
       () => req(
         'POST',
-        Uri.parse('https://www.123pan.com/b/api/share/download/info'),
+        _signed('https://yun.123pan.com/b/api/share/download/info'),
         headers: _h,
         body: jsonEncode({
           'shareKey': shareId,
@@ -3776,14 +3943,15 @@ class BilibiliDriver extends CloudDriver {
 // ---------------------------------------------------------------- 光鸭
 /// 光鸭云盘 (guangyapan.com, 迅雷旗下) — EXPERIMENTAL.
 ///
-/// Public shape (OpenList guangyapan driver docs + the open-source
-/// `guangyapan` Python client; not verified against a live account):
-/// - Auth is bearer-token based (account.guangyapan.com), SMS login
-///   needs an approved `client_id` + captcha/device-sign headers we
-///   do not mint; login therefore happens on the official web page
-///   (www.guangyapan.com) and the token is read from page storage,
-///   or pasted as token JSON. No client_id is embedded: refresh
-///   only works when the captured/pasted credential carries one.
+/// v0.28.28: login is the two-step SMS flow against
+/// account.guangyapan.com (see GuangyaSmsLogin in cloud_sms.dart;
+/// interface facts aligned with the OpenList guangyapan driver,
+/// AGPL — re-implemented, see THIRD-PARTY-NOTICES.md). There is
+/// no device-code authorization and no web login page — the
+/// www root is a download-App page, which is where the former
+/// device-code attempt landed the user. Token paste stays as an
+/// advanced fallback; refresh presents the same X-Device-*
+/// identity the SMS login minted.
 /// - `POST api.guangyapan.com/userres/v1/file/get_file_list`
 ///   `{parentId,page,pageSize}` → `{code:0,data:{fileList:[…],total}}`
 ///   (OpenList's biz identity uses `/nd.bizuserres.s/v1/file/…` with
@@ -3796,6 +3964,38 @@ class BilibiliDriver extends CloudDriver {
 /// Share links: `https://www.guangyapan.com/s/<id>_<token>`
 /// (see pan_share.dart). Note OpenList's warning that distribution
 /// use can get Guangya accounts closed; this is own-account playback.
+/// Guangya web client id (the same public client the former
+/// device-code attempt used; SMS login in cloud_sms.dart and
+/// token refresh both present it).
+const guangyaClientId = 'aMe-8VSlkrbQXpUR';
+
+/// account.guangyapan.com request identity (v0.28.28, interface
+/// facts aligned with the OpenList guangyapan driver, AGPL —
+/// re-implemented here, see THIRD-PARTY-NOTICES.md): the account
+/// API expects the X-Device-* / X-Client-* header set with
+/// X-Device-Sign `wdi10.<device_id>` (32-hex device id).
+Map<String, String> guangyaAccountHeaders({
+  required String deviceId,
+  String clientId = guangyaClientId,
+  String captchaToken = '',
+}) => {
+  'Accept': 'application/json, text/plain, */*',
+  'Content-Type': 'application/json',
+  'X-Device-Model': 'chrome%2F147.0.0.0',
+  'X-Device-Name': 'PC-Chrome',
+  'X-Device-Sign': 'wdi10.$deviceId',
+  'X-Net-Work-Type': 'NONE',
+  'X-OS-Version': 'MacIntel',
+  'X-Platform-Version': '1',
+  'X-Protocol-Version': '301',
+  'X-Provider-Name': 'NONE',
+  'X-SDK-Version': '9.0.2',
+  'X-Client-Id': clientId,
+  'X-Client-Version': '0.0.1',
+  'X-Device-Id': deviceId,
+  if (captchaToken.isNotEmpty) 'X-Captcha-Token': captchaToken,
+};
+
 class GuangyaCredential {
   const GuangyaCredential({
     this.accessToken = '',
@@ -4035,7 +4235,11 @@ class GuangyaDriver extends CloudDriver {
     if (_credential.accessToken.isNotEmpty)
       'Authorization': 'Bearer ${_credential.accessToken}',
     if (_credential.cookie.isNotEmpty) 'Cookie': _credential.cookie,
-    if (_credential.deviceId.isNotEmpty) 'X-Device-Id': _credential.deviceId,
+    if (_credential.deviceId.isNotEmpty) ...{
+      'X-Device-Id': _credential.deviceId,
+      'Did': _credential.deviceId,
+      'Dt': '4',
+    },
     'Referer': 'https://www.guangyapan.com/',
     'Origin': 'https://www.guangyapan.com',
   };
@@ -4044,11 +4248,10 @@ class GuangyaDriver extends CloudDriver {
     final r = await req(
       'POST',
       Uri.parse('https://account.guangyapan.com/v1/auth/token'),
-      headers: {
-        'Content-Type': 'application/json',
-        if (_credential.deviceId.isNotEmpty)
-          'X-Device-Id': _credential.deviceId,
-      },
+      headers: guangyaAccountHeaders(
+        deviceId: _credential.deviceId,
+        clientId: _credential.clientId,
+      ),
       body: jsonEncode({
         'client_id': _credential.clientId,
         'grant_type': 'refresh_token',
@@ -4065,7 +4268,7 @@ class GuangyaDriver extends CloudDriver {
     final access = _xlStr(j['access_token']);
     if (access.isEmpty) {
       throw Exception(
-        '光鸭登录已过期，刷新 token 失败（实验性支持），请重新用官方登录页登录'
+        '光鸭登录已过期，刷新 token 失败（实验性支持），请重新用手机号短信登录'
         '${_xlStr(j['error_description'] ?? j['message']).isEmpty ? '' : '（${_xlStr(j['error_description'] ?? j['message'])}）'}',
       );
     }
@@ -4088,8 +4291,8 @@ class GuangyaDriver extends CloudDriver {
     throw Exception(
       _credential.refreshToken.isNotEmpty
           ? '光鸭凭据不完整：只有 refresh_token 时还需 client_id，'
-                '请粘贴完整 token JSON 或用官方登录页登录'
-          : '光鸭凭据不完整：缺少 access_token，请用官方登录页登录或粘贴 token JSON',
+                '请粘贴完整 token JSON 或用手机号短信登录'
+          : '光鸭凭据不完整：缺少 access_token，请用手机号短信登录或粘贴 token JSON',
     );
   }
 

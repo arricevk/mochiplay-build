@@ -7,6 +7,10 @@
 ///   Aliyun risk control (bx-umidtoken / slider) depending on IP/device;
 ///   when that happens we surface a readable error and offer the
 ///   official-page route instead of pretending it worked.
+/// - 光鸭云盘: two-step SMS against account.guangyapan.com
+///   (captcha/init -> verification -> verify -> signin, v0.28.28);
+///   no web login page (www root is a download-App page) and no
+///   device-code authorization.
 /// - 123 云盘: no publicly documented SMS endpoint we could verify;
 ///   account+password sign-in already works direct, SMS/QR go through
 ///   the official page.
@@ -50,7 +54,7 @@ enum CloudLoginMode {
 
 extension CloudLoginInfo on CloudKind {
   CloudLoginMode get loginMode => switch (this) {
-    CloudKind.aliyun => CloudLoginMode.smsDirect,
+    CloudKind.aliyun || CloudKind.guangya => CloudLoginMode.smsDirect,
     CloudKind.pan123 => CloudLoginMode.passwordDirect,
     CloudKind.yihaopan ||
     CloudKind.panlian ||
@@ -93,8 +97,9 @@ extension CloudLoginInfo on CloudKind {
           '在官方页面用扫码/短信/密码登录，成功后自动返回。'
           '登录后可浏览收藏夹与历史记录、搜索视频并播放。',
     CloudKind.guangya =>
-      '光鸭官网首页是下载 App 页、没有网页短信登录。点下方按钮走官方设备码授权：'
-          '打开授权页完成登录确认后自动返回。',
+      '手机号 + 短信验证码直接登录光鸭官方接口（实验性支持）。'
+          '光鸭官网首页是下载 App 页、没有网页登录，不要去官网找登录入口；'
+          '若短信被风控拦截，可用下方高级选项粘贴 token JSON。',
     CloudKind.yihaopan ||
     CloudKind.panlian ||
     CloudKind.guazai ||
@@ -117,7 +122,10 @@ extension CloudLoginInfo on CloudKind {
     CloudKind.xunlei => 'https://pan.xunlei.com/',
     CloudKind.uc => 'https://drive.uc.cn/',
     CloudKind.bilibili => 'https://passport.bilibili.com/login',
-    CloudKind.guangya => 'https://www.guangyapan.com/',
+    // 光鸭 (v0.28.28): no web login page exists — the www root
+    // is a download-App page. SMS direct only; '' so no route
+    // can open the download page as a "login" page again.
+    CloudKind.guangya => '',
     // Slots have no official login page; '' = paste-only, the UI
     // must not offer a WebView login for them.
     CloudKind.yihaopan ||
@@ -157,7 +165,11 @@ extension CloudLoginInfo on CloudKind {
       'https://passport.baidu.com/',
       'https://baidu.com/',
     ],
-    CloudKind.pan123 => const ['https://www.123pan.com/'],
+    CloudKind.pan123 => const [
+      'https://www.123pan.com/',
+      'https://login.123pan.com/',
+      'https://yun.123pan.com/',
+    ],
     // Parent domains first, specific hosts last: harvest merges
     // last-wins, so the freshest host-only value must come last.
     CloudKind.mobile139 => const [
@@ -657,66 +669,188 @@ class AliyunSmsLogin {
   }
 }
 
-/// Guangya device-code OAuth (v0.28.22): guangyapan.com root is a
-/// download-App marketing page with no web SMS login; the official
-/// route is device-code authorization (same flow MisaTV uses).
-class GuangyaDeviceLogin {
-  GuangyaDeviceLogin([http.Client? client]) : _client = client ?? http.Client();
-  final http.Client _client;
-  static const clientId = 'aMe-8VSlkrbQXpUR';
-  static const _headers = {
-    'Content-Type': 'application/json',
-    'Referer': 'https://www.guangyapan.com/',
-    'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/126.0 Safari/537.36',
-  };
+/// 光鸭云盘短信登录直连 (v0.28.28).
+///
+/// Two-step SMS flow against account.guangyapan.com, interface
+/// facts aligned with the OpenList guangyapan driver (AGPL —
+/// re-implemented here, see THIRD-PARTY-NOTICES.md):
+/// 1. POST /v1/shield/captcha/init {client_id,
+///    action:'POST:/v1/auth/verification', device_id, meta:{…}}
+///    -> captcha_token (sent back as X-Captcha-Token header)
+/// 2. POST /v1/auth/verification {phone_number:'+86 …',
+///    target:'ANY', client_id} -> verification_id (SMS sent);
+///    a captcha_invalid answer refreshes the captcha once.
+/// 3. POST /v1/auth/verification/verify {verification_id,
+///    verification_code, client_id} -> verification_token
+/// 4. POST /v1/auth/signin {verification_code,
+///    verification_token, username:'+86 …', client_id}
+///    -> access_token / refresh_token
+/// Every account request carries the X-Device-* identity
+/// ([guangyaAccountHeaders], X-Device-Sign `wdi10.<device_id>`,
+/// device_id 32 hex). There is NO device-code authorization and
+/// no web login page — the former GuangyaDeviceLogin invented
+/// one and its authUrl landed on the download-App page.
+class GuangyaSmsLogin {
+  GuangyaSmsLogin([http.Client? client, String? deviceId])
+    : _client = client ?? http.Client(),
+      deviceId = (deviceId != null && _isDeviceId(deviceId))
+          ? deviceId.toLowerCase()
+          : _randomDeviceId();
 
-  Future<({String deviceCode, String userCode, String authUrl})>
-  requestCode() async {
-    final r = await _client
-        .post(
-          Uri.https('account.guangyapan.com', '/v1/auth/device/code'),
-          headers: _headers,
-          body: jsonEncode({'scope': 'user', 'client_id': clientId}),
-        )
-        .timeout(const Duration(seconds: 20));
-    final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
-    if (j is! Map || (j['device_code'] ?? '').toString().isEmpty) {
-      throw Exception('光鸭授权码获取失败（HTTP ${r.statusCode}），请稍后重试');
-    }
-    final authUrl =
-        (j['verification_uri_complete'] ?? j['verification_uri'] ?? '')
-            .toString();
-    return (
-      deviceCode: j['device_code'].toString(),
-      userCode: (j['user_code'] ?? '').toString(),
-      authUrl: authUrl,
-    );
+  final http.Client _client;
+
+  /// 32-hex device identity, persisted inside the credential so
+  /// refresh presents the same device the SMS login minted.
+  final String deviceId;
+
+  String _captchaToken = '';
+  String _verificationId = '';
+  String _phone = '';
+
+  static bool _isDeviceId(String v) =>
+      RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(v.trim());
+
+  static String _randomDeviceId() {
+    final rnd = Random.secure();
+    return List.generate(32, (_) => rnd.nextInt(16).toRadixString(16)).join();
   }
 
-  /// Polls token endpoint; returns credential JSON or '' if pending.
-  Future<String> pollToken(String deviceCode) async {
-    final r = await _client
-        .post(
-          Uri.https('account.guangyapan.com', '/v1/auth/token'),
-          headers: _headers,
-          body: jsonEncode({
-            'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
-            'device_code': deviceCode,
-            'client_id': clientId,
-          }),
-        )
-        .timeout(const Duration(seconds: 20));
-    if (r.statusCode < 200 || r.statusCode >= 300) return '';
-    final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
-    if (j is Map && (j['access_token'] ?? '').toString().isNotEmpty) {
-      return jsonEncode({
-        'access_token': j['access_token'].toString(),
-        'refresh_token': (j['refresh_token'] ?? '').toString(),
-        'client_id': clientId,
-      });
+  /// `13800000000` -> `+86 13800000000` (the spaced E.164 form
+  /// the account API expects in phone_number/username/meta).
+  static String normalizePhone(String phone) {
+    var p = phone.trim().replaceAll(' ', '');
+    if (p.startsWith('+86')) p = p.substring(3);
+    if (p.startsWith('86') && p.length == 13) p = p.substring(2);
+    return '+86 $p';
+  }
+
+  Map<String, String> get _headers =>
+      guangyaAccountHeaders(deviceId: deviceId, captchaToken: _captchaToken);
+
+  Future<Map<String, dynamic>> _post(
+    String path,
+    Map<String, dynamic> body,
+    String what,
+  ) async {
+    final http.Response r;
+    try {
+      r = await _client
+          .post(
+            Uri.https('account.guangyapan.com', path),
+            headers: _headers,
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 20));
+    } catch (e) {
+      throw Exception('光鸭$what网络请求失败，请检查网络后重试（$e）');
     }
-    return '';
+    Map<String, dynamic> j = {};
+    try {
+      final decoded = jsonDecode(
+        utf8.decode(r.bodyBytes, allowMalformed: true),
+      );
+      if (decoded is Map) j = decoded.cast<String, dynamic>();
+    } catch (_) {}
+    if (r.statusCode >= 400 || (j['error']?.toString() ?? '').isNotEmpty) {
+      final detail =
+          (j['error_description'] ??
+                  j['message'] ??
+                  j['msg'] ??
+                  j['error'] ??
+                  '')
+              .toString()
+              .trim();
+      // Keep the machine error visible for the captcha retry in
+      // sendCode; the UI shows the readable prefix.
+      throw Exception(
+        '光鸭$what失败（HTTP ${r.statusCode}）'
+        '${detail.isEmpty ? '' : '：$detail'}'
+        '${(j['error']?.toString() ?? '').isEmpty ? '' : ' [${j['error']}]'}',
+      );
+    }
+    return j;
+  }
+
+  Future<void> _initCaptcha(String phoneE164) async {
+    final j = await _post('/v1/shield/captcha/init', {
+      'client_id': guangyaClientId,
+      'action': 'POST:/v1/auth/verification',
+      'device_id': deviceId,
+      'meta': {
+        'username': phoneE164,
+        'phone_number': phoneE164,
+        'VERIFICATION_PHONE': phoneE164,
+      },
+    }, '验证码发送');
+    _captchaToken = (j['captcha_token'] ?? '').toString().trim();
+    if (_captchaToken.isEmpty) {
+      throw Exception('光鸭验证码发送失败：未取得 captcha_token（接口字段可能已变化）');
+    }
+  }
+
+  /// Sends the SMS code; keeps verification_id for [loginWithCode]
+  /// on this same instance (the login page holds one instance).
+  Future<void> sendCode(String phone) async {
+    final phoneE164 = normalizePhone(phone);
+    _phone = phone;
+    await _initCaptcha(phoneE164);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final j = await _post('/v1/auth/verification', {
+          'phone_number': phoneE164,
+          'target': 'ANY',
+          'client_id': guangyaClientId,
+        }, '验证码发送');
+        _verificationId = (j['verification_id'] ?? '').toString().trim();
+        if (_verificationId.isEmpty) {
+          throw Exception('光鸭验证码发送失败：未返回 verification_id（接口字段可能已变化）');
+        }
+        return;
+      } catch (e) {
+        final s = e.toString();
+        final captchaStale =
+            s.contains('captcha_invalid') ||
+            s.contains('captcha_token expired');
+        if (!captchaStale || attempt == 1) rethrow;
+        await _initCaptcha(phoneE164); // refresh once, then retry
+      }
+    }
+  }
+
+  /// Verifies the SMS code and signs in. Returns the credential
+  /// JSON for [GuangyaDriver] (access/refresh/client/device).
+  Future<String> loginWithCode(String phone, String code) async {
+    if (_verificationId.isEmpty || _phone != phone) {
+      throw Exception('请先点「获取验证码」，收到短信后再输入验证码登录');
+    }
+    final phoneE164 = normalizePhone(phone);
+    final verify = await _post('/v1/auth/verification/verify', {
+      'verification_id': _verificationId,
+      'verification_code': code,
+      'client_id': guangyaClientId,
+    }, '短信验证');
+    final verificationToken = (verify['verification_token'] ?? '')
+        .toString()
+        .trim();
+    if (verificationToken.isEmpty) {
+      throw Exception('光鸭短信验证失败：未返回 verification_token，验证码可能不正确或已过期');
+    }
+    final signin = await _post('/v1/auth/signin', {
+      'verification_code': code,
+      'verification_token': verificationToken,
+      'username': phoneE164,
+      'client_id': guangyaClientId,
+    }, '登录');
+    final access = (signin['access_token'] ?? '').toString().trim();
+    if (access.isEmpty) {
+      throw Exception('光鸭登录失败：接口未返回 access_token（接口字段可能已变化）');
+    }
+    _verificationId = ''; // one-time code, never reuse
+    return jsonEncode({
+      'access_token': access,
+      'refresh_token': (signin['refresh_token'] ?? '').toString(),
+      'client_id': guangyaClientId,
+      'device_id': deviceId,
+    });
   }
 }

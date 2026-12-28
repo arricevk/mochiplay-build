@@ -322,6 +322,10 @@ void main() {
             'data': {'token': 'eyJfresh'},
           });
         }
+        // v0.28.28: re-login confirms via user/info, not list.
+        if (req.url.path.contains('user/info')) {
+          return _json({'code': 0, 'data': {'uid': 1}});
+        }
         listCalls++;
         if (listCalls == 1) {
           return _json({'code': 401, 'message': 'token已过期', 'data': null});

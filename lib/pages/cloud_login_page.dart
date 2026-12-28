@@ -18,10 +18,13 @@ import '../widgets/glass.dart';
 /// - 百度: passport login with the netdisk template, returning to
 ///   pan.baidu.com after login (BDUSS cookie is harvested as before).
 /// - 123: `/login` instead of the homepage.
-/// - 夸克 / 115 / 移动 / 迅雷 / UC / 光鸭: the official root *is* the
+/// - 夸克 / 115 / 移动 / 迅雷 / UC: the official root *is* the
 ///   login surface (SPA login form/modal when signed out; no
 ///   separate login path is published), and the native side taps
 ///   the page's own 「登录」 entry if the form isn't showing yet.
+/// - 光鸭 (v0.28.28): no web login page at all (www root is a
+///   download-App page) and no device-code authorization; login
+///   is in-app SMS direct, so the URL is '' and no route opens it.
 /// - 哔哩哔哩: passport login page directly.
 /// Hosts must stay within the native allow-list in
 /// CloudLoginActivity (uc.cn / bilibili.com / guangyapan.com need
@@ -39,7 +42,7 @@ String officialCloudLoginUrl(CloudKind kind) => switch (kind) {
   CloudKind.xunlei => 'https://pan.xunlei.com/',
   CloudKind.uc => 'https://drive.uc.cn/',
   CloudKind.bilibili => 'https://passport.bilibili.com/login',
-  CloudKind.guangya => 'https://www.guangyapan.com/',
+  CloudKind.guangya => '',
   // Spider-source slots: no official login page, paste-only.
   CloudKind.yihaopan ||
   CloudKind.panlian ||
@@ -49,7 +52,8 @@ String officialCloudLoginUrl(CloudKind kind) => switch (kind) {
 
 /// Login page for one cloud drive, styled like a mainstream SMS login.
 ///
-/// - 阿里云盘: real in-app phone + SMS code form (official endpoint).
+/// - 阿里云盘 / 光鸭云盘: real in-app phone + SMS code form
+///   (official endpoint; 光鸭 has no web login page to fall back to).
 /// - 123 云盘: phone + password direct; SMS via official page.
 /// - Others: SMS login happens on the drive's official page in a
 ///   native WebView (slider/risk checks are completed by the user
@@ -78,6 +82,7 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
   final _passwordCtrl = TextEditingController();
   final _pasteCtrl = TextEditingController();
   final _sms = AliyunSmsLogin();
+  final _guangyaSms = GuangyaSmsLogin();
 
   Timer? _timer;
   int _countdown = 0;
@@ -113,25 +118,65 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
     });
   }
 
-  /// Verifies [account] against the drive, saves it locally, pops.
+  /// Saves [account] first, then verifies (v0.28.28): a completed
+  /// login must never be discarded because the verification call
+  /// hit an interface error （天翼 listFiles HTTP 400 / 123 list
+  /// HTTP 404 after a successful official-page login). On verify
+  /// failure the credential stays saved, the page stays open with
+  /// a readable warning, and the user can retry reading the drive
+  /// or log in again. Spider slots keep validate-then-save (their
+  /// login() is a local format check, no network).
   Future<void> _verifyAndSave(CloudAccount account) async {
     setState(() {
       _busy = true;
       _error = null;
     });
+    final appState = context.read<AppState>();
+    if (kind.isSpiderSlot) {
+      try {
+        final verified = await CloudDriver.of(account).login();
+        if (!mounted) return;
+        await appState.saveCloudAccount(verified);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('${kind.label} Cookie 已保存（蜘蛛源取流槽位，未联网验证）'),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+        Navigator.of(context).pop(true);
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _error = _readable(e));
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+      return;
+    }
+    // 1) Persist the just-obtained credential before any verify.
     try {
-      final verified = await CloudDriver.of(account).login();
+      await appState.saveCloudAccount(account);
+    } catch (e) {
       if (!mounted) return;
-      final warnings = await context.read<AppState>().saveCloudAccount(
-        verified,
-      );
+      setState(() {
+        _busy = false;
+        _error = '凭据保存失败：${_readable(e)}';
+      });
+      return;
+    }
+    if (!mounted) return;
+    // 2) Verify; success re-saves the driver's updated account
+    // (fresh tokens / rotated cookies / display name).
+    final driver = CloudDriver.of(account);
+    try {
+      final verified = await driver.login();
+      if (!mounted) return;
+      final warnings = await appState.saveCloudAccount(verified);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            kind.isSpiderSlot
-                ? '${kind.label} Cookie 已保存（蜘蛛源取流槽位，未联网验证）'
-                : warnings.isEmpty
+            warnings.isEmpty
                 ? '${kind.label}登录成功'
                 : '${kind.label}登录成功，但${warnings.join('；')}',
           ),
@@ -140,8 +185,23 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
       );
       Navigator.of(context).pop(true);
     } catch (e) {
+      // Keep whatever the driver managed to refresh before the
+      // failure (e.g. a fresh 123 token), then warn — the saved
+      // credential from step 1 is NOT rolled back.
+      try {
+        final partial = driver.account;
+        if (partial.credential.isNotEmpty ||
+            (partial.extra['token']?.isNotEmpty ?? false)) {
+          await appState.saveCloudAccount(partial);
+        }
+      } catch (_) {}
       if (!mounted) return;
-      setState(() => _error = _readable(e));
+      setState(
+        () => _error =
+            '凭据已保存，但验证未通过：${_readable(e)}。'
+            '本次登录凭据已保留（不会因验证失败被丢弃），'
+            '可先到网盘页重试读取；若仍失败，再重新登录。',
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -167,7 +227,11 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
       _notice = null;
     });
     try {
-      await _sms.sendCode(_phone);
+      if (kind == CloudKind.guangya) {
+        await _guangyaSms.sendCode(_phone);
+      } else {
+        await _sms.sendCode(_phone);
+      }
       if (!mounted) return;
       _startCountdown();
       setState(() => _notice = '验证码已发送到 $_phone，请查收短信');
@@ -194,9 +258,11 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
       _error = null;
     });
     try {
-      final refreshToken = await _sms.loginWithCode(_phone, code);
+      final credential = kind == CloudKind.guangya
+          ? await _guangyaSms.loginWithCode(_phone, code)
+          : await _sms.loginWithCode(_phone, code);
       if (!mounted) return;
-      await _verifyAndSave(CloudAccount(kind: kind, credential: refreshToken));
+      await _verifyAndSave(CloudAccount(kind: kind, credential: credential));
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -226,55 +292,13 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
   /// success markers and the token-extraction script are unchanged
   /// from cloud_sms.dart; only the landing URL is the direct login
   /// page instead of the homepage.
-  Future<void> _openGuangyaDevice() async {
-    setState(() {
-      _busy = true;
-      _error = null;
-      _notice = '正在获取光鸭授权码…';
-    });
-    try {
-      final svc = GuangyaDeviceLogin();
-      final code = await svc.requestCode();
-      if (!mounted) return;
-      setState(
-        () => _notice = '授权码 ${code.userCode}：请在打开的官方授权页完成登录确认，完成后点右上角「完成」。',
-      );
-      const channel = MethodChannel('mochiplay/cloud_login');
-      await channel.invokeMapMethod<String, dynamic>('openLoginPage', {
-        'url': code.authUrl,
-        'title': '光鸭官方授权',
-        'cookieUrls': kind.cookieUrls,
-        'markers': <String>[],
-        'jsExtract': '',
-      });
-      if (!mounted) return;
-      setState(() => _notice = '正在确认光鸭授权…');
-      for (var i = 0; i < 30; i++) {
-        final token = await svc.pollToken(code.deviceCode);
-        if (token.isNotEmpty) {
-          await _verifyAndSave(CloudAccount(kind: kind, credential: token));
-          return;
-        }
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (!mounted) return;
-      }
-      setState(() {
-        _busy = false;
-        _officialFailed = true;
-        _error = '还没确认到光鸭授权，请重试并在授权页完成登录确认';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _officialFailed = true;
-        _error = _readable(e);
-      });
-    }
-  }
-
   Future<void> _openOfficialPage() async {
-    if (kind == CloudKind.guangya) return _openGuangyaDevice();
+    if (kind == CloudKind.guangya) {
+      // No web login page exists (download-App page only); SMS
+      // direct above is the route. Never open that page again.
+      setState(() => _error = '光鸭没有网页登录页，请用上方手机号 + 短信验证码登录');
+      return;
+    }
     setState(() {
       _busy = true;
       _officialFailed = false;
@@ -428,7 +452,7 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
                       Text(
                         '当前已登录${existing.displayName.isEmpty ? '' : ' · ${existing.displayName}'}。'
                         '若提示登录失效或想换账号，在下方重新走一遍官网登录即可，'
-                        '新凭据验证通过后会覆盖旧的。',
+                        '新凭据保存后会覆盖旧的（先保存、后验证，验证失败也不会丢弃）。',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           fontSize: 12.5,
@@ -447,8 +471,11 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
                             .withValues(alpha: 0.82),
                       ),
                     ),
-                    if (!kind.isSpiderSlot) const SizedBox(height: 8),
-                    if (!kind.isSpiderSlot)
+                    if (!kind.isSpiderSlot &&
+                        officialCloudLoginUrl(kind).isNotEmpty)
+                      const SizedBox(height: 8),
+                    if (!kind.isSpiderSlot &&
+                        officialCloudLoginUrl(kind).isNotEmpty)
                       Text(
                         '官网登录页直达：${officialCloudLoginUrl(kind)}',
                         style: TextStyle(
@@ -605,16 +632,20 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
       ),
       child: Text(_busy ? '正在登录…' : '登录'),
     ),
-    const SizedBox(height: 10),
-    OutlinedButton.icon(
-      onPressed: _busy ? null : _openOfficialPage,
-      icon: const Icon(Icons.open_in_browser_rounded),
-      label: const Text('直达官网登录页（短信/扫码）'),
-      style: OutlinedButton.styleFrom(
-        minimumSize: const Size.fromHeight(48),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    if (kind != CloudKind.guangya) ...[
+      const SizedBox(height: 10),
+      OutlinedButton.icon(
+        onPressed: _busy ? null : _openOfficialPage,
+        icon: const Icon(Icons.open_in_browser_rounded),
+        label: const Text('直达官网登录页（短信/扫码）'),
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size.fromHeight(48),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
       ),
-    ),
+    ],
   ];
 
   List<Widget> _passwordForm(BuildContext context) => [

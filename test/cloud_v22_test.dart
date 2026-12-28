@@ -26,11 +26,7 @@ void main() {
       expect(CloudKind.uc.label, 'UC 网盘');
       expect(CloudKind.bilibili.label, '哔哩哔哩');
       expect(CloudKind.guangya.label, '光鸭云盘');
-      for (final kind in [
-        CloudKind.uc,
-        CloudKind.bilibili,
-        CloudKind.guangya,
-      ]) {
+      for (final kind in [CloudKind.uc, CloudKind.bilibili]) {
         expect(kind.loginMode, CloudLoginMode.officialPage, reason: kind.name);
         expect(kind.loginHint, isNotEmpty, reason: kind.name);
         expect(kind.loginModeNote, isNotEmpty, reason: kind.name);
@@ -42,6 +38,9 @@ void main() {
       }
       expect(CloudKind.uc.successCookieMarkers, ['__puus']);
       expect(CloudKind.bilibili.successCookieMarkers, ['SESSDATA']);
+      // v0.28.28: guangya is SMS direct (no web login page).
+      expect(CloudKind.guangya.loginMode, CloudLoginMode.smsDirect);
+      expect(CloudKind.guangya.cookieUrls, isNotEmpty);
       expect(CloudKind.guangya.successCookieMarkers, isEmpty);
       expect(CloudKind.guangya.jsExtract, contains('access_token'));
       expect(CloudKind.guangya.loginHint, contains('实验性'));

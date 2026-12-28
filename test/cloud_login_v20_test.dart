@@ -19,7 +19,8 @@ void main() {
         'guangyapan.com',
       ];
       for (final kind in CloudKind.values) {
-        if (kind.isSpiderSlot) {
+        if (kind.isSpiderSlot || kind == CloudKind.guangya) {
+          // v0.28.28: guangya has no web login page (SMS direct).
           // v0.23 slots are paste-only: no official login page.
           expect(officialCloudLoginUrl(kind), '', reason: kind.name);
           continue;
@@ -67,10 +68,9 @@ void main() {
         'https://pan.xunlei.com/',
       );
       expect(officialCloudLoginUrl(CloudKind.uc), 'https://drive.uc.cn/');
-      expect(
-        officialCloudLoginUrl(CloudKind.guangya),
-        'https://www.guangyapan.com/',
-      );
+      // v0.28.28: guangya www root is a download-App page, never a
+      // login page — SMS direct, URL empty.
+      expect(officialCloudLoginUrl(CloudKind.guangya), '');
       expect(
         officialCloudLoginUrl(CloudKind.bilibili),
         'https://passport.bilibili.com/login',

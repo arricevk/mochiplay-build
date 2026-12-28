@@ -47,7 +47,7 @@ void main() {
         if (path.endsWith('/file/download')) {
           final body = jsonDecode(req.body) as Map;
           expect(body['pwd_id'], 'share123');
-          expect(body['fids_token'], ['tok1']);
+          expect(body['fid_token_list'], ['tok1']);
           return _json({
             'status': 200,
             'code': 0,

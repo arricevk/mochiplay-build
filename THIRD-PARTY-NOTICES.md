@@ -24,3 +24,9 @@ MIT。本清单记录的借鉴限于互操作接口事实与行为结论，代�
 | FongMi/TV Vod.action/Result.web、changeable/quickSearch 三态、parses type2/3/4 新语义、顶层 proxy/rules/doh/headers 外链 | action 配置中心链路、站点切换语义、解析接口判定、配置外链拉取合并 | `lib/pages/vod_tab.dart`、`lib/models.dart`、`lib/parsers/json_catalog_parser.dart` | 接口/行为对齐（v0.28.13） |
 | MisaTV 本地中继 Range 夹取、Guard 资源直读/壳家族识别、凭据六通道全写+回读校验 | /proxy 分发与 Range 首段夹取、ClassLoader zip 资源直读、pan 通道引擎 | `SpiderJarEngine.kt`、`lib/services/pan_config_sync.dart` | 行为对齐（v0.28.13） |
 | Stremio/Animeko/Kazumi 设计（GPL/AGPL） | 仅研究结论参考，未借用代码 | research/aggregators-landscape.md | 未借用 |
+| OpenListTeam/OpenList `drivers/123/util.go`（AGPL-3.0） | 123 接口事实：yun/login 域名、signPath 签名 query（CRC32+字母表映射 CST 时间）、platform/app-version 头、/b/api/user/info 验证、邮箱/手机号两种 sign_in 字段 | `lib/services/cloud_drives.dart` Pan123Driver / pan123SignedUri | 接口对齐、自行实现（v0.28.28） |
+| OpenListTeam/OpenList `drivers/guangyapan/driver.go`、`util.go`（AGPL-3.0） | 光鸭接口事实：captcha/init→verification→verification/verify→signin 两步短信字段、X-Device-* 头与 X-Device-Sign `wdi10.<device_id>`、+86 空格手机号格式、api Did/Dt 头 | `lib/services/cloud_sms.dart` GuangyaSmsLogin、`lib/services/cloud_drives.dart` GuangyaDriver | 接口对齐、自行实现（v0.28.28） |
+| OpenListTeam/OpenList `drivers/189pc`（AGPL-3.0） | 仅对照确认天翼 SessionKey 概念；listFiles 的 SessionKey 头 + 文件页 Referer 为网页端接口事实 | `lib/services/cloud_drives.dart` TianyiDriver | 接口对齐（v0.28.28） |
+
+OpenList 为 AGPL-3.0；上表借鉴同样限于互操作接口事实（域名、路径、
+字段名、请求头、签名算法参数），代码为自行实现，未复制上游代码。
