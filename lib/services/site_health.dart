@@ -1187,6 +1187,20 @@ class SiteContentValidator {
     }
 
     if (depth == SiteCheckDepth.quick) {
+      // v0.28.18 crash hardening: code-exec (jar/drpy) sites
+      // stop at home level in quick — no detail sampling.
+      // Batch-executing Guard detail/search chains during
+      // screening was the crash exposure (homeContent SIGSEGV
+      // after screening start); MisaTV's health check only
+      // ever calls home. Playable verdicts for code sites now
+      // come from explicit deep verification or browsing.
+      if (codeSite) {
+        return verdict(
+          SiteHealthLevel.hasContent,
+          stage: SiteCheckStage.list,
+          reason: '首页有条目，未验播（代码站深度验播需手动触发）',
+        );
+      }
       // v0.28.5: quick used to stop at the list, so 能播 was
       // structurally 0 in quick mode however playable the sites
       // were （有资源47/能播0 screenshot). Sample one detail: a
@@ -1234,6 +1248,7 @@ class SiteContentValidator {
         client,
         entry,
         capped: capped,
+        stageCap: siteStage,
         onStage: onStage,
         verdict: verdict,
       );
@@ -1259,6 +1274,7 @@ class SiteContentValidator {
     SiteClient client,
     MediaEntry entry, {
     required Future<T> Function<T>(Future<T>, Duration) capped,
+    required Duration stageCap,
     required void Function(SiteCheckStage)? onStage,
     required SiteHealth Function(
       SiteHealthLevel, {
@@ -1271,7 +1287,10 @@ class SiteContentValidator {
     if (full.episodes.isEmpty) {
       onStage?.call(SiteCheckStage.detail);
       try {
-        full = await capped(client.detail(entry), stageTimeout);
+        // v0.28.18: code sites get the raised siteStage here
+        // too — the old 6-8s stageTimeout abandoned the future
+        // while the Guard detail chain kept running underneath.
+        full = await capped(client.detail(entry), stageCap);
       } catch (e) {
         final kind = classifyHealthError(e);
         if (kind != HealthErrorKind.definitive &&
@@ -1313,6 +1332,7 @@ class SiteContentValidator {
         full,
         episode,
         capped: capped,
+        stageCap: stageCap,
         onStage: onStage,
         verdict: verdict,
       );
@@ -1334,6 +1354,7 @@ class SiteContentValidator {
     MediaEntry entry,
     Episode episode, {
     required Future<T> Function<T>(Future<T>, Duration) capped,
+    required Duration stageCap,
     required void Function(SiteCheckStage)? onStage,
     required SiteHealth Function(
       SiteHealthLevel, {
@@ -1348,7 +1369,7 @@ class SiteContentValidator {
       try {
         resolved = await capped(
           resolveEpisode(site, entry, episode),
-          stageTimeout,
+          stageCap,
         );
       } catch (e) {
         // Episodes exist; resolution merely unproven on timeout /
@@ -1905,6 +1926,11 @@ class SiteHealthService extends ChangeNotifier {
     bool Function()? isCancelled,
     bool Function()? playbackActive,
     bool dnsWarmup = true,
+    // v0.28.18: deep verification of code-exec sites is
+    // explicit opt-in only (picker 深度验证). Default
+    // screening stops code sites at quick home-level
+    // hasContent; HTTP sites still deep-verify automatically.
+    bool deepCodeSites = false,
   }) async {
     final seen = <String>{};
     final deduped = <VodSite>[
@@ -2073,7 +2099,8 @@ class SiteHealthService extends ChangeNotifier {
         final health = healthOf(site);
         if (_fresh(health) &&
             health.effectiveLevel == SiteHealthLevel.hasContent &&
-            !health.restored) {
+            !health.restored &&
+            (deepCodeSites || !isCodeExecSite(site))) {
           deepQueue.add(site);
           counted[site.fingerprint] = health;
           failures.add(health);
@@ -2101,7 +2128,8 @@ class SiteHealthService extends ChangeNotifier {
             timeoutOverride: quickCap,
           );
           quickDone++;
-          if (health.effectiveLevel == SiteHealthLevel.hasContent) {
+          if (health.effectiveLevel == SiteHealthLevel.hasContent &&
+              (deepCodeSites || !isCodeExecSite(site))) {
             // Usable now, verified later: publish the verdict
             // (check() already stored it) but do NOT checkpoint
             // it as completed.
@@ -2178,7 +2206,10 @@ class SiteHealthService extends ChangeNotifier {
         ),
         _runWorkers(
           codeQueue,
-          workers: 2,
+          // v0.28.18: code lane 2 -> 1. Jar execution is
+          // globally serial anyway; a second lane worker only
+          // stacked drpy + queued jar calls against it.
+          workers: 1,
           task: task,
           isCancelled: isCancelled,
           playbackActive: playbackActive,
@@ -2187,7 +2218,7 @@ class SiteHealthService extends ChangeNotifier {
       ]);
       return;
     }
-    final effectiveWorkers = codeQueue.isNotEmpty && workers > 2 ? 2 : workers;
+    final effectiveWorkers = codeQueue.isNotEmpty && workers > 1 ? 1 : workers;
     var next = 0;
     var running = 0;
     Future<void> worker() async {

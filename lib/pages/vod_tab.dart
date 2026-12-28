@@ -3015,6 +3015,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
       targets,
       force: true,
       depth: depth,
+      // Explicit 深度验证 tap: code sites may deep-verify.
+      deepCodeSites: depth == SiteCheckDepth.deep,
       concurrencyOverride: state.screeningConcurrency,
       timeoutOverride: state.screeningTimeout,
     );

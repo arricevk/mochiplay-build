@@ -84,8 +84,8 @@ void main() {
     test('Spider waiter is off the dispatch pool, caches capped', () {
       final src = read('SpiderJarEngine.kt');
       expect(src, contains('waiterScheduler'));
-      expect(src, contains('MAX_INSTANCES = 12'));
-      expect(src, contains('MAX_LOADERS = 6'));
+      expect(src, contains('MAX_INSTANCES = 64')); // v0.28.18 raised
+      expect(src, contains('MAX_LOADERS = 64')); // v0.28.18 raised
       expect(src, contains('instanceLocks.clear()'));
       expect(src, contains('MAX_PROXY_BODY_BYTES'));
     });

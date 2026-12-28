@@ -50,6 +50,14 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize|stateHidden"/>
+        <!-- v0.28.18 spider process isolation: all jar execution
+             runs in :spider (SpiderProcessService, classes2 in the
+             incremental package / fix package in source), so a
+             Guard native crash cannot kill the main process. -->
+        <service
+            android:name="com.zephyr.mochiplay.fix.SpiderProcessService"
+            android:exported="false"
+            android:process=":spider"/>
         <service
             android:name=".DownloadService"
             android:exported="false"

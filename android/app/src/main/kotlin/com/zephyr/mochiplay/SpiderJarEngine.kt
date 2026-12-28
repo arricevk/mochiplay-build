@@ -81,11 +81,16 @@ object SpiderJarEngine {
     private const val MAX_JAR_BYTES = 64L * 1024 * 1024
     private const val MAX_RESULT_CHARS = 8 * 1024 * 1024
 
-    /** LRU caps (v0.24): screening hundreds of jar sites used to
-     * keep every instance + class loader (dex, static state)
-     * alive for the process lifetime. */
-    private const val MAX_INSTANCES = 12
-    private const val MAX_LOADERS = 6
+    /** Caps (v0.24, raised v0.28.18): evicting a loader meant
+     * the next call rebuilt it and re-ran Guard Init, stacking
+     * two shell static states / two loader locks / the same .so
+     * opened by two class loaders in one process — a prime
+     * SIGSEGV suspect (MisaTV never evicts loaders). 64 is far
+     * beyond one source's jar count, so loaders/instances are
+     * effectively never LRU-rebuilt within the :spider process
+     * lifetime; clearCache exits that process instead. */
+    private const val MAX_INSTANCES = 64
+    private const val MAX_LOADERS = 64
 
     /** Materialised proxy body cap for the method-call JSON path
      * and proxy request bodies (v0.24). Streamed HTTP proxy
@@ -292,7 +297,12 @@ object SpiderJarEngine {
         waiterScheduler.schedule({
             if (!replied.get()) {
                 future.cancel(true)
-                if (call.method == "call") evictInstance(call)
+                // v0.28.18: timeout no longer evicts the instance.
+                // The wedged thread may still be running Guard
+                // code; evicting let the next call create a fresh
+                // instance beside it. In the incremental package
+                // dispatch is forwarded to :spider and a hard
+                // deadline kills that process instead.
                 error(
                     if (call.method == "call") {
                         "spider 调用超时（${timeoutMs / 1000}s），站点可能无响应"
@@ -613,21 +623,6 @@ object SpiderJarEngine {
     ): String {
         val file = File(jarPath)
         return "$jarPath|${file.length()}|${file.lastModified()}|$api|$ext|$siteKey"
-    }
-
-    private fun evictInstance(call: MethodCall) {
-        try {
-            val args = (call.arguments as? Map<*, *>) ?: return
-            val key = instanceKey(
-                args["jarPath"]?.toString() ?: "",
-                args["api"]?.toString() ?: "",
-                args["ext"]?.toString() ?: "",
-                args["siteKey"]?.toString() ?: ""
-            )
-            instanceRemove(key)
-        } catch (_: Throwable) {
-            // Eviction is best effort.
-        }
     }
 
     /**
@@ -1446,6 +1441,14 @@ object SpiderJarEngine {
      * reports a misleading "class not found". */
     private val initHookErrors = ConcurrentHashMap<String, String>()
 
+    /** v0.28.18 Init-once registry (MisaTV initializedShells,
+     * mirrors SpiderNativeFix.INIT_DONE): jar identity
+     * (path|length|mtime) whose Init already succeeded in this
+     * process; a rebuilt loader must not re-run Guard Init.
+     * Failed Init is not registered and may retry. */
+    private val initializedJars =
+        Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
     /**
      * Extract native .so libraries bundled in the jar (Guard-native
      * jars ship their decryptor this way) so DexClassLoader gets
@@ -1709,6 +1712,10 @@ object SpiderJarEngine {
         // credential-change re-Init skips a busy loader instead of
         // running under a running homeContent (instances were
         // already evicted; next creation re-reads prefs).
+        if (!reinit && initializedJars.contains(loaderKey)) {
+            Log.i(TAG, "spider Init skipped (already initialised): $loaderKey")
+            return
+        }
         val waitMs = if (reinit) 2_000L else 30_000L
         var initLocked = false
         var loaderLocked = false
@@ -1725,7 +1732,9 @@ object SpiderJarEngine {
                 Log.w(TAG, "spider Init skipped (busy): $loaderKey")
                 return
             }
-            runJarInitHookLocked(loader, loaderKey)
+            if (runJarInitHookLocked(loader, loaderKey)) {
+                initializedJars.add(loaderKey)
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } finally {
@@ -1734,7 +1743,11 @@ object SpiderJarEngine {
         }
     }
 
-    private fun runJarInitHookLocked(loader: ClassLoader, loaderKey: String) {
+    /** True when Init ran or no Init hook exists; false on failure. */
+    private fun runJarInitHookLocked(
+        loader: ClassLoader,
+        loaderKey: String
+    ): Boolean {
         try {
             val initClass = loader.loadClass("com.github.catvod.spider.Init")
             // Wex Guard shells declare Init.init(Application)
@@ -1754,7 +1767,7 @@ object SpiderJarEngine {
                         else -> 3
                     }
                 }
-                .firstOrNull { it.parameterCount <= 1 } ?: return
+                .firstOrNull { it.parameterCount <= 1 } ?: return true
             method.isAccessible = true
             // Guard Init decrypts its payload and builds an inner
             // class loader; it (and the code it spawns) expects
@@ -1776,8 +1789,10 @@ object SpiderJarEngine {
                     method.invoke(null)
                 }
             }
+            return true
         } catch (_: ClassNotFoundException) {
             // Most jars have no Init hook.
+            return true
         } catch (t: Throwable) {
             val cause =
                 (t as? InvocationTargetException)?.targetException ?: t
@@ -1790,6 +1805,7 @@ object SpiderJarEngine {
                     "shell=${shellOf(loader).family}: " +
                     readable(cause)
             )
+            return false
         }
     }
 
