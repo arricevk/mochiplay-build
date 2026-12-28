@@ -8,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models.dart';
 import '../settings.dart' show ScreeningSpeed;
 import 'maccms.dart';
+import 'pan_config_sync.dart';
+import 'pan_share.dart';
 
 /// Site health (v0.15, content-level upgrade): background probing
 /// for VOD sites so the picker surfaces sites that actually play.
@@ -92,6 +94,18 @@ extension SiteCheckStageLabel on SiteCheckStage {
 /// picker rows); deep = full sampled chain to a probed stream
 /// (screening default and 深度验证 in the picker).
 enum SiteCheckDepth { quick, deep }
+
+/// Sites whose checks execute third-party code (spider jar /
+/// drpy JS). Screening serialises those executions behind the
+/// code-exec guard (cap 1 per engine), so they must not be
+/// launched at HTTP-site concurrency with HTTP-site timeouts:
+/// v0.28.2 quick screening fired 12 jar sites at once, 11 sat
+/// in the guard queue past the 5s first-request cap, and a
+/// 99-site all-jar source landed 能播0/有资源0/待测99
+/// （超时42+其他55=排队/正忙） while the same sites played
+/// fine manually. Code sites get their own lane + budgets.
+bool isCodeExecSite(VodSite site) =>
+    site.kind == SiteKind.jar || site.kind == SiteKind.drpy;
 
 class SiteHealth {
   const SiteHealth({
@@ -297,6 +311,7 @@ enum ScreeningFailureCategory {
   unsupported,
   noResource,
   dns,
+  busy,
   other,
 }
 
@@ -312,6 +327,7 @@ extension ScreeningFailureCategoryLabel on ScreeningFailureCategory {
     ScreeningFailureCategory.unsupported => '格式不支持',
     ScreeningFailureCategory.noResource => '无资源',
     ScreeningFailureCategory.dns => 'DNS',
+    ScreeningFailureCategory.busy => '排队未测',
     ScreeningFailureCategory.other => '其他',
   };
 }
@@ -337,6 +353,9 @@ bool isScreeningFailure(SiteHealth health) {
 /// that also says 无资源 is a 403; a DNS error is never 无资源.
 ScreeningFailureCategory classifyScreeningFailure(SiteHealth health) {
   final reason = (health.reason ?? '').toLowerCase();
+  if (reason.contains('正忙') || reason.contains('排队')) {
+    return ScreeningFailureCategory.busy;
+  }
   if (reason.contains('超时') ||
       reason.contains('timeout') ||
       reason.contains('timed out')) {
@@ -998,10 +1017,23 @@ class SiteContentValidator {
       checkedAt: _now(),
     );
 
+    // Code-exec sites: first call pays jar download + Init +
+    // homeContent network; HTTP budgets (5s first / 12s total)
+    // misjudge them wholesale. Give them real budgets.
+    final codeSite = isCodeExecSite(site);
+    final siteTotal = codeSite && totalTimeout < const Duration(seconds: 45)
+        ? const Duration(seconds: 45)
+        : totalTimeout;
+    final siteStage = codeSite && stageTimeout < const Duration(seconds: 20)
+        ? const Duration(seconds: 20)
+        : stageTimeout;
+    final siteFirst = codeSite
+        ? const Duration(seconds: 25)
+        : effectiveFirstTimeout;
     Future<T> capped<T>(Future<T> future, Duration cap) {
-      final remaining = totalTimeout - watch.elapsed;
+      final remaining = siteTotal - watch.elapsed;
       if (remaining <= Duration.zero) {
-        throw TimeoutException('单站验证超时（${totalTimeout.inSeconds}s）');
+        throw TimeoutException('单站验证超时（${siteTotal.inSeconds}s）');
       }
       return future.timeout(remaining < cap ? remaining : cap);
     }
@@ -1015,10 +1047,10 @@ class SiteContentValidator {
       Duration? firstCap,
     }) async {
       try {
-        return await capped(run(), firstCap ?? stageTimeout);
+        return await capped(run(), firstCap ?? siteStage);
       } catch (e) {
         if (!isTransientHealthError(e)) rethrow;
-        return capped(run(), stageTimeout);
+        return capped(run(), siteStage);
       }
     }
 
@@ -1042,7 +1074,7 @@ class SiteContentValidator {
     try {
       entries = (await withRetry(
         () => client.list(page: 1),
-        firstCap: effectiveFirstTimeout,
+        firstCap: siteFirst,
       )).items;
     } catch (e) {
       listError = e;
@@ -1116,6 +1148,41 @@ class SiteContentValidator {
     }
 
     if (depth == SiteCheckDepth.quick) {
+      // v0.28.5: quick used to stop at the list, so 能播 was
+      // structurally 0 in quick mode however playable the sites
+      // were （有资源47/能播0 screenshot). Sample one detail: a
+      // detail with episodes whose line is a pan share (host
+      // resolve handles it with the synced login) or a direct
+      // stream counts as 能播； other episode lines stay 有资源
+      // until deep resolve. Detail failure keeps the old
+      // hasContent verdict — quick must not 误杀.
+      for (final entry in _spreadSamples(entries, 2)) {
+        try {
+          final full = entry.episodes.isNotEmpty
+              ? entry
+              : await capped(client.detail(entry), siteStage);
+          final eps = full.episodes
+              .where((e) => e.url.trim().isNotEmpty)
+              .toList();
+          if (eps.isEmpty) continue;
+          final playableLine = eps.any(
+            (e) =>
+                PanShare.fromEpisode(e) != null ||
+                !e.needsResolve ||
+                e.url.contains('.m3u8') ||
+                e.url.contains('.mp4'),
+          );
+          return verdict(
+            playableLine
+                ? SiteHealthLevel.playable
+                : SiteHealthLevel.hasContent,
+            stage: SiteCheckStage.detail,
+            reason: playableLine ? null : '详情有选集，未验播（深度梳理验播）',
+          );
+        } catch (_) {
+          // Next sample / fall through to hasContent.
+        }
+      }
       return verdict(SiteHealthLevel.hasContent, stage: SiteCheckStage.list);
     }
 
@@ -1262,6 +1329,15 @@ class SiteContentValidator {
         // definitive evidence — or the resolver explicitly
         // reporting no address — removes the site.
         final msg = e.toString();
+        if (PanConfigSync.isPanAuthError(msg)) {
+          // Pan line exists; only the drive login/sync is missing.
+          // Never a removal, and not evidence against the site.
+          return verdict(
+            SiteHealthLevel.hasContent,
+            stage: SiteCheckStage.resolve,
+            reason: '网盘线路需登录对应网盘（凭据自动同步后可播）',
+          );
+        }
         if (kind == HealthErrorKind.inconclusive &&
             !msg.contains('没有可播放') &&
             !msg.contains('未得到播放地址') &&
@@ -1331,6 +1407,13 @@ class SiteContentValidator {
           reason: result.reason ?? '播放地址探活未判定',
         );
       }
+    }
+    // v0.28.5: a resolved direct address is playable evidence by
+    // itself — pan CDN links often refuse Range probes (403)
+    // while mpv plays them with the same headers. Only a
+    // definitive dead probe overrides it.
+    if (inconclusive != null && dead == null) {
+      return verdict(SiteHealthLevel.playable, stage: SiteCheckStage.probe);
     }
     return inconclusive ?? dead!;
   }
@@ -1660,9 +1743,15 @@ class SiteHealthService extends ChangeNotifier {
     // v0.18: an explicit per-site cap (settings
     // screeningTimeoutSeconds, clamped by the caller) wins over
     // the constructor defaults for both depths.
-    final cap =
+    var cap =
         timeoutOverride ??
         (depth == SiteCheckDepth.deep ? (deepTimeout ?? timeout) : timeout);
+    if (isCodeExecSite(site)) {
+      final floor = depth == SiteCheckDepth.deep
+          ? const Duration(seconds: 60)
+          : const Duration(seconds: 30);
+      if (cap < floor) cap = floor;
+    }
     SiteHealth result;
     var attempt = 0;
     while (true) {
@@ -1715,9 +1804,13 @@ class SiteHealthService extends ChangeNotifier {
     // forever: at 200 samples both counters halve.
     var okc = previous.successCount;
     var fc = previous.failCount;
+    final busyReason = result.reason ?? '';
     if (result.effectiveLevel == SiteHealthLevel.playable ||
         result.effectiveLevel == SiteHealthLevel.hasContent) {
       okc++;
+    } else if (busyReason.contains('正忙') || busyReason.contains('排队')) {
+      // Never actually executed (guard queue): not evidence
+      // about the site, must not drag its success rate down.
     } else {
       fc++;
     }
@@ -2026,6 +2119,34 @@ class SiteHealthService extends ChangeNotifier {
     bool deep = false,
   }) async {
     if (queue.isEmpty) return;
+    // Lane split (v0.28.3): code-exec sites run in a narrow
+    // lane matching the guard cap (jar 1 + drpy 1); HTTP sites
+    // keep full plan concurrency. Launching 12 jar sites into
+    // a serial guard just manufactures queue timeouts.
+    final codeQueue = queue.where(isCodeExecSite).toList();
+    if (codeQueue.isNotEmpty && codeQueue.length < queue.length) {
+      final httpQueue = queue.where((s) => !isCodeExecSite(s)).toList();
+      await Future.wait([
+        _runWorkers(
+          httpQueue,
+          workers: workers,
+          task: task,
+          isCancelled: isCancelled,
+          playbackActive: playbackActive,
+          deep: deep,
+        ),
+        _runWorkers(
+          codeQueue,
+          workers: 2,
+          task: task,
+          isCancelled: isCancelled,
+          playbackActive: playbackActive,
+          deep: deep,
+        ),
+      ]);
+      return;
+    }
+    final effectiveWorkers = codeQueue.isNotEmpty && workers > 2 ? 2 : workers;
     var next = 0;
     var running = 0;
     Future<void> worker() async {
@@ -2036,7 +2157,7 @@ class SiteHealthService extends ChangeNotifier {
         // the rest wait (polling, so they resume promptly when
         // playback stops and still honour cancellation).
         final cap = screeningWorkerCap(
-          workers: workers,
+          workers: effectiveWorkers,
           playbackActive: playbackActive?.call() ?? false,
           deep: deep,
         );
@@ -2053,7 +2174,7 @@ class SiteHealthService extends ChangeNotifier {
       }
     }
 
-    final count = workers.clamp(1, queue.length);
+    final count = effectiveWorkers.clamp(1, queue.length);
     await Future.wait([for (var i = 0; i < count; i++) worker()]);
   }
 
@@ -2240,7 +2361,9 @@ class SiteHealthService extends ChangeNotifier {
                 ? SiteHealthLevel.playable
                 : SiteHealthLevel.hasContent),
         stage: stage,
-        depth: keepPlayable ? SiteCheckDepth.deep : previous.depth,
+        depth: (keepPlayable || level == SiteHealthLevel.playable)
+            ? SiteCheckDepth.deep
+            : previous.depth,
         latencyMs: latencyMs ?? previous.latencyMs,
         checkedAt: _now(),
         successCount: previous.successCount + 1,
@@ -2266,6 +2389,19 @@ class SiteHealthService extends ChangeNotifier {
     }
     _changed();
     _schedulePersist();
+  }
+
+  /// Real playback reached first frame: strongest evidence a
+  /// site plays. Screening must not contradict it — record
+  /// playable so later 梳理 skips/reuses it instead of
+  /// re-judging a proven site as 待测 from a queue timeout.
+  void recordPlaybackSuccess(VodSite site) {
+    recordResult(
+      site,
+      ok: true,
+      level: SiteHealthLevel.playable,
+      stage: SiteCheckStage.probe,
+    );
   }
 
   void _changed({bool force = false}) {

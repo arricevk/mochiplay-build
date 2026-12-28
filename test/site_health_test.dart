@@ -559,7 +559,7 @@ void main() {
       expect(probes, 1); // explicit 404 is definitive, never retried
     });
 
-    test('probe inconclusive/timeout: hasContent, not removed', () async {
+    test('probe inconclusive/timeout: resolved address counts playable (v0.28.5)', () async {
       final client = FakeSiteClient(
         items: [
           entry('1', episodes: [direct]),
@@ -569,12 +569,14 @@ void main() {
         client,
         probe: (_, _) async => const StreamProbeResult.inconclusive('HTTP 403'),
       ).validate(site('s1', 'S'));
-      expect(walled.effectiveLevel, SiteHealthLevel.hasContent);
+      // Pan CDNs refuse Range probes while mpv plays the same
+      // link; a resolved direct address is playable evidence.
+      expect(walled.effectiveLevel, SiteHealthLevel.playable);
       final timedOut = await validator(
         client,
         probe: (_, _) async => throw TimeoutException('slow'),
       ).validate(site('s1', 'S'));
-      expect(timedOut.effectiveLevel, SiteHealthLevel.hasContent);
+      expect(timedOut.effectiveLevel, SiteHealthLevel.playable);
       expect(timedOut.stage, SiteCheckStage.probe);
     });
 
@@ -631,7 +633,7 @@ void main() {
       expect(result.effectiveLevel, SiteHealthLevel.playable);
     });
 
-    test('quick depth stops at hasContent, never probes stream', () async {
+    test('quick depth samples detail, direct line counts playable, never probes (v0.28.5)', () async {
       var probes = 0;
       final client = FakeSiteClient(
         items: [
@@ -645,7 +647,7 @@ void main() {
           return const StreamProbeResult.alive();
         },
       ).validate(site('s1', 'S'), depth: SiteCheckDepth.quick);
-      expect(result.effectiveLevel, SiteHealthLevel.hasContent);
+      expect(result.effectiveLevel, SiteHealthLevel.playable);
       expect(probes, 0);
     });
 

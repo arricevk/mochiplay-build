@@ -155,11 +155,24 @@ object SpiderJson {
 object Proxy {
 
     @JvmStatic
-    fun getUrl(): String =
-        SpiderHostState.proxyStarter?.invoke()
-            ?: SpiderHostState.proxyBaseUrl.ifEmpty {
-                "http://127.0.0.1:9978/proxy"
-            }
+    fun getUrl(): String {
+        // A starter that returns "" (bind failure, or the repack
+        // bridge failing) must not hand spiders an empty base URL:
+        // pan spiders build their whole config/proxy chain from
+        // this and silently return no play address when it is "".
+        val started = try {
+            SpiderHostState.proxyStarter?.invoke()
+        } catch (_: Throwable) {
+            null
+        }
+        if (!started.isNullOrEmpty()) return started
+        return SpiderHostState.proxyBaseUrl.ifEmpty {
+            "http://127.0.0.1:9978/proxy"
+        }
+    }
+
+    @JvmStatic
+    fun getUrl(local: Boolean): String = getUrl()
 
     @JvmStatic
     fun url(): String = getUrl()
@@ -178,9 +191,16 @@ object Prefers {
 
     private val memory = ConcurrentHashMap<String, Any?>()
 
+    // catvod generic Prefers reads `<package>_preferences`
+    // (v0.28.7); pan credential sync writes that file plus
+    // NewWexFnw_preferences (Wex Guard) and fallbacks, so synced
+    // keys are visible whichever file a spider opens.
     private fun prefs(): SharedPreferences? =
-        SpiderHostState.context
-            ?.getSharedPreferences("spider_jar_prefers", Context.MODE_PRIVATE)
+        SpiderHostState.context?.let { ctx ->
+            ctx.getSharedPreferences(
+                ctx.packageName + "_preferences", Context.MODE_PRIVATE
+            )
+        }
 
     @JvmStatic
     fun getString(key: String): String = getString(key, "")
@@ -244,7 +264,16 @@ object Path {
             ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
 
     @JvmStatic
-    fun root(): File = File(base(), "spider").apply { mkdirs() }
+    fun root(): File = File(base(), "spider").apply {
+        mkdirs()
+        // Go-service binaries spiders download here need the
+        // directory traversable; exec itself may still be blocked
+        // by W^X on targetSdk 29+, which surfaces as a spider
+        // error rather than a crash.
+        setReadable(true, false)
+        setWritable(true, false)
+        setExecutable(true, false)
+    }
 
     @JvmStatic
     fun cache(): File =

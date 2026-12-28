@@ -459,13 +459,14 @@ class PanShare {
     );
   }
 
-  /// Playback entry point for a pan line. Never fabricates a stream:
-  /// without a logged-in account for the drive it returns
-  /// [PanResolveStatus.needLogin]; with one it currently returns
-  /// [PanResolveStatus.needTransfer], because cloud_drives.dart has
-  /// no share-transfer API yet (only own-drive list/streamUrl).
-  /// When a drive gains a transfer implementation, return
-  /// [PanResolveStatus.ready] with the direct URL + headers here.
+  /// Playback entry point for a pan line. Without a logged-in
+  /// account for the drive it returns [PanResolveStatus.needLogin];
+  /// with one it runs the driver's share resolution (share token
+  /// -> list -> direct/transfer -> direct stream), the host-side
+  /// equivalent of catvod pan spiders' playerContent. Failures
+  /// surface the driver's readable reason instead of a generic
+  /// "not wired yet" (the v0.20 skeleton that blocked every pan
+  /// line on every drive).
   static Future<PanResolveResult> resolve(
     PanShareInfo info, {
     required List<CloudAccount> accounts,
@@ -473,7 +474,10 @@ class PanShare {
     final label = info.driveLabel;
     CloudAccount? account;
     for (final a in accounts) {
-      if (a.kind.name == info.driveId && a.credential.trim().isNotEmpty) {
+      // 123 web login keeps its token in extra['token'].
+      if (a.kind.name == info.driveId &&
+          (a.credential.trim().isNotEmpty ||
+              (a.extra['token']?.trim().isNotEmpty ?? false))) {
         account = a;
         break;
       }
@@ -484,17 +488,41 @@ class PanShare {
         status: PanResolveStatus.needLogin,
         info: info,
         message:
-            '这是$label线路，需要先登录$label，'
-            '登录后把分享转存到自己的网盘再播放$codeNote',
+            '这是$label线路，需要先登录$label后才能解析播放$codeNote：'
+            '请到网盘页登录$label后重试（登录一次即可，凭据会自动同步给站点）',
       );
     }
-    return PanResolveResult(
-      status: PanResolveStatus.needTransfer,
-      info: info,
-      message:
-          '已登录$label，但分享转存取直链尚未接通：'
-          '请先打开分享链接转存到自己的$label，再到网盘页播放$codeNote',
-    );
+    if (info.shareId.isEmpty) {
+      return PanResolveResult(
+        status: PanResolveStatus.failed,
+        info: info,
+        message:
+            '$label分享链接缺少分享 ID，宿主无法直接解析$codeNote：'
+            '这类剧集 id 不透明的线路应由站点 spider 自行解析，'
+            '请确认已在网盘页登录$label后重试，或换一条线路',
+      );
+    }
+    try {
+      final stream = await CloudDriver.of(account)
+          .resolveShare(info.shareId, info.code);
+      return PanResolveResult(
+        status: PanResolveStatus.ready,
+        info: info,
+        message: '$label解析成功',
+        url: stream.url,
+        headers: stream.headers,
+      );
+    } catch (e) {
+      final reason = e.toString().replaceFirst('Exception: ', '');
+      return PanResolveResult(
+        status: PanResolveStatus.failed,
+        info: info,
+        message: reason.contains('尚未接通')
+            ? '已登录$label，但该网盘分享解析尚未接通：'
+                  '请先打开分享链接转存到自己的$label，再到网盘页播放$codeNote'
+            : reason,
+      );
+    }
   }
 
   /// [resolve] for an episode; non-pan episodes are unsupported.

@@ -38,6 +38,29 @@ class HeaderUtils {
     }
   }
 
+  /// Headers safe to hand to mpv / the local proxy (v0.28.6):
+  /// pan direct links now actually reach the player, and spider /
+  /// parse-interface header blobs can carry CR/LF or other control
+  /// characters (multi-line Cookie blobs) that media_kit joins
+  /// into mpv's http-header-fields — a native-crash / header-
+  /// injection shape. Strip control chars, drop invalid names,
+  /// cap value length; normal UA/Referer/Cookie pass through.
+  static Map<String, String> sanitizeForPlayback(
+    Map<String, String> headers,
+  ) {
+    final out = <String, String>{};
+    final nameRe = RegExp(r"^[!#\$%&'*+\-.^_`|~0-9A-Za-z]+$");
+    headers.forEach((k, v) {
+      final name = canonicalName(k);
+      if (!nameRe.hasMatch(name)) return;
+      var value = v.replaceAll(RegExp(r'[\x00-\x1F\x7F]'), ' ').trim();
+      if (value.isEmpty) return;
+      if (value.length > 4096) value = value.substring(0, 4096);
+      out[name] = value;
+    });
+    return out;
+  }
+
   static Map<String, String> canonicalize(Map<String, String> headers) {
     final out = <String, String>{};
     headers.forEach((k, v) {

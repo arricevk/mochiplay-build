@@ -282,6 +282,15 @@ abstract class CloudDriver {
   Future<List<CloudFile>> search(String keyword);
   Future<CloudStream> streamUrl(CloudFile file);
 
+  /// Resolve a share link to a playable direct stream using the
+  /// logged-in account (share token -> list -> transfer/save ->
+  /// download URL), the host-side equivalent of what catvod pan
+  /// spiders do inside playerContent. Drivers without a wired
+  /// share flow throw a readable unsupported error.
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    throw Exception('${account.kind.label}分享解析尚未接通');
+  }
+
   String get rootId => 'root';
 
   Future<http.Response> req(
@@ -313,28 +322,29 @@ abstract class CloudDriver {
 
   Map<String, String> get cookieHeaders => {'Cookie': account.credential};
 
-  static CloudDriver of(CloudAccount account) => switch (account.kind) {
-    CloudKind.aliyun => AliyunDriver(account),
-    CloudKind.quark => QuarkDriver(account),
-    CloudKind.pan115 => Pan115Driver(account),
-    CloudKind.tianyi => TianyiDriver(account),
-    CloudKind.baidu => BaiduDriver(account),
-    CloudKind.pan123 => Pan123Driver(account),
-    CloudKind.mobile139 => Mobile139Driver(account),
-    CloudKind.xunlei => XunleiDriver(account),
-    CloudKind.uc => UcDriver(account),
-    CloudKind.bilibili => BilibiliDriver(account),
-    CloudKind.guangya => GuangyaDriver(account),
-    CloudKind.yihaopan ||
-    CloudKind.panlian ||
-    CloudKind.guazai ||
-    CloudKind.woniu4k => SpiderSlotDriver(account),
-  };
+  static CloudDriver of(CloudAccount account, [http.Client? client]) =>
+      switch (account.kind) {
+        CloudKind.aliyun => AliyunDriver(account, client),
+        CloudKind.quark => QuarkDriver(account, client),
+        CloudKind.pan115 => Pan115Driver(account, client),
+        CloudKind.tianyi => TianyiDriver(account, client),
+        CloudKind.baidu => BaiduDriver(account, client),
+        CloudKind.pan123 => Pan123Driver(account, client),
+        CloudKind.mobile139 => Mobile139Driver(account, client),
+        CloudKind.xunlei => XunleiDriver(account, client),
+        CloudKind.uc => UcDriver(account, client),
+        CloudKind.bilibili => BilibiliDriver(account, client),
+        CloudKind.guangya => GuangyaDriver(account, client),
+        CloudKind.yihaopan ||
+        CloudKind.panlian ||
+        CloudKind.guazai ||
+        CloudKind.woniu4k => SpiderSlotDriver(account, client),
+      };
 }
 
 // ---------------------------------------------------------------- 阿里
 class AliyunDriver extends CloudDriver {
-  AliyunDriver(super.account);
+  AliyunDriver(super.account, [super.client]);
 
   String get _access => account.extra['accessToken'] ?? '';
   String get _driveId => account.extra['driveId'] ?? '';
@@ -462,11 +472,112 @@ class AliyunDriver extends CloudDriver {
       'Referer': 'https://www.aliyundrive.com/',
     });
   }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    await _ensure();
+    // Share token (anonymous endpoint, code may be empty).
+    final tr = await req(
+      'POST',
+      Uri.parse('https://api.aliyundrive.com/v2/share_link/get_share_token'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'share_id': shareId, 'share_pwd': code}),
+    );
+    final tj = jsonOf(tr, '阿里云盘分享解析');
+    final shareToken = tj['share_token']?.toString() ?? '';
+    if (shareToken.isEmpty) {
+      throw Exception(
+        '阿里云盘分享解析失败：${tj['message'] ?? '分享不存在或提取码错误'}',
+      );
+    }
+    // Walk the share (bounded) for the largest video file.
+    CloudFile? best;
+    final queue = <String>['root'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final parent = queue.removeAt(0);
+      visited++;
+      final r = await req(
+        'POST',
+        Uri.parse('https://api.aliyundrive.com/adrive/v3/file/list_by_share'),
+        headers: {..._auth, 'x-share-token': shareToken},
+        body: jsonEncode({
+          'share_id': shareId,
+          'parent_file_id': parent,
+          'limit': 100,
+          'order_by': 'name',
+          'order_direction': 'ASC',
+        }),
+      );
+      final j = jsonOf(r, '阿里云盘分享解析');
+      for (final e in (j['items'] as List? ?? const [])) {
+        if (e is! Map) continue;
+        final f = CloudFile(
+          id: e['file_id'].toString(),
+          name: e['name'].toString(),
+          isDirectory: e['type'] == 'folder',
+          size: (e['size'] as num?)?.toInt() ?? 0,
+        );
+        if (f.isDirectory) {
+          queue.add(f.id);
+        } else if (f.isVideo && (best == null || f.size > best.size)) {
+          best = f;
+        }
+      }
+    }
+    if (best == null) throw Exception('阿里云盘分享里没有可播放的视频文件');
+    // Direct share download first (no transfer needed).
+    try {
+      final dr = await req(
+        'POST',
+        Uri.parse(
+          'https://api.aliyundrive.com/v2/file/get_share_link_download_url',
+        ),
+        headers: {..._auth, 'x-share-token': shareToken},
+        body: jsonEncode({
+          'file_id': best.id,
+          'share_id': shareId,
+          'expire_sec': 600,
+        }),
+      );
+      final dj = jsonOf(dr, '阿里云盘分享解析');
+      final durl = dj['download_url']?.toString() ?? '';
+      if (durl.isNotEmpty) {
+        return CloudStream(durl, {
+          'User-Agent': _ua,
+          'Referer': 'https://www.aliyundrive.com/',
+        });
+      }
+    } catch (_) {
+      // fall through to transfer
+    }
+    // Transfer into own drive, then take the direct link.
+    final cr = await req(
+      'POST',
+      Uri.parse('https://api.aliyundrive.com/adrive/v2/file/copy'),
+      headers: _auth,
+      body: jsonEncode({
+        'file_id': best.id,
+        'share_id': shareId,
+        'auto_rename': true,
+        'to_drive_id': _driveId,
+        'to_parent_file_id': 'root',
+      }),
+    );
+    final cj = jsonOf(cr, '阿里云盘转存');
+    final savedId = cj['file_id']?.toString() ?? '';
+    if (savedId.isEmpty) {
+      throw Exception('阿里云盘转存失败：${cj['message'] ?? '未知错误'}');
+    }
+    return streamUrl(
+      CloudFile(id: savedId, name: best.name, isDirectory: false),
+    );
+  }
 }
 
 // ---------------------------------------------------------------- 夸克
 class QuarkDriver extends CloudDriver {
-  QuarkDriver(super.account);
+  QuarkDriver(super.account, [super.client]);
 
   static const _base = 'https://drive-pc.quark.cn/1/clouddrive';
   static const _q = 'pr=ucpro&fr=pc';
@@ -551,11 +662,134 @@ class QuarkDriver extends CloudDriver {
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
     return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
   }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    // Share token.
+    final tr = await req(
+      'POST',
+      Uri.parse('$_base/share/sharepage/token?$_q'),
+      headers: {...cookieHeaders, 'Content-Type': 'application/json'},
+      body: jsonEncode({'pwd_id': shareId, 'passcode': code}),
+    );
+    final tj = jsonOf(tr, '夸克分享解析');
+    final stoken = (tj['data'] as Map?)?['stoken']?.toString() ?? '';
+    if (stoken.isEmpty) {
+      throw Exception('夸克分享解析失败：${tj['message'] ?? '分享不存在或提取码错误'}');
+    }
+    // Walk the share (bounded) for the largest video + its token.
+    ({CloudFile file, String token, String parent})? best;
+    final queue = <String>['0'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final parent = queue.removeAt(0);
+      visited++;
+      final r = await req(
+        'GET',
+        Uri.parse(
+          '$_base/share/sharepage/detail?$_q&pwd_id=$shareId'
+          '&stoken=${Uri.encodeQueryComponent(stoken)}'
+          '&pdir_fid=$parent&force=0&_page=1&_size=100'
+          '&_sort=file_type:asc,file_name:asc',
+        ),
+        headers: cookieHeaders,
+      );
+      final j = jsonOf(r, '夸克分享解析');
+      final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+      for (final e in list.whereType<Map>()) {
+        final f = _file(e);
+        if (f.isDirectory) {
+          queue.add(f.id);
+        } else if (f.isVideo &&
+            (best == null || f.size > best.file.size)) {
+          best = (
+            file: f,
+            token: e['share_fid_token']?.toString() ?? '',
+            parent: parent,
+          );
+        }
+      }
+    }
+    if (best == null) throw Exception('夸克分享里没有可播放的视频文件');
+    // Direct share download first (small files), transfer as fallback
+    // for the 23018 size limit.
+    try {
+      final dr = await req(
+        'POST',
+        Uri.parse('$_base/file/download?$_q&entry=ft'),
+        headers: {...cookieHeaders, 'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'fids': [best.file.id],
+          'fids_token': [best.token],
+          'pwd_id': shareId,
+          'stoken': stoken,
+        }),
+      );
+      final dj = jsonOf(dr, '夸克分享解析');
+      final data = dj['data'] as List? ?? const [];
+      final durl = data.isNotEmpty && data.first is Map
+          ? (data.first as Map)['download_url']?.toString() ?? ''
+          : '';
+      if (durl.isNotEmpty) {
+        return CloudStream(durl, {
+          'User-Agent': _ua,
+          'Cookie': account.credential,
+          'Referer': 'https://pan.quark.cn/',
+        });
+      }
+    } catch (_) {
+      // fall through to transfer
+    }
+    // Save (transfer) into own drive root.
+    final sr = await req(
+      'POST',
+      Uri.parse('$_base/share/sharepage/save?$_q'),
+      headers: {...cookieHeaders, 'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'fid_list': [best.file.id],
+        'fid_token_list': [best.token],
+        'to_pdir_fid': '0',
+        'pwd_id': shareId,
+        'stoken': stoken,
+        'pdir_fid': best.parent,
+        'scene': 'link',
+      }),
+    );
+    final sj = jsonOf(sr, '夸克转存');
+    final taskId = (sj['data'] as Map?)?['task_id']?.toString() ?? '';
+    if (taskId.isEmpty) {
+      throw Exception('夸克转存失败：${sj['message'] ?? '未知错误'}');
+    }
+    // Poll the save task for the saved fid.
+    String savedId = '';
+    for (var i = 0; i < 15 && savedId.isEmpty; i++) {
+      final r = await req(
+        'GET',
+        Uri.parse('$_base/task?$_q&task_id=$taskId&retry_index=$i'),
+        headers: cookieHeaders,
+      );
+      final j = jsonOf(r, '夸克转存');
+      final data = j['data'] as Map? ?? const {};
+      final saveAs = data['save_as'] as Map? ?? const {};
+      final fids = saveAs['save_as_top_fids'] as List? ?? const [];
+      if (fids.isNotEmpty) savedId = fids.first.toString();
+      if (savedId.isEmpty && data['status'] == 3) {
+        throw Exception('夸克转存失败：${j['message'] ?? '任务失败'}');
+      }
+      if (savedId.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      }
+    }
+    if (savedId.isEmpty) throw Exception('夸克转存超时，请稍后到网盘页查看');
+    return streamUrl(
+      CloudFile(id: savedId, name: best.file.name, isDirectory: false),
+    );
+  }
 }
 
 // ---------------------------------------------------------------- 115
 class Pan115Driver extends CloudDriver {
-  Pan115Driver(super.account);
+  Pan115Driver(super.account, [super.client]);
 
   @override
   String get rootId => '0';
@@ -645,11 +879,84 @@ class Pan115Driver extends CloudDriver {
     if (vurl.isEmpty) throw Exception('获取播放地址失败，115 可能要求验证');
     return CloudStream(vurl, {'User-Agent': _ua, 'Cookie': account.credential});
   }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    // Anonymous snap listing; folders recurse by cid.
+    CloudFile? best;
+    final queue = <String>['0'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final cid = queue.removeAt(0);
+      visited++;
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://webapi.115.com/share/snap?share_code=$shareId'
+          '&receive_code=${Uri.encodeQueryComponent(code)}'
+          '&cid=$cid&offset=0&limit=100',
+        ),
+        headers: cookieHeaders,
+      );
+      final j = jsonOf(r, '115 分享解析');
+      final data = j['data'] as Map? ?? const {};
+      final list = data['list'] as List? ?? const [];
+      for (final e in list.whereType<Map>()) {
+        final isDir = e['fid'] == null && e['cid'] != null;
+        final f = CloudFile(
+          id: (e['fid'] ?? e['cid'] ?? '').toString(),
+          name: (e['n'] ?? e['file_name'] ?? '').toString(),
+          isDirectory: isDir,
+          size: int.tryParse(e['s']?.toString() ?? '') ?? 0,
+          pickCode: (e['pc'] ?? e['pick_code'] ?? '').toString(),
+        );
+        if (f.isDirectory) {
+          queue.add(f.id);
+        } else if (f.isVideo && (best == null || f.size > best.size)) {
+          best = f;
+        }
+      }
+    }
+    if (best == null) {
+      throw Exception('115 分享里没有可播放的视频文件（或提取码错误）');
+    }
+    // Shared pickcode sometimes downloads directly with login cookie.
+    if (best.pickCode.isNotEmpty) {
+      try {
+        return await streamUrl(best);
+      } catch (_) {
+        // fall through to transfer
+      }
+    }
+    // Transfer (receive) into own drive root, then find it by name.
+    final rr = await req(
+      'POST',
+      Uri.parse('https://webapi.115.com/share/receive'),
+      headers: {
+        ...cookieHeaders,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body:
+          'share_code=$shareId&receive_code=${Uri.encodeQueryComponent(code)}'
+          '&file_id=${best.id}&cid=0',
+    );
+    final rj = jsonOf(rr, '115 转存');
+    if (rj['state'] != true) {
+      throw Exception('115 转存失败：${rj['error'] ?? rj['message'] ?? '未知错误'}');
+    }
+    final found = await search(best.name);
+    for (final f in found) {
+      if (!f.isDirectory && f.name == best.name && f.pickCode.isNotEmpty) {
+        return streamUrl(f);
+      }
+    }
+    throw Exception('115 已转存但未找到文件，请到网盘页播放');
+  }
 }
 
 // ---------------------------------------------------------------- 天翼
 class TianyiDriver extends CloudDriver {
-  TianyiDriver(super.account);
+  TianyiDriver(super.account, [super.client]);
 
   @override
   String get rootId => '-11';
@@ -740,7 +1047,7 @@ class TianyiDriver extends CloudDriver {
 
 // ---------------------------------------------------------------- 百度
 class BaiduDriver extends CloudDriver {
-  BaiduDriver(super.account);
+  BaiduDriver(super.account, [super.client]);
 
   @override
   String get rootId => '/';
@@ -809,11 +1116,124 @@ class BaiduDriver extends CloudDriver {
       'Cookie': account.credential,
     });
   }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    // surl in /s/1xxxx form; verify wants it without the leading 1.
+    final surl = shareId.startsWith('1') ? shareId.substring(1) : shareId;
+    var cookie = account.credential;
+    String sekey = '';
+    if (code.isNotEmpty) {
+      final vr = await req(
+        'POST',
+        Uri.parse(
+          'https://pan.baidu.com/share/verify?surl=$surl'
+          '&channel=chunlei&web=1&app_id=250528',
+        ),
+        headers: {
+          ...cookieHeaders,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Referer': 'https://pan.baidu.com/s/$shareId',
+        },
+        body: 'pwd=${Uri.encodeQueryComponent(code)}',
+      );
+      final vj = jsonOf(vr, '百度分享解析');
+      if (vj['errno'] != 0) {
+        throw Exception(
+          vj['errno'] == -20
+              ? '百度分享解析被风控要求验证码，请先在网页完成验证后重试'
+              : '百度分享解析失败：提取码错误或分享已失效（errno ${vj['errno']}）',
+        );
+      }
+      sekey = vj['randsk']?.toString() ?? '';
+      final setCookie = vr.headers['set-cookie'] ?? '';
+      final bdclnd = RegExp(r'BDCLND=([^;]+)').firstMatch(setCookie)?.group(1);
+      if (bdclnd != null && bdclnd.isNotEmpty) {
+        sekey = Uri.decodeComponent(bdclnd);
+        cookie = '$cookie; BDCLND=$bdclnd';
+      }
+    }
+    final headers = {'Cookie': cookie, 'Referer': 'https://pan.baidu.com/'};
+    // List share root + subfolders (bounded), largest video wins.
+    CloudFile? best;
+    String shareNumericId = '';
+    String uk = '';
+    final queue = <String?>[null];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final dir = queue.removeAt(0);
+      visited++;
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://pan.baidu.com/share/list?shorturl=$shareId'
+          '&page=1&num=100&root=${dir == null ? 1 : 0}&web=1'
+          '&app_id=250528&channel=chunlei'
+          '${dir == null ? '' : '&dir=${Uri.encodeQueryComponent(dir)}'}',
+        ),
+        headers: headers,
+      );
+      final j = jsonOf(r, '百度分享解析');
+      if (j['errno'] != 0) {
+        throw Exception('百度分享解析失败（errno ${j['errno']}）');
+      }
+      shareNumericId = j['share_id']?.toString() ?? shareNumericId;
+      uk = j['uk']?.toString() ?? uk;
+      for (final e in (j['list'] as List? ?? const []).whereType<Map>()) {
+        final f = _file(e);
+        if (f.isDirectory) {
+          queue.add(f.path);
+        } else if (f.isVideo && (best == null || f.size > best.size)) {
+          best = f;
+        }
+      }
+    }
+    if (best == null) throw Exception('百度分享里没有可播放的视频文件');
+    // Transfer into own drive, then PCS direct link by path.
+    final br = await req(
+      'GET',
+      Uri.parse(
+        'https://pan.baidu.com/api/gettemplatevariable'
+        '?fields=["bdstoken"]',
+      ),
+      headers: headers,
+    );
+    final bj = jsonOf(br, '百度转存');
+    final bdstoken =
+        (bj['result'] as Map?)?['bdstoken']?.toString() ?? '';
+    final tr = await req(
+      'POST',
+      Uri.parse(
+        'https://pan.baidu.com/share/transfer?shareid=$shareNumericId'
+        '&from=$uk&bdstoken=$bdstoken&channel=chunlei&web=1&app_id=250528',
+      ),
+      headers: {
+        ...headers,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body:
+          'fsidlist=${Uri.encodeQueryComponent(jsonEncode([int.tryParse(best.id) ?? best.id]))}'
+          '&path=${Uri.encodeQueryComponent('/MochiPlayTemp')}'
+          '&sekey=${Uri.encodeQueryComponent(sekey)}',
+    );
+    final tj = jsonOf(tr, '百度转存');
+    if (tj['errno'] != 0 && tj['task_id'] == null) {
+      throw Exception('百度转存失败（errno ${tj['errno']}）');
+    }
+    return streamUrl(
+      CloudFile(
+        id: best.id,
+        name: best.name,
+        isDirectory: false,
+        path: '/MochiPlayTemp/${best.name}',
+      ),
+    );
+  }
 }
 
 // ---------------------------------------------------------------- 123
 class Pan123Driver extends CloudDriver {
-  Pan123Driver(super.account);
+  Pan123Driver(super.account, [super.client]);
 
   String get _token => account.extra['token'] ?? '';
 
@@ -923,11 +1343,84 @@ class Pan123Driver extends CloudDriver {
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
     return CloudStream(url, {'User-Agent': _ua});
   }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    await _ensure();
+    ({CloudFile file, String etag, String s3keyFlag})? best;
+    final queue = <String>['0'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final parent = queue.removeAt(0);
+      visited++;
+      final r = await req(
+        'GET',
+        Uri.parse(
+          'https://www.123pan.com/b/api/share/get?limit=100&next=1'
+          '&orderBy=share_id&orderDirection=desc&shareKey=$shareId'
+          '&ParentFileId=$parent&Page=1'
+          '${code.isEmpty ? '' : '&SharePwd=${Uri.encodeQueryComponent(code)}'}',
+        ),
+        headers: _h,
+      );
+      final j = jsonOf(r, '123 分享解析');
+      final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
+      for (final e in list.whereType<Map>()) {
+        final f = _file(e);
+        if (f.isDirectory) {
+          queue.add(f.id);
+        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+          best = (
+            file: f,
+            etag: e['Etag']?.toString() ?? '',
+            s3keyFlag: e['S3KeyFlag']?.toString() ?? '',
+          );
+        }
+      }
+    }
+    if (best == null) {
+      throw Exception('123 分享里没有可播放的视频文件（或提取码错误）');
+    }
+    final r = await req(
+      'POST',
+      Uri.parse('https://www.123pan.com/b/api/share/download/info'),
+      headers: _h,
+      body: jsonEncode({
+        'shareKey': shareId,
+        'SharePwd': code,
+        'etag': best.etag,
+        'fileId': int.tryParse(best.file.id) ?? best.file.id,
+        's3keyFlag': best.s3keyFlag,
+        'size': best.file.size,
+      }),
+    );
+    final j = jsonOf(r, '123 分享解析');
+    var url =
+        ((j['data'] as Map?)?['DownloadUrl'] ??
+                (j['data'] as Map?)?['DownloadURL'] ??
+                '')
+            .toString();
+    if (url.isEmpty) {
+      throw Exception('123 分享解析失败：${j['message'] ?? '未返回直链'}');
+    }
+    // params= carries the real URL base64-encoded on some hosts.
+    final params = Uri.tryParse(url)?.queryParameters['params'] ?? '';
+    if (params.isNotEmpty) {
+      try {
+        final decoded = utf8.decode(base64Decode(params));
+        if (decoded.startsWith('http')) url = decoded;
+      } catch (_) {}
+    }
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Referer': 'https://yun.123pan.com/',
+    });
+  }
 }
 
 // ---------------------------------------------------------------- 移动
 class Mobile139Driver extends CloudDriver {
-  Mobile139Driver(super.account);
+  Mobile139Driver(super.account, [super.client]);
 
   @override
   String get rootId => 'root';
@@ -1317,7 +1810,7 @@ String xunleiErrorMessage(Map<String, dynamic> j, int statusCode, String what) {
 }
 
 class XunleiDriver extends CloudDriver {
-  XunleiDriver(super.account);
+  XunleiDriver(super.account, [super.client]);
 
   static const _api = 'https://api-pan.xunlei.com/drive/v1';
   static const _filters =
@@ -1746,6 +2239,117 @@ class UcDriver extends CloudDriver {
     }
     // No Referer: UC's dl-c CDN rejects site referers on some links.
     return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+  }
+
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    final tj = await _call(
+      'POST',
+      '/share/sharepage/token?$_q',
+      'UC 分享解析',
+      body: jsonEncode({'pwd_id': shareId, 'passcode': code}),
+    );
+    final stoken = (tj['data'] as Map?)?['stoken']?.toString() ?? '';
+    if (stoken.isEmpty) {
+      throw Exception('UC 分享解析失败：${tj['message'] ?? '分享不存在或提取码错误'}');
+    }
+    ({CloudFile file, String token, String parent})? best;
+    final queue = <String>['0'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final parent = queue.removeAt(0);
+      visited++;
+      final j = await _call(
+        'GET',
+        '/share/sharepage/detail?$_q&pwd_id=$shareId'
+            '&stoken=${Uri.encodeQueryComponent(stoken)}'
+            '&pdir_fid=$parent&force=0&_page=1&_size=100'
+            '&_sort=file_type:asc,file_name:asc',
+        'UC 分享解析',
+      );
+      final list = (j['data'] as Map?)?['list'] as List? ?? const [];
+      for (final e in list.whereType<Map>()) {
+        final f = CloudFile(
+          id: e['fid'].toString(),
+          name: e['file_name'].toString(),
+          isDirectory: e['dir'] == true || e['file_type'] == 0,
+          size: (e['size'] as num?)?.toInt() ?? 0,
+        );
+        if (f.isDirectory) {
+          queue.add(f.id);
+        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+          best = (
+            file: f,
+            token: e['share_fid_token']?.toString() ?? '',
+            parent: parent,
+          );
+        }
+      }
+    }
+    if (best == null) throw Exception('UC 分享里没有可播放的视频文件');
+    // Direct share download first (small files), transfer as fallback.
+    try {
+      final j = await _call(
+        'POST',
+        '/file/download?$_q',
+        'UC 分享解析',
+        body: jsonEncode({
+          'fids': [best.file.id],
+          'fids_token': [best.token],
+          'pwd_id': shareId,
+          'stoken': stoken,
+        }),
+      );
+      final data = j['data'] as List? ?? const [];
+      final url = data.isNotEmpty && data.first is Map
+          ? _xlStr((data.first as Map)['download_url'])
+          : '';
+      if (url.isNotEmpty) {
+        return CloudStream(url, {
+          'User-Agent': _ua,
+          'Cookie': account.credential,
+        });
+      }
+    } catch (_) {
+      // fall through to transfer
+    }
+    final sj = await _call(
+      'POST',
+      '/share/sharepage/save?$_q',
+      'UC 转存',
+      body: jsonEncode({
+        'fid_list': [best.file.id],
+        'fid_token_list': [best.token],
+        'to_pdir_fid': '0',
+        'pwd_id': shareId,
+        'stoken': stoken,
+        'pdir_fid': best.parent,
+        'scene': 'link',
+      }),
+    );
+    final taskId = (sj['data'] as Map?)?['task_id']?.toString() ?? '';
+    if (taskId.isEmpty) {
+      throw Exception('UC 转存失败：${sj['message'] ?? '未知错误'}');
+    }
+    var savedId = '';
+    for (var i = 0; i < 15 && savedId.isEmpty; i++) {
+      final j = await _call(
+        'GET',
+        '/task?$_q&task_id=$taskId&retry_index=$i',
+        'UC 转存',
+      );
+      final data = j['data'] as Map? ?? const {};
+      final saveAs = data['save_as'] as Map? ?? const {};
+      final fids = saveAs['save_as_top_fids'] as List? ?? const [];
+      if (fids.isNotEmpty) savedId = fids.first.toString();
+      if (savedId.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+      }
+    }
+    if (savedId.isEmpty) throw Exception('UC 转存超时，请稍后到网盘页查看');
+    return streamUrl(
+      CloudFile(id: savedId, name: best.file.name, isDirectory: false),
+    );
   }
 }
 
@@ -2874,7 +3478,7 @@ String normalizeSlotCookie(String raw) {
 /// browsing/streaming throw honestly — the Cookie's only job is
 /// injection into matching spider-source requests.
 class SpiderSlotDriver extends CloudDriver {
-  SpiderSlotDriver(super.account);
+  SpiderSlotDriver(super.account, [super.client]);
 
   @override
   Future<CloudAccount> login() async {

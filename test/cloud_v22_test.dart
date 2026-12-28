@@ -608,7 +608,7 @@ void main() {
           CloudAccount(kind: CloudKind.uc, credential: '__puus=x'),
         ],
       );
-      expect(loggedIn.status, PanResolveStatus.needTransfer);
+      expect(loggedIn.status, PanResolveStatus.failed);
     });
   });
 

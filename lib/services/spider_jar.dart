@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -8,6 +9,7 @@ import '../parsers/header_utils.dart';
 import '../parsers/json_catalog_parser.dart';
 import 'code_exec_guard.dart';
 import 'maccms.dart';
+import 'pan_config_sync.dart';
 import 'pan_share.dart';
 
 /// Spider jar support: runs the TVBox spider jar declared by the
@@ -428,7 +430,10 @@ class SpiderJarClient extends SiteClient {
     return _service.call(
       jarPath: await _jarPath(),
       api: site.api,
-      ext: site.ext,
+      // v0.28.5: pan credentials merged into JSON/empty ext so
+      // spiders that take the token from ext see the 网盘页 login
+      // (preferences sync covers the Wex_* readers).
+      ext: PanConfigSync.mergeExt(site.ext),
       method: method,
       args: args,
       siteKey: site.key,
@@ -508,11 +513,67 @@ class SpiderJarClient extends SiteClient {
   Future<MediaEntry> detail(MediaEntry entry) async {
     // ext already rides every _call (spider init); the id falls
     // back to the list url some spiders put the detail id in.
-    final id = entry.remoteId.isNotEmpty ? entry.remoteId : entry.url;
-    if (id.isEmpty) {
+    final primary = entry.remoteId.isNotEmpty ? entry.remoteId : entry.url;
+    if (primary.isEmpty) {
       if (entry.episodes.isNotEmpty) return entry;
       throw Exception('该条目没有站点 id，无法加载详情');
     }
+    // v0.28.5: some Guard pan spiders answer detailContent with
+    // name/poster/remarks but empty vod_play_url/vod_play_from for
+    // the home-list id （立播/七味 shape), while the same film via
+    // searchContent carries a different vod_id whose detail has
+    // the lines. FongMi only ever tries the list id, but its
+    // spiders get the pan cookie from 配置中心 and build lines
+    // either way; here, retry with the alternate id and with a
+    // title search before reporting 没有可播放线路.
+    final tried = <String>{};
+    Object? lastError;
+    Future<MediaEntry?> attempt(String id) async {
+      if (id.isEmpty || !tried.add(id)) return null;
+      try {
+        return await _detailOnce(entry, id);
+      } catch (e) {
+        lastError = e;
+        return null;
+      }
+    }
+
+    final first = await attempt(primary);
+    if (first != null) return first;
+    if (entry.url.isNotEmpty && entry.url != primary) {
+      final alt = await attempt(entry.url);
+      if (alt != null) return alt;
+    }
+    if (entry.title.trim().isNotEmpty) {
+      try {
+        final page = await search(entry.title.trim());
+        final matches = page.items.where(
+          (item) =>
+              item.title.trim() == entry.title.trim() &&
+              item.remoteId.isNotEmpty,
+        );
+        for (final match in matches.take(3)) {
+          final hit = await attempt(match.remoteId);
+          if (hit != null) return hit;
+        }
+        // Search items sometimes already carry episodes.
+        for (final match in page.items) {
+          if (match.title.trim() == entry.title.trim() &&
+              match.episodes.isNotEmpty) {
+            return entry.copyWith(
+              url: match.episodes.first.url,
+              episodes: match.episodes,
+            );
+          }
+        }
+      } catch (_) {
+        // Search is a fallback; keep the original detail error.
+      }
+    }
+    throw lastError ?? Exception('站点没有返回该影片的详情');
+  }
+
+  Future<MediaEntry> _detailOnce(MediaEntry entry, String id) async {
     final text = await _call('detailContent', {
       'ids': [id],
     });
@@ -612,13 +673,59 @@ class SpiderJarClient extends SiteClient {
         ...site.vipFlags,
         if (episode.flag.isNotEmpty) episode.flag,
       }.toList();
-      final text = await _call('playerContent', {
-        'flag': episode.flag,
-        'id': episode.url,
-        'vipFlags': vipFlags,
-      });
-      return SpiderJarParser.parsePlay(text, episode);
+      Future<Episode> callPlayer(String flag, String id) async {
+        final text = await _call('playerContent', {
+          'flag': flag,
+          'id': id,
+          'vipFlags': vipFlags,
+        });
+        return SpiderJarParser.parsePlay(text, episode);
+      }
+
+      try {
+        return await callPlayer(episode.flag, episode.url);
+      } catch (e) {
+        // v0.28.5 悦悦-class “播放参数错误”: some spiders validate
+        // flag/id strictly and reject the exact vod_play_from
+        // segment (or want the decoded id). Retry the mainstream
+        // variants once — empty flag, decoded Base64 id — but
+        // never for pan-auth errors, where retrying only delays
+        // the real guidance.
+        final msg = e.toString();
+        if (PanConfigSync.isPanAuthError(msg)) rethrow;
+        final decodedId = SpiderJarParser.decodeEncodedEpisodeUrl(episode.url);
+        final variants = <(String, String)>[
+          if (episode.flag.isNotEmpty) ('', episode.url),
+          if (decodedId.isNotEmpty && decodedId != episode.url)
+            (episode.flag, decodedId),
+        ];
+        for (final (flag, id) in variants) {
+          try {
+            return await callPlayer(flag, id);
+          } catch (_) {
+            // Next variant; original error wins below.
+          }
+        }
+        rethrow;
+      }
     } catch (_) {
+      // Short-drama spiders (ManJu*Guard class) encode the episode
+      // id as Base64 of a JSON array [{"name":..,"url":..}] and
+      // decode it inside playerContent; when that internal call
+      // comes back empty here (host ABI/network differences), the
+      // id itself already carries the play address — decode it
+      // host-side instead of feeding the Base64 blob to external
+      // parse interfaces, which can only time out on it.
+      final decoded = SpiderJarParser.decodeEncodedEpisodeUrl(episode.url);
+      if (decoded.isNotEmpty) {
+        return SpiderJarParser.parsePlay(
+          jsonEncode({
+            'parse': SpiderJarParser.isDirectMedia(decoded) ? 0 : 1,
+            'url': decoded,
+          }),
+          episode,
+        );
+      }
       // Some spiders put a direct stream in vod_play_url and their
       // playerContent is broken/unimplemented; the direct URL still
       // plays, so prefer that over surfacing the spider error.
@@ -771,6 +878,18 @@ class SpiderJarParser {
       _s(item, ['vod_play_url', 'play_url']),
       _s(item, ['vod_play_from', 'play_from']),
     );
+    // v0.28.5: some spiders return vod_play_url as a list/map
+    // ([{name,url}], {flag: [{name,url}]}) instead of the MacCMS
+    // string; _s() dropped those to '' and the detail reported
+    // vod_play_url:空 with no lines.
+    if (episodes.isEmpty) {
+      episodes.addAll(
+        episodesFromDynamic(
+          item['vod_play_url'] ?? item['play_url'],
+          _s(item, ['vod_play_from', 'play_from']),
+        ),
+      );
+    }
     // Pan/download lines may live in down fields instead.
     final downUrl = _s(item, [
       'vod_down_url',
@@ -897,6 +1016,105 @@ class SpiderJarParser {
     return episodes;
   }
 
+  /// Episodes from a non-string vod_play_url: list of
+  /// {name,url/id} maps or bare strings, or a flag->list map.
+  static List<Episode> episodesFromDynamic(dynamic raw, String playFrom) {
+    final episodes = <Episode>[];
+    void addOne(String name, String url, String flag) {
+      final u = url.trim();
+      if (u.isEmpty) return;
+      episodes.add(
+        PanShare.markEpisode(
+          Episode(
+            name: name.trim().isEmpty ? '播放' : name.trim(),
+            url: u,
+            flag: flag,
+            needsResolve: true,
+          ),
+          flag: flag,
+        ),
+      );
+    }
+
+    void walk(dynamic node, String flag) {
+      if (node is List) {
+        for (final e in node) {
+          walk(e, flag);
+        }
+      } else if (node is Map) {
+        final m = node.map((k, v) => MapEntry(k.toString(), v));
+        final url = _s(m, ['url', 'id', 'play_url', 'link', 'src']);
+        if (url.isNotEmpty) {
+          addOne(
+            _s(m, ['name', 'title', 'episode']),
+            url,
+            _s(m, ['flag', 'from']).isNotEmpty ? _s(m, ['flag', 'from']) : flag,
+          );
+        } else {
+          m.forEach((k, v) => walk(v, k));
+        }
+      } else if (node is String && node.trim().isNotEmpty) {
+        // A string inside the structure may itself be MacCMS form.
+        final parsed = episodesFromPlayString(node, flag);
+        if (parsed.isNotEmpty) {
+          episodes.addAll(parsed);
+        } else {
+          addOne('播放', node, flag);
+        }
+      }
+    }
+
+    walk(raw, playFrom.split(r'$$$').first.trim());
+    return episodes;
+  }
+
+  /// Decode a Base64-JSON episode id (short-drama shape:
+  /// `W3sibmFtZSI6...` = `[{"name":..,"url":..}]`) to its first
+  /// play address. Returns '' for anything that is not exactly
+  /// that shape, so opaque ids are never mangled: the raw id is
+  /// what playerContent receives first, this is only the
+  /// fallback when the spider returns no address.
+  static String decodeEncodedEpisodeUrl(String id) {
+    final trimmed = id.trim();
+    if (trimmed.length < 16 ||
+        !RegExp(r'^[A-Za-z0-9+/=_-]+$').hasMatch(trimmed)) {
+      return '';
+    }
+    try {
+      var normalized = trimmed.replaceAll('-', '+').replaceAll('_', '/');
+      while (normalized.length % 4 != 0) {
+        normalized += '=';
+      }
+      final text = utf8.decode(base64Decode(normalized)).trim();
+      if (!text.startsWith('[') && !text.startsWith('{')) return '';
+      final decoded = jsonDecode(text);
+      String? pick(dynamic v) {
+        if (v is Map) {
+          for (final k in ['url', 'playUrl', 'play_url', 'link', 'src']) {
+            final u = v[k]?.toString().trim() ?? '';
+            if (u.startsWith('http')) return u;
+          }
+          for (final value in v.values) {
+            final hit = pick(value);
+            if (hit != null) return hit;
+          }
+        } else if (v is List) {
+          for (final e in v) {
+            final hit = pick(e);
+            if (hit != null) return hit;
+          }
+        } else if (v is String && v.trim().startsWith('http')) {
+          return v.trim();
+        }
+        return null;
+      }
+
+      return pick(decoded) ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   /// playerContent reply -> resolved (or parse-interface-bound)
   /// episode. `parse: 0` means [url] is a direct stream; `parse: 1`
   /// means it is a play page for a parse interface, so the episode
@@ -917,7 +1135,15 @@ class SpiderJarParser {
         if (url.isNotEmpty) break;
       }
     }
-    if (url.isEmpty) throw Exception('spider 播放接口没有返回地址');
+    if (url.isEmpty) {
+      // Pan spiders explain themselves in msg （未配置网盘 Cookie /
+      // 分享已失效 / 需转存…); swallowing it left only the generic
+      // line and made every pan line look identically broken.
+      final msg = _s(map, ['msg', 'message', 'error', 'tip']);
+      throw Exception(
+        msg.isEmpty ? 'spider 播放接口没有返回地址' : 'spider 播放接口没有返回地址：$msg',
+      );
+    }
     url = url.replaceAll(r'\/', '/');
     final (cleanUrl, suffixHeaders) = HeaderUtils.splitUrlSuffix(url);
     final headers = {

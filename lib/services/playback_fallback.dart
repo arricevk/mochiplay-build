@@ -6,6 +6,8 @@ import '../parsers/url_normalizer.dart';
 import '../parsers/web_scraper.dart';
 import 'hls_proxy.dart';
 import 'maccms.dart';
+import 'pan_config_sync.dart';
+import 'pan_share.dart';
 import 'user_source_http.dart';
 
 /// Playback resolution fallback chain (v0.15, v0.17 起播加速): when
@@ -27,6 +29,7 @@ import 'user_source_http.dart';
 enum FallbackStage {
   direct,
   sitePlay,
+  panResolve,
   parseInterface,
   pageScrape,
   webViewSniff,
@@ -38,6 +41,7 @@ extension FallbackStageLabel on FallbackStage {
   String get label => switch (this) {
     FallbackStage.direct => '直链',
     FallbackStage.sitePlay => '站点解析',
+    FallbackStage.panResolve => '网盘解析',
     FallbackStage.parseInterface => '解析接口',
     FallbackStage.pageScrape => '抓页提取',
     FallbackStage.webViewSniff => 'WebView嗅探',
@@ -431,6 +435,12 @@ String? acceptedResolvedUrl(String raw, {String? base, String? target}) {
 /// the chain then feeds that page to the later stages.
 typedef SitePlayResolver = Future<Episode?> Function();
 
+/// Host pan-share resolution for an episode (v0.28.5): given the
+/// original or site-resolved episode, return a direct-stream
+/// episode or throw a readable reason. Injected by the player
+/// with the user's cloud accounts.
+typedef PanResolver = Future<Episode> Function(Episode episode);
+
 /// Call one user-configured parses interface on a page URL.
 typedef ParseResolver =
     Future<({String url, Map<String, String> headers})> Function(
@@ -512,6 +522,8 @@ class ParsePlan {
 class PlaybackFallbackChain {
   PlaybackFallbackChain({
     this.sitePlay,
+    this.panResolver,
+    this.panEpisode,
     this.parses = const [],
     this.parseResolver,
     this.scrapePage,
@@ -530,6 +542,12 @@ class PlaybackFallbackChain {
   });
 
   final SitePlayResolver? sitePlay;
+
+  /// Host pan resolve + the episode it should start from (the
+  /// site-resolved episode replaces it when sitePlay returns a
+  /// share link).
+  final PanResolver? panResolver;
+  final Episode? panEpisode;
 
   /// User-configured parses interfaces; flag-matched ones go first.
   final List<ParseInterface> parses;
@@ -792,6 +810,8 @@ class PlaybackFallbackChain {
     }
 
     // 1) Site engine play().
+    Episode? siteResolved;
+    String? sitePlayError;
     if (sitePlay != null) {
       stageStarted(FallbackStage.sitePlay);
       final sw = Stopwatch()..start();
@@ -812,6 +832,7 @@ class PlaybackFallbackChain {
           );
         } else {
           // Still a page: hand it to the later stages.
+          siteResolved = ep;
           target = normalizePlayUrl(ep.url);
           fail(FallbackStage.sitePlay, '站点返回页面地址，需再解析', sw.elapsed);
         }
@@ -825,6 +846,7 @@ class PlaybackFallbackChain {
         );
       } catch (e) {
         sw.stop();
+        sitePlayError = e.toString();
         fail(
           FallbackStage.sitePlay,
           _readable(e),
@@ -832,6 +854,67 @@ class PlaybackFallbackChain {
           rawDetail: _raw(e),
         );
       }
+    }
+
+    // 1.5) Host pan resolve (v0.28.5). Jar pan lines used to die
+    // here: sitePlay returned a share link (or an auth msg when
+    // the spider had no 配置中心 cookie) and the chain fed it to
+    // external parse interfaces, which can only time out on pan
+    // links (user logs: 4 interfaces, 8.5-35s, every time). The
+    // host resolver uses the 网盘页 login directly. Auth failures
+    // fail fast with login guidance — no parse interfaces, no
+    // scrape, no WebView.
+    final panCandidate = siteResolved ?? panEpisode;
+    final panInfo = panCandidate == null
+        ? null
+        : PanShare.fromEpisode(panCandidate);
+    final authError =
+        sitePlayError != null && PanConfigSync.isPanAuthError(sitePlayError);
+    if (panResolver != null &&
+        panCandidate != null &&
+        (panInfo != null && panInfo.shareId.isNotEmpty || authError)) {
+      stageStarted(FallbackStage.panResolve);
+      final sw = Stopwatch()..start();
+      try {
+        final ep = await panResolver!(panCandidate)
+            .timeout(const Duration(seconds: 30));
+        sw.stop();
+        if (!ep.needsResolve && ep.url.trim().isNotEmpty) {
+          return succeed(
+            FallbackStage.panResolve,
+            normalizePlayUrl(ep.url),
+            headers: ep.headers,
+            alternates: ep.alternates,
+            elapsed: sw.elapsed,
+          );
+        }
+        fail(FallbackStage.panResolve, '网盘解析未返回直链', sw.elapsed);
+      } catch (e) {
+        sw.stop();
+        fail(
+          FallbackStage.panResolve,
+          _readable(e),
+          sw.elapsed,
+          rawDetail: _raw(e),
+        );
+        if (authError) {
+          throw FallbackFailure(List.unmodifiable(attempts));
+        }
+      }
+    } else if (authError) {
+      // No host resolver wired: still fail fast, parse interfaces
+      // cannot supply a pan cookie.
+      fail(
+        FallbackStage.panResolve,
+        PanConfigSync.authGuidance(sitePlayError),
+        Duration.zero,
+      );
+      throw FallbackFailure(List.unmodifiable(attempts));
+    }
+    // A pan share target never goes to parse interfaces/scrape.
+    if (PanShare.detect(target) != null) {
+      fail(FallbackStage.parseInterface, '网盘分享链接不走外部解析接口', Duration.zero);
+      throw FallbackFailure(List.unmodifiable(attempts));
     }
 
     // Site play() may hand back a streaming-scheme address as the

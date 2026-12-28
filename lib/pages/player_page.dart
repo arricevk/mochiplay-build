@@ -13,6 +13,7 @@ import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../episode_lines.dart';
 import '../models.dart';
+import '../parsers/header_utils.dart';
 import '../parsers/url_normalizer.dart';
 import '../settings.dart';
 import '../services/dlna.dart';
@@ -485,6 +486,26 @@ bool shouldCountStall({
     return false;
   }
   return true;
+}
+
+/// Local spider proxy stream (v0.28.6, 咕噜 Go-service shape):
+/// playerContent returns a 127.0.0.1/localhost URL served by a
+/// Go binary the spider started. Such streams must go straight
+/// to mpv — wrapping them in the host HLS/file proxy (double
+/// proxy) and firing parallel Range probes at the same URL
+/// races the Go service's single session and crashed before
+/// first frame. localhost is normalised to 127.0.0.1 so mpv
+/// never resolves ::1 against an IPv4-only Go listener.
+bool isLocalProxyPlayUrl(String url) {
+  final host = Uri.tryParse(url.trim())?.host.toLowerCase() ?? '';
+  return host == '127.0.0.1' || host == 'localhost' || host == '::1';
+}
+
+String normalizeLocalProxyPlayUrl(String url) {
+  if (!isLocalProxyPlayUrl(url)) return url;
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null || uri.host == '127.0.0.1') return url;
+  return uri.replace(host: '127.0.0.1').toString();
 }
 
 /// mpv demuxer cache plan (v0.24, de-duplicated): the local proxy
@@ -2558,6 +2579,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _firstFrameAt = DateTime.now();
     _watchdog?.cancel();
     _appState.recordEntryPlaybackResult(entry.id, ok: true);
+    // First frame is proof the site plays; write it back so
+    // screening verdicts agree with reality (v0.28.3).
+    final playedSite = _appState.allSites
+        .where((s) => s.key == entry.siteKey)
+        .firstOrNull;
+    if (playedSite != null) {
+      _appState.siteHealth.recordPlaybackSuccess(playedSite);
+    }
     _prewarmNextEpisode();
     if (_playing) {
       _playingSince ??= DateTime.now();
@@ -3614,10 +3643,23 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // and soft-decode fallback don't re-resolve. Backup lines are
     // already direct and skip this; live entries never enter it.
     var ep = episode;
-    // 网盘线路 (v0.20): share-link episodes resolve through the
-    // logged-in drive account; without login/transfer the user gets
-    // a readable next step instead of a cryptic open failure.
+    // 网盘线路：jar/drpy/remote/xpath 站点的网盘线路必须先走站点
+    // 自己的 playerContent（FongMi/TVBox 就是这样：spider 内部用
+    // 配置中心保存的网盘凭据完成转存解析）。v0.20 起这里在站点
+    // 解析之前就拦截并走宿主骨架 resolve（永远 needTransfer），
+    // 等于把所有网盘线路堵死。只有没有站点解析能力的线路
+    // （MacCMS 采集等）才直接走宿主网盘解析。
+    final epSite = state.allSites
+        .where((s) => s.key == entry.siteKey)
+        .firstOrNull;
+    final siteCanResolvePan =
+        epSite != null &&
+        (epSite.kind == SiteKind.jar ||
+            epSite.kind == SiteKind.drpy ||
+            epSite.kind == SiteKind.remote ||
+            epSite.kind == SiteKind.xpath);
     if (!entry.isLive &&
+        !siteCanResolvePan &&
         ep.isPanShare &&
         (ep.url.trim().isEmpty || PanShare.detect(ep.url) != null)) {
       final result = await PanShare.resolveEpisode(
@@ -3727,7 +3769,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // entry headers (TVBox ua/header, EXTVLCOPT…) then episode headers
     // (`url|User-Agent=…` suffix). Sent on probe, proxy upstream and
     // direct mpv playback alike.
-    final headers = {
+    final headers = HeaderUtils.sanitizeForPlayback({
       'User-Agent':
           'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
@@ -3737,7 +3779,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // Parse-interface headers win last (they belong to the
       // resolved direct link, e.g. its Referer/Cookie).
       if (parseOverride != null) ...parseOverride.headers,
-    };
+    });
     // Probe in parallel with opening (never blocks first frame); the
     // result only feeds the error panel if playback fails.
     _probeInfo = null;
@@ -3746,11 +3788,16 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // it goes through the proxy like a .m3u8 (v0.24).
     final probedHls = _extensionlessHlsCache[effectiveUrl] ?? false;
     final proxyAsHls = HlsProxy.looksLikeHlsUrl(effectiveUrl) || probedHls;
+    // Go-service local proxy streams bypass the host proxy and
+    // all parallel probes (v0.28.6, 咕噜首帧前闪退).
+    final localProxyStream = isLocalProxyPlayUrl(effectiveUrl);
     final useProxy =
+        !localProxyStream &&
         settings.localProxy &&
         effectiveUrl.startsWith('http') &&
         (proxyAsHls || HlsProxy.looksLikeFileUrl(effectiveUrl));
     if (!useProxy &&
+        !localProxyStream &&
         settings.localProxy &&
         needsExtensionlessLiveProbe(effectiveUrl, isLive: entry.isLive) &&
         !_extensionlessHlsCache.containsKey(effectiveUrl)) {
@@ -3761,7 +3808,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // open — refresh/reconnect/line switch — via the proxy).
       unawaited(_probeExtensionlessLive(effectiveUrl, headers));
     }
-    if (!useProxy && effectiveUrl.startsWith('http')) {
+    if (!useProxy && !localProxyStream && effectiveUrl.startsWith('http')) {
       // ignore: unawaited_futures
       _probeUrl(effectiveUrl, headers).then((info) {
         if (mounted && seq == _openSeq) {
@@ -3787,7 +3834,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       network: _networkKind,
       episodeOverride: _qualityOverride,
     );
-    await _applyMpvSettings(softwareDecode: softwareDecode, viaProxy: useProxy);
+    await _applyMpvSettings(
+      softwareDecode: softwareDecode,
+      viaProxy: useProxy || localProxyStream,
+    );
     if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     var playable = await _resolvePlayableUrl(effectiveUrl);
     // Local HLS proxy: concurrent segment prefetch over keep-alive
@@ -3908,10 +3958,27 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       }
       if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     }
+    // Breadcrumb first (v0.28.6): if mpv/native crashes opening
+    // this stream, the exported log still shows the last stage
+    // and host (no signed query / credentials).
+    playable = normalizeLocalProxyPlayUrl(playable);
+    ErrorLog.breadcrumb(
+      'mpv-open',
+      'host=${Uri.tryParse(playable)?.host ?? ''} '
+          'proxy=$useProxy headers=${headers.keys.join(',')}',
+    );
+    // Stop the previous stream before opening the next line /
+    // episode: rapid line rotation used to overlap two native
+    // opens on the same player. Best-effort, never blocks open.
+    try {
+      await _player.stop().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     await _player.open(
       Media(playable, httpHeaders: headers, start: startAt),
       play: true,
     );
+    ErrorLog.breadcrumb('mpv-open-issued', 'seq=$seq');
     if (_disposed || seq != _openSeq || !_isActivePlayer) {
       // Superseded while opening: silence ourselves, successor wins.
       // ignore: unawaited_futures
@@ -3960,6 +4027,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       sitePlay: site == null
           ? null
           : () => state.siteClient(site).play(entry, ep),
+      panResolver: state.resolvePanEpisode,
+      panEpisode: ep,
       parses: state.parseInterfaces,
       parseResolver: state.resolveViaParse,
       scrapePage: (pageUrl) async {

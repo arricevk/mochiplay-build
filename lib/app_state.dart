@@ -17,6 +17,8 @@ import 'services/cloud_drives.dart';
 import 'services/code_exec_guard.dart';
 import 'services/hls_proxy.dart';
 import 'services/maccms.dart';
+import 'services/pan_config_sync.dart';
+import 'services/pan_share.dart';
 import 'services/perf_profile.dart';
 import 'services/playback_fallback.dart';
 import 'services/quality.dart';
@@ -1195,6 +1197,24 @@ class AppState extends ChangeNotifier {
     return _SlotProxyClient(site, inner);
   }
 
+  /// Host pan-share resolution as a chain stage (v0.28.5):
+  /// returns a direct-stream episode or throws the readable
+  /// PanShare reason (needLogin guidance included).
+  Future<Episode> resolvePanEpisode(Episode episode) async {
+    final result = await PanShare.resolveEpisode(
+      episode,
+      accounts: cloudAccounts,
+    );
+    if (!result.isReady) throw Exception(result.message);
+    return Episode(
+      name: episode.name,
+      url: result.url,
+      alternates: episode.alternates,
+      headers: {...episode.headers, ...result.headers},
+      flag: episode.flag,
+    );
+  }
+
   /// Resolve a needsResolve episode to a direct stream, same stage
   /// order as the player's PlaybackFallbackChain (v0.15): site
   /// engine play() → planned parses interfaces (aggregates
@@ -1242,6 +1262,33 @@ class AppState extends ChangeNotifier {
     } catch (e) {
       stages.add('站点解析失败：${_readableError(e)}');
     }
+    // 网盘分享链接（spider 返回 parse=1 + 分享链接，或站点解析
+    // 失败但剧集本身就是分享链接）：走宿主网盘解析（登录凭据
+    // 转存取直链），不要拿分享链接去喂外部解析接口——那 4 个
+    // 接口对网盘链接只会超时/请求失败（用户日志实证）。
+    final panTarget = PanShare.fromEpisode(resolved ?? episode);
+    if (panTarget != null && panTarget.shareId.isNotEmpty) {
+      final pan = await PanShare.resolve(panTarget, accounts: cloudAccounts);
+      if (pan.isReady) {
+        return Episode(
+          name: episode.name,
+          url: pan.url,
+          headers: {...episode.headers, ...pan.headers},
+          flag: episode.flag,
+        );
+      }
+      stages.add('网盘解析：${pan.message}');
+    }
+    // Pan-auth failure: parse interfaces/scrape cannot supply a
+    // cookie; fail fast with login guidance (v0.28.5, was 8.5-35s
+    // of interface timeouts after every auth msg).
+    if (stages.any((s) => PanConfigSync.isPanAuthError(s))) {
+      throw Exception(
+        '「${site.name}」播放地址解析失败。'
+        '${PanConfigSync.authGuidance(stages.join('；'))}'
+        '（已尝试：${stages.join('；')}）',
+      );
+    }
     final pageUrl = normalizePlayUrl((resolved?.url ?? episode.url).trim());
     // Streaming-scheme addresses (rtsp/ftp/…) are direct streams:
     // hand them to the player as-is instead of resolving (v0.24).
@@ -1258,7 +1305,9 @@ class AppState extends ChangeNotifier {
     // relative paths, custom schemes included; only scraping /
     // WebView below require an http(s) page. Pre-v0.24 a non-http
     // target skipped every stage.
-    if (pageUrl.isNotEmpty) {
+    if (pageUrl.isNotEmpty && PanShare.detect(pageUrl) != null) {
+      stages.add('网盘分享链接不走外部解析接口');
+    } else if (pageUrl.isNotEmpty) {
       // Parses interfaces from the user's own config, planned
       // (v0.25): aggregates expanded + deduped + capped at
       // kParseMaxAttempts requests inside kParseBudget, failures
@@ -1655,6 +1704,7 @@ class AppState extends ChangeNotifier {
     webDavServers = await _store.loadWebDavServers();
     cloudAccounts = await _store.loadCloudAccounts();
     SpiderSlotCredentials.update(cloudAccounts);
+    PanConfigSync.update(cloudAccounts);
     // Legacy flat health seeds the default environment bucket;
     // per-env buckets (v0.18) overlay it when present.
     health = _store.loadHealth();
@@ -2304,20 +2354,31 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> saveCloudAccount(CloudAccount account) async {
+  /// Saves [account] and returns paired-field completeness
+  /// warnings (v0.28.7): a half-harvested cookie （夸克缺 __puus、
+  /// 百度缺 STOKEN) still saves — existing logins must not break —
+  /// but the caller should surface the warning so a later spider
+  /// auth error is not a mystery.
+  Future<List<String>> saveCloudAccount(CloudAccount account) async {
     cloudAccounts = [
       for (final a in cloudAccounts)
         if (a.kind != account.kind) a,
       account,
     ];
     SpiderSlotCredentials.update(cloudAccounts);
+    PanConfigSync.update(cloudAccounts);
     await _store.saveCloudAccounts(cloudAccounts);
     notifyListeners();
+    return PanConfigSync.credentialWarnings(
+      account.kind.name,
+      account.credential,
+    );
   }
 
   Future<void> removeCloudAccount(CloudAccount account) async {
     cloudAccounts = cloudAccounts.where((a) => a.kind != account.kind).toList();
     SpiderSlotCredentials.update(cloudAccounts);
+    PanConfigSync.update(cloudAccounts);
     await _store.saveCloudAccounts(cloudAccounts);
     notifyListeners();
   }
@@ -2412,6 +2473,7 @@ class AppState extends ChangeNotifier {
       if (imported.isNotEmpty) {
         cloudAccounts = imported;
         SpiderSlotCredentials.update(cloudAccounts);
+        PanConfigSync.update(cloudAccounts);
         await _store.saveCloudAccounts(cloudAccounts);
       }
     }

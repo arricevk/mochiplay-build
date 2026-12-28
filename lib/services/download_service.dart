@@ -280,6 +280,8 @@ EpisodeStreamResolver downloadResolverFor(
       sitePlay: site == null
           ? null
           : () => state.siteClient(site).play(entry, episode),
+      panResolver: state.resolvePanEpisode,
+      panEpisode: episode,
       parses: state.parseInterfaces,
       parseResolver: state.resolveViaParse,
       scrapePage: (pageUrl) async {

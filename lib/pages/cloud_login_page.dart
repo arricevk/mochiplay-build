@@ -122,15 +122,20 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
     try {
       final verified = await CloudDriver.of(account).login();
       if (!mounted) return;
-      await context.read<AppState>().saveCloudAccount(verified);
+      final warnings = await context.read<AppState>().saveCloudAccount(
+        verified,
+      );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
             kind.isSpiderSlot
                 ? '${kind.label} Cookie 已保存（蜘蛛源取流槽位，未联网验证）'
-                : '${kind.label}登录成功',
+                : warnings.isEmpty
+                ? '${kind.label}登录成功'
+                : '${kind.label}登录成功，但${warnings.join('；')}',
           ),
+          duration: Duration(seconds: warnings.isEmpty ? 4 : 8),
         ),
       );
       Navigator.of(context).pop(true);

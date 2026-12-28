@@ -1,6 +1,7 @@
 package com.zephyr.mochiplay
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -33,6 +34,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 /**
  * Native engine for user-supplied TVBox spider jars.
@@ -423,8 +425,13 @@ object SpiderJarEngine {
         file.inputStream().use { input ->
             val head = ByteArray(4)
             val read = input.read(head)
-            read == 4 && head[0] == 'P'.code.toByte() &&
-                head[1] == 'K'.code.toByte()
+            // Zip jar (possibly disguised as .jpg/.png) or a bare
+            // dex file renamed .jar (v0.28.1).
+            read == 4 && ((head[0] == 'P'.code.toByte() &&
+                head[1] == 'K'.code.toByte()) ||
+                (head[0] == 'd'.code.toByte() &&
+                    head[1] == 'e'.code.toByte() &&
+                    head[2] == 'x'.code.toByte()))
         }
     } catch (_: Throwable) {
         false
@@ -487,7 +494,167 @@ object SpiderJarEngine {
         }
     }
 
+    /**
+     * Pan credential sync (v0.28.5, fixed v0.28.7): Dart writes
+     * the 网盘页 login credentials to cacheDir/pan_sync.json as
+     * flat spider preference keys (Wex_quark_cookie, …). Wex Guard
+     * spiders read them from the hardcoded SharedPreferences file
+     * `NewWexFnw_preferences`; catvod generic Prefers reads
+     * `<package>_preferences`. v0.28.5 wrote a made-up
+     * `spider_jar_prefers` file no spider opens, so pan lines kept
+     * answering “还没有配置夸克 Cookie” despite 网盘页 login. Write
+     * every known file. Runs before every spider call and proxy
+     * request, mtime-throttled, so credentials are in place before
+     * spider Init and a login during the session takes effect
+     * without restart. The incremental package carries the same
+     * logic in SpiderNativeFix.syncPanConfig.
+     */
+    @Volatile
+    private var panSyncMtime = -1L
+
+    @Volatile
+    private var panSyncHash: String? = null
+
+    /** Preference files spiders may read pan credentials from. */
+    private fun panPrefFiles(ctx: Context): List<String> = listOf(
+        "NewWexFnw_preferences",
+        "AiWex_preferences",
+        "WexFnw_preferences",
+        ctx.packageName + "_preferences",
+        "spider_jar_prefers"
+    )
+
+    /** Every credential key sync may write; removed on logout.
+     * Mirrors PanConfigSync.knownKeys (current + legacy + bare
+     * drive ids). The seed key is not in this list. */
+    private val panKnownKeys = listOf(
+        "Wex_quark_cookie", "Wex_Quark_Cookie", "quark_cookie",
+        "Wex_ucpan_cookie", "Wex_uc_cookie", "uc_cookie",
+        "Wex_baidu_cookie", "baidu_cookie",
+        "Wex_pan115_cookie", "Wex_115_cookie", "115_cookie",
+        "Wex_ali_token", "Wex_alipan_token", "aliyun_token",
+        "Wex_123_Login", "Wex_pan123_cookie", "123_cookie",
+        "thunderCfg", "Wex_thunder_token",
+        "Wex_pan189_cookie", "Wex_tianyi_cookie", "tianyi_cookie",
+        "Wex_139_cookie", "Wex_ydyun_cookie", "139_cookie",
+        "Wex_GuangYa_Cache", "Wex_guangya_token",
+        "Wex_aliyun_token", "alitoken", "Wex_123_cookie",
+        "Wex_xunlei_cookie", "xunlei_cookie",
+        "Wex_guangya_cookie", "guangya_cookie",
+        "quark", "uc", "baidu", "pan115", "aliyun", "pan123",
+        "xunlei", "tianyi", "mobile139", "guangya"
+    )
+
+    private val panSeedKey = "pan.thread_proxy_mode"
+
+    /** Cookie segment value, segment-exact (__pus != __puus). */
+    private fun cookieSegment(cookie: String, name: String): String? {
+        for (part in cookie.split(';')) {
+            val eq = part.indexOf('=')
+            if (eq <= 0) continue
+            if (part.substring(0, eq).trim() == name) {
+                return part.substring(eq + 1).trim()
+            }
+        }
+        return null
+    }
+
+    /**
+     * Keep the spider-rotated __puus segment already in prefs:
+     * quark/UC spiders rotate __puus and write it back, and
+     * overwriting it with the stale login-time value breaks the
+     * session. A differing existing __puus wins over [synced].
+     */
+    private fun mergeRotatedPuus(synced: String, existing: String?): String {
+        if (existing.isNullOrEmpty()) return synced
+        val rotated = cookieSegment(existing, "__puus")
+        if (rotated.isNullOrEmpty()) return synced
+        if (cookieSegment(synced, "__puus") == rotated) return synced
+        val parts = synced.split(';').map { it.trim() }
+            .filter { it.isNotEmpty() }.toMutableList()
+        var replaced = false
+        for (i in parts.indices) {
+            val eq = parts[i].indexOf('=')
+            if (eq > 0 && parts[i].substring(0, eq).trim() == "__puus") {
+                parts[i] = "__puus=$rotated"
+                replaced = true
+            }
+        }
+        if (!replaced) parts.add("__puus=$rotated")
+        return parts.joinToString("; ")
+    }
+
+    @Synchronized
+    private fun syncPanConfig() {
+        try {
+            val ctx = appContext ?: return
+            val file = File(ctx.cacheDir, "pan_sync.json")
+            if (!file.isFile) return
+            val mtime = file.lastModified()
+            if (mtime == panSyncMtime) return
+            val text = file.readText()
+            // Parse first; mtime/hash are recorded only after a
+            // successful parse+write, so a torn read retries on
+            // the next call instead of being throttled away.
+            val json = org.json.JSONObject(text)
+            val values = LinkedHashMap<String, String>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = json.optString(key)
+                if (value.isNotEmpty()) values[key] = value
+            }
+            val hasCredentials = values.keys.any { it != panSeedKey }
+            for (name in panPrefFiles(ctx)) {
+                val prefs = ctx.getSharedPreferences(
+                    name, Context.MODE_PRIVATE
+                )
+                val editor = prefs.edit()
+                if (!hasCredentials) {
+                    // Logout: seed-only file clears every known
+                    // credential key (seed itself is rewritten).
+                    for (key in panKnownKeys) editor.remove(key)
+                }
+                for ((key, value) in values) {
+                    val merged = if (
+                        key.contains("quark", ignoreCase = true) ||
+                        key.contains("uc", ignoreCase = true)
+                    ) {
+                        mergeRotatedPuus(value, prefs.getString(key, null))
+                    } else {
+                        value
+                    }
+                    editor.putString(key, merged)
+                }
+                editor.apply()
+            }
+            // Credential change: cached spider shells read prefs
+            // into memory at init, so evict every instance; the
+            // next call re-creates it with fresh credentials.
+            val hash = sha256Hex(text)
+            val changed = panSyncHash != null && panSyncHash != hash
+            panSyncHash = hash
+            panSyncMtime = mtime
+            if (changed) {
+                synchronized(cacheLock) { instances.clear() }
+                lastUsedInstance = null
+                Log.i(TAG, "pan credentials changed; spider instances evicted")
+            }
+            // Lengths only, never credential material.
+            Log.i(
+                TAG,
+                "pan config synced: " + values.entries
+                    .filter { it.key != panSeedKey }
+                    .joinToString(" ") { "${it.key}:len=${it.value.length}" }
+                    .ifEmpty { "(cleared)" }
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "pan config sync failed: ${readable(t)}")
+        }
+    }
+
     private fun callSpider(args: Map<*, *>): Map<String, Any?> {
+        syncPanConfig()
         val jarPath = args["jarPath"]?.toString() ?: ""
         val api = args["api"]?.toString() ?: ""
         val ext = args["ext"]?.toString() ?: ""
@@ -510,7 +677,9 @@ object SpiderJarEngine {
         ensureProxyServer()
         // Spiders are generally not thread-safe; serialise per instance.
         val result = synchronized(instance) {
-            invokeSpiderMethod(instance, api, method, methodArgs, key)
+            withContextClassLoader(instance.javaClass.classLoader) {
+                invokeSpiderMethod(instance, api, method, methodArgs, key)
+            }
         }
         if (result.length > MAX_RESULT_CHARS) {
             throw SpiderException("spider 返回数据过大，已拒绝（站点异常）")
@@ -536,6 +705,71 @@ object SpiderJarEngine {
         }
     }
 
+    /** Init-hook failures per loader key, surfaced in later error
+     * messages instead of only Logcat (v0.28.1): a Guard jar whose
+     * Init died (native lib missing, package check) otherwise
+     * reports a misleading "class not found". */
+    private val initHookErrors = ConcurrentHashMap<String, String>()
+
+    /**
+     * Extract native .so libraries bundled in the jar (Guard-native
+     * jars ship their decryptor this way) so DexClassLoader gets
+     * a real librarySearchPath. Previously null was passed, so
+     * System.loadLibrary inside Init always failed and the real
+     * spider classes never materialised (v0.28.1).
+     */
+    private fun extractNativeLibs(jarFile: File): String? {
+        return try {
+            val abis = Build.SUPPORTED_ABIS.toList()
+            val destDir = File(
+                context().codeCacheDir,
+                "spider_native/${jarFile.nameWithoutExtension}"
+            )
+            var extracted = false
+            ZipFile(jarFile).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val name = entry.name
+                    if (entry.isDirectory || !name.endsWith(".so")) {
+                        continue
+                    }
+                    val abi = abis.firstOrNull {
+                        name == "lib/$it/${File(name).name}" ||
+                            name.startsWith("lib/$it/")
+                    } ?: continue
+                    val out = File(destDir, File(name).name)
+                    if (!out.isFile || out.length() != entry.size) {
+                        destDir.mkdirs()
+                        zip.getInputStream(entry).use { input ->
+                            FileOutputStream(out).use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                        out.setReadable(true, false)
+                        out.setExecutable(true, false)
+                    }
+                    extracted = true
+                    Log.i(TAG, "extracted native lib $name ($abi)")
+                }
+            }
+            // Extracted dir first, then the jar!/lib/<abi> form so
+            // STORED+aligned .so entries can also load in place.
+            // A bare jar path is silently dropped by DexPathList.
+            val inJar = abis.joinToString(File.pathSeparator) {
+                "${jarFile.absolutePath}!/lib/$it"
+            }
+            if (extracted) {
+                destDir.absolutePath + File.pathSeparator + inJar
+            } else {
+                inJar
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "native lib extraction failed: ${readable(t)}")
+            null
+        }
+    }
+
     private fun loaderFor(jarFile: File): SpiderClassLoader {
         val key = "${jarFile.absolutePath}|${jarFile.length()}|${jarFile.lastModified()}"
         synchronized(cacheLock) { loaders[key] }?.let { return it }
@@ -545,8 +779,9 @@ object SpiderJarEngine {
         val created = SpiderClassLoader(
             jarFile.absolutePath,
             optimizedDir.absolutePath,
+            extractNativeLibs(jarFile),
             SpiderJarEngine::class.java.classLoader
-        ).also { runJarInitHook(it) }
+        ).also { runJarInitHook(it, key) }
         synchronized(cacheLock) {
             loaders[key]?.let { return it }
             loaders[key] = created
@@ -563,7 +798,7 @@ object SpiderJarEngine {
      * static init(Context) the host must call once per jar (it wires
      * the jar's own OkHttp/utils). Best effort: absence is normal.
      */
-    private fun runJarInitHook(loader: ClassLoader) {
+    private fun runJarInitHook(loader: ClassLoader, loaderKey: String) {
         try {
             val initClass = loader.loadClass("com.github.catvod.spider.Init")
             val method = initClass.declaredMethods.firstOrNull {
@@ -574,15 +809,39 @@ object SpiderJarEngine {
                     ) || it.parameterCount == 0)
             } ?: return
             method.isAccessible = true
-            if (method.parameterCount == 1) {
-                method.invoke(null, context())
-            } else {
-                method.invoke(null)
+            // Guard Init decrypts its payload and builds an inner
+            // class loader; it (and the code it spawns) expects
+            // the jar loader as thread context class loader, as
+            // in FongMi/TVBox hosts (v0.28.1).
+            withContextClassLoader(loader) {
+                if (method.parameterCount == 1) {
+                    method.invoke(null, context())
+                } else {
+                    method.invoke(null)
+                }
             }
         } catch (_: ClassNotFoundException) {
             // Most jars have no Init hook.
         } catch (t: Throwable) {
-            Log.w(TAG, "spider Init hook failed: ${readable(t)}")
+            val cause =
+                (t as? InvocationTargetException)?.targetException ?: t
+            initHookErrors[loaderKey] = readable(cause)
+            Log.w(TAG, "spider Init hook failed: ${readable(cause)}")
+        }
+    }
+
+    private inline fun <T> withContextClassLoader(
+        loader: ClassLoader?,
+        block: () -> T
+    ): T {
+        if (loader == null) return block()
+        val thread = Thread.currentThread()
+        val previous = thread.contextClassLoader
+        thread.contextClassLoader = loader
+        return try {
+            block()
+        } finally {
+            thread.contextClassLoader = previous
         }
     }
 
@@ -595,8 +854,11 @@ object SpiderJarEngine {
     private class SpiderClassLoader(
         dexPath: String,
         optimizedDirectory: String,
+        librarySearchPath: String?,
         parent: ClassLoader?
-    ) : DexClassLoader(dexPath, optimizedDirectory, null, parent) {
+    ) : DexClassLoader(
+        dexPath, optimizedDirectory, librarySearchPath, parent
+    ) {
 
         // Android's ClassLoader has no getClassLoadingLock; keep a
         // per-name lock table (parallel-capable loading).
@@ -641,12 +903,115 @@ object SpiderJarEngine {
         val name = trimmed.removePrefix("csp_")
         out += "com.github.catvod.spider.$name"
         out += "com.github.catvod.crawler.$name"
+        // Guard jars name the outer class XxxGuard while configs
+        // may write either form (v0.28.1).
+        if (name.endsWith("Guard")) {
+            out += "com.github.catvod.spider.${name.removeSuffix("Guard")}"
+        } else {
+            out += "com.github.catvod.spider.${name}Guard"
+        }
         if (name != trimmed) {
             out += "com.github.catvod.spider.$trimmed"
             out += trimmed
         }
         out += name
         return out.toList()
+    }
+
+    /**
+     * Guard-native jars keep the real spider classes in an
+     * encrypted payload; after Init.init decrypts it, instances
+     * come from a factory (`DexNative.getSpider` in the
+     * mainstream Guard runtime) instead of loadClass on the
+     * outer dex. Probe the known factory shapes reflectively
+     * (v0.28.1); returns null when the jar has no factory.
+     */
+    private fun guardFactoryInstance(
+        loader: ClassLoader,
+        api: String
+    ): Any? {
+        val name = api.trim().removePrefix("csp_")
+        val argSets = listOf(
+            arrayOf<Any?>(api),
+            arrayOf<Any?>(name),
+            arrayOf<Any?>(api, context()),
+            arrayOf<Any?>(context(), api),
+            emptyArray()
+        )
+        val factoryClasses = listOf(
+            "com.github.catvod.spider.DexNative",
+            "com.github.catvod.spider.Init",
+            "com.github.catvod.crawler.DexNative"
+        )
+        for (factoryName in factoryClasses) {
+            val factory = try {
+                loader.loadClass(factoryName)
+            } catch (_: Throwable) {
+                continue
+            }
+            // Static factory methods first, then a singleton
+            // instance from Init.get() style accessors.
+            val targets = mutableListOf<Any?>(null)
+            for (accessor in listOf("get", "getInstance", "instance")) {
+                try {
+                    val m = factory.declaredMethods.firstOrNull {
+                        it.name == accessor && it.parameterCount == 0 &&
+                            java.lang.reflect.Modifier.isStatic(it.modifiers)
+                    } ?: continue
+                    m.isAccessible = true
+                    m.invoke(null)?.let { targets += it }
+                } catch (_: Throwable) {
+                    // Not a singleton accessor; keep probing.
+                }
+            }
+            for (target in targets) {
+                for (methodName in listOf(
+                    "getSpider", "createSpider", "spider", "newSpider"
+                )) {
+                    val methods = factory.declaredMethods.filter {
+                        it.name == methodName &&
+                            (target != null ||
+                                java.lang.reflect.Modifier.isStatic(
+                                    it.modifiers
+                                ))
+                    }
+                    for (method in methods) {
+                        for (args in argSets) {
+                            if (method.parameterCount != args.size) {
+                                continue
+                            }
+                            val typesOk = method.parameterTypes
+                                .indices.all { i ->
+                                    val type = method.parameterTypes[i]
+                                    val arg = args[i]
+                                    arg == null ||
+                                        type.isInstance(arg) ||
+                                        type == String::class.java
+                                }
+                            if (!typesOk) continue
+                            try {
+                                method.isAccessible = true
+                                val instance = withContextClassLoader(
+                                    loader
+                                ) { method.invoke(target, *args) }
+                                if (instance != null) return instance
+                            } catch (t: Throwable) {
+                                val cause = (t as?
+                                    InvocationTargetException)
+                                    ?.targetException ?: t
+                                Log.w(
+                                    TAG,
+                                    "guard factory $factoryName." +
+                                        "$methodName failed: " +
+                                        readable(cause)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun createInstance(
@@ -677,12 +1042,39 @@ object SpiderJarEngine {
                 )
             }
         }
-        val cls = spiderClass ?: throw SpiderException(
-            "jar 中找不到 spider 类（api=$api，已尝试 ${candidates.joinToString("、")}）"
-        )
+        if (spiderClass == null) {
+            // Guard-native fallback: the class lives in the
+            // encrypted payload, not the outer dex (v0.28.1).
+            val guarded = guardFactoryInstance(loader, api)
+            if (guarded != null) {
+                (guarded as? Spider)?.let {
+                    if (siteKey.isNotEmpty()) it.siteKey = siteKey
+                    it.ext = ext
+                }
+                withContextClassLoader(loader) {
+                    initInstance(guarded, guarded.javaClass, ext)
+                }
+                return guarded
+            }
+            val loaderKey =
+                "${jarFile.absolutePath}|${jarFile.length()}|" +
+                    "${jarFile.lastModified()}"
+            val initError = initHookErrors[loaderKey]
+            throw SpiderException(
+                "jar 中找不到 spider 类（api=$api，已尝试 " +
+                    "${candidates.joinToString("、")}）" +
+                    (initError?.let {
+                        "；jar 的 Init 初始化曾失败：$it"
+                    } ?: "")
+            )
+        }
+        val cls = spiderClass
         val instance = try {
-            cls.getDeclaredConstructor().apply { isAccessible = true }
-                .newInstance()
+            withContextClassLoader(loader) {
+                cls.getDeclaredConstructor()
+                    .apply { isAccessible = true }
+                    .newInstance()
+            }
         } catch (e: InvocationTargetException) {
             throw SpiderException(
                 "spider 类 ${cls.name} 初始化失败：${readable(e.targetException ?: e)}"
@@ -700,7 +1092,9 @@ object SpiderJarEngine {
             if (siteKey.isNotEmpty()) it.siteKey = siteKey
             it.ext = ext
         }
-        initInstance(instance, cls, ext)
+        withContextClassLoader(loader) {
+            initInstance(instance, cls, ext)
+        }
         return instance
     }
 
@@ -1198,40 +1592,36 @@ object SpiderJarEngine {
                 }
             }
 
-            // Range: forwarded to the spider as a param (some
-            // spiders slice themselves) and also honoured host-side
-            // in writeProxyResponse when the spider returns a plain
-            // 200 body. Ignoring it made downloads re-pull the
-            // whole file on every resume/probe.
-            val rangeHeader = lines.drop(1).firstNotNullOfOrNull { line ->
+            // All request headers merge into params with
+            // lower-cased keys, overwriting query values (v0.28.7,
+            // FongMi contract). v0.28.6 forwarded only Range, so
+            // spiders keying off user-agent/cookie/referer headers
+            // saw an empty request. Range is also honoured
+            // host-side in writeProxyResponse when the spider
+            // returns a plain 200 body.
+            for (line in lines.drop(1)) {
                 val colon = line.indexOf(':')
-                if (colon > 0 &&
-                    line.substring(0, colon).trim()
-                        .equals("Range", ignoreCase = true)
-                ) {
-                    line.substring(colon + 1).trim()
-                } else {
-                    null
-                }
+                if (colon <= 0) continue
+                val name = line.substring(0, colon).trim().lowercase()
+                if (name.isEmpty()) continue
+                params[name] = line.substring(colon + 1).trim()
             }
-            if (!rangeHeader.isNullOrEmpty()) {
-                params.putIfAbsent("range", rangeHeader)
-            }
-            val instance = proxyTargetInstance(params)
-            val partsResult = if (instance == null) {
+            val rangeHeader = params["range"]
+            // do=ck is the spiders' proxy liveness probe: always
+            // 200, even with no instance loaded (v0.28.7). The old
+            // 404 made pan spiders conclude the proxy was dead and
+            // return no play address.
+            val partsResult = if (params["do"] == "ck") {
                 ProxyParts(
-                    404,
+                    200,
                     "text/plain; charset=utf-8",
-                    "no spider instance for proxy request"
-                        .toByteArray(Charsets.UTF_8),
+                    ByteArray(0),
                     emptyMap()
                 )
             } else {
                 try {
-                    val value = synchronized(instance) {
-                        invokeProxyMethod(instance, params)
-                    }
-                    proxyResultParts(value)
+                    syncPanConfig()
+                    proxyResultParts(invokeProxy(params))
                 } catch (t: Throwable) {
                     ProxyParts(
                         500,
@@ -1270,6 +1660,82 @@ object SpiderJarEngine {
             if (match != null) return match.second
         }
         return lastUsedInstance
+    }
+
+    private fun loadersSnapshot(): List<ClassLoader> =
+        synchronized(cacheLock) { loaders.values.toList() }
+
+    /**
+     * Proxy dispatch (v0.28.7, FongMi order): a siteKey parameter
+     * selects a cached instance; otherwise each loaded jar's
+     * static `ProxyOrigin.proxy(Map)` is tried, then each jar's
+     * static `Proxy.proxy(Map)`, then the most recently used
+     * instance. v0.28.6 only ever called the last instance, so
+     * jars whose proxy lives in the static class (the mainstream
+     * pan shape) never answered. A static proxy returning null
+     * means “not mine” and the next jar is tried. Every call runs
+     * with the jar loader as TCCL.
+     */
+    private fun invokeProxy(params: HashMap<String, String>): Any? {
+        val siteKey = params["siteKey"] ?: params["__siteKey"]
+        val api = params["__api"]
+        if (!siteKey.isNullOrEmpty() || !api.isNullOrEmpty()) {
+            val instance = proxyTargetInstance(params)
+                ?: throw SpiderException(
+                    "no spider instance for proxy request"
+                )
+            return synchronized(instance) {
+                withContextClassLoader(instance.javaClass.classLoader) {
+                    invokeProxyMethod(instance, params)
+                }
+            }
+        }
+        var lastError: Throwable? = null
+        for (className in listOf(
+            "com.github.catvod.spider.ProxyOrigin",
+            "com.github.catvod.spider.Proxy"
+        )) {
+            for (loader in loadersSnapshot()) {
+                val cls = try {
+                    loader.loadClass(className)
+                } catch (_: Throwable) {
+                    continue
+                }
+                val method = cls.declaredMethods.firstOrNull {
+                    it.name == "proxy" && it.parameterCount == 1 &&
+                        java.lang.reflect.Modifier.isStatic(it.modifiers) &&
+                        Map::class.java.isAssignableFrom(
+                            it.parameterTypes[0]
+                        )
+                } ?: continue
+                try {
+                    method.isAccessible = true
+                    val value = withContextClassLoader(loader) {
+                        method.invoke(null, HashMap(params))
+                    }
+                    if (value != null) return value
+                } catch (t: Throwable) {
+                    lastError =
+                        (t as? InvocationTargetException)
+                            ?.targetException ?: t
+                    Log.w(
+                        TAG,
+                        "static proxy $className failed: " +
+                            readable(lastError)
+                    )
+                }
+            }
+        }
+        val instance = lastUsedInstance
+        if (instance != null) {
+            return synchronized(instance) {
+                withContextClassLoader(instance.javaClass.classLoader) {
+                    invokeProxyMethod(instance, params)
+                }
+            }
+        }
+        if (lastError != null) throw SpiderException(readable(lastError))
+        throw SpiderException("no spider instance for proxy request")
     }
 
     private fun invokeProxyMethod(

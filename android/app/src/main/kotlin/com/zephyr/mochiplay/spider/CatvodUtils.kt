@@ -26,6 +26,7 @@ object SpiderHttp {
 
     private const val TAG = "SpiderJar"
     private const val TIMEOUT_MS = 15_000
+    private const val MAX_BODY_BYTES = 64L * 1024 * 1024
     const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
@@ -135,8 +136,28 @@ object SpiderHttp {
                         } else {
                             input
                         }
+                    // Cap materialised bodies (v0.28.5): spiders
+                    // downloading a Go service binary through
+                    // bytes() pulled the whole file into heap and
+                    // OOM-crashed the app. 64MB is far above any
+                    // legitimate spider reply; beyond it, fail
+                    // soft with an empty body + log.
                     val out = ByteArrayOutputStream()
-                    source.copyTo(out)
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = source.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_BODY_BYTES) {
+                            Log.w(
+                                TAG,
+                                "SpiderHttp body over ${MAX_BODY_BYTES / 1024 / 1024}MB cap, dropping: $current"
+                            )
+                            return@use ByteArray(0)
+                        }
+                        out.write(buf, 0, n)
+                    }
                     out.toByteArray()
                 } ?: ByteArray(0)
                 val charset = conn.contentType

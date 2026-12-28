@@ -1880,6 +1880,7 @@ class JsonCatalogParser {
     // enables Spider jar support and approves this exact jar.
     final (spiderJarUrl, spiderJarMd5) = parseSpiderField(
       root['spider']?.toString() ?? '',
+      baseUrl: baseUrl,
     );
 
     // Config-level vip flags (v0.27): root `flags` list is what
@@ -1916,18 +1917,27 @@ class JsonCatalogParser {
             ...HeaderUtils.fromConfigMap(_extMap(extRaw)),
             ...HeaderUtils.fromConfigMap(m),
           },
-          ext: _extString(extRaw),
+          ext: resolveExtPaths(_extString(extRaw), baseUrl: baseUrl),
           searchable: _boolField(m['searchable'], true),
           quickSearch: _boolField(m['quickSearch'], false),
           filterable: _boolField(m['filterable'], true),
           categories: _categories(m['categories']),
+          // Site jar overrides the global spider as a pair (v0.28.1):
+          // inheriting the global md5 for a site-level jar URL made
+          // ensureJar reject the download on md5 mismatch.
           jarUrl: () {
-            final (u, _) = parseSpiderField(_str(m, ['jar']));
+            final (u, _) = parseSpiderField(
+              _str(m, ['jar']),
+              baseUrl: baseUrl,
+            );
             return u.isNotEmpty ? u : spiderJarUrl;
           }(),
           jarMd5: () {
-            final (_, d) = parseSpiderField(_str(m, ['jar']));
-            return d.isNotEmpty ? d : spiderJarMd5;
+            final (u, d) = parseSpiderField(
+              _str(m, ['jar']),
+              baseUrl: baseUrl,
+            );
+            return u.isNotEmpty ? d : spiderJarMd5;
           }(),
           vipFlags: {
             ...configFlags,
@@ -1987,14 +1997,47 @@ class JsonCatalogParser {
     );
   }
 
-  /// Parse a TVBox `spider`/`jar` field: `url;md5=xxxx`, `url;xxxx`
-  /// or a bare URL. Returns (url, md5-lowercase).
-  static (String, String) parseSpiderField(String raw) {
+  /// Resolve relative path segments in a spider `ext` against the
+  /// config URL (v0.28.1, FongMi Decoder.getExt behaviour): exts
+  /// like `./lib/wogg.json` or
+  /// `token$$$./lib/token.json$$$1` only work when the spider
+  /// receives an absolute URL. Segments that are not relative
+  /// paths (URLs, `file://…`, plain flags) pass through verbatim.
+  static String resolveExtPaths(String ext, {String baseUrl = ''}) {
+    if (ext.isEmpty || baseUrl.trim().isEmpty) return ext;
+    if (ext.trimLeft().startsWith('{') || ext.trimLeft().startsWith('[')) {
+      return ext;
+    }
+    return ext
+        .split(r'$$$')
+        .map((segment) {
+          final s = segment.trim();
+          if (s.startsWith('./') || s.startsWith('../')) {
+            final resolved = resolveSiteUrl(s, baseUrl: baseUrl);
+            return resolved.isEmpty ? segment : resolved;
+          }
+          return segment;
+        })
+        .join(r'$$$');
+  }
+
+  /// Parse a TVBox `spider`/`jar` field: `url;md5=xxxx`,
+  /// `url;md5;xxxx`, `url;xxxx` or a bare URL. Relative jar paths
+  /// (`./jar/fty.jar`, common in FongMi configs) resolve against
+  /// [baseUrl] (v0.28.1). Returns (url, md5-lowercase).
+  static (String, String) parseSpiderField(
+    String raw, {
+    String baseUrl = '',
+  }) {
     final text = raw.trim();
     if (text.isEmpty) return ('', '');
     final parts = text.split(';').map((e) => e.trim()).toList();
     var url = parts.first;
     if (url.startsWith('//')) url = 'https:$url';
+    if (!url.contains('://') && baseUrl.trim().isNotEmpty) {
+      final resolved = resolveSiteUrl(url, baseUrl: baseUrl);
+      if (resolved.isNotEmpty) url = resolved;
+    }
     var md5 = '';
     for (final part in parts.skip(1)) {
       final lower = part.toLowerCase();

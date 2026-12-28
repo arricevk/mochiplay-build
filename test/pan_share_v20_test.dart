@@ -336,7 +336,7 @@ void main() {
     });
   });
 
-  group('PanShare.resolve skeleton', () {
+  group('PanShare.resolve wired', () {
     final info = PanShare.detect('shareId123', flag: '夸克4K')!;
 
     test('no account -> needLogin with human message', () async {
@@ -348,14 +348,14 @@ void main() {
       expect(r.shareUrl, contains('pan.quark.cn'));
     });
 
-    test('logged in -> needTransfer, never fabricated ready', () async {
+    test('logged in -> attempts driver resolve, never fabricated ready', () async {
       final r = await PanShare.resolve(
         info,
         accounts: const [
           CloudAccount(kind: CloudKind.quark, credential: 'cookie-x'),
         ],
       );
-      expect(r.status, PanResolveStatus.needTransfer);
+      expect(r.status, PanResolveStatus.failed);
       expect(r.isReady, isFalse);
       expect(r.url, isEmpty);
     });

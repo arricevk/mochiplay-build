@@ -121,6 +121,21 @@ class ErrorLog {
     } catch (_) {}
   }
 
+  /// Synchronous breadcrumb (v0.28.6): written + flushed before
+  /// risky native steps (mpv open) so a hard crash still leaves
+  /// the last stage in the log the user can export from
+  /// 设置 → 错误日志. Async record() may never flush before a
+  /// native crash. Callers must not include credentials or full
+  /// signed URLs — stage + host only.
+  static void breadcrumb(String stage, [String detail = '']) {
+    try {
+      final line =
+          '[${DateTime.now().toIso8601String()}] breadcrumb: $stage'
+          '${detail.isEmpty ? '' : ' $detail'}\n---\n';
+      _file.writeAsStringSync(line, mode: FileMode.append, flush: true);
+    } catch (_) {}
+  }
+
   static Future<String> read() async {
     try {
       final f = _file;
