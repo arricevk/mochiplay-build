@@ -417,13 +417,11 @@ class _FloatingNav extends StatelessWidget {
     final bar = Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
       decoration: BoxDecoration(
-        color: smooth
-            ? theme.colorScheme.surface
-            : theme.colorScheme.surface.withValues(alpha: 0.92),
+color: const Color(0xFFF5E6C8),
         borderRadius: navRadius,
         border: Border.all(
           color: dark ? MochiColors.hairlineDark : MochiColors.hairlineLight,
-          width: 1.2,
+          width: 3,
         ),
         boxShadow: smooth
             ? null
@@ -452,11 +450,7 @@ class _FloatingNav extends StatelessWidget {
                   decoration: BoxDecoration(
                     // Candy block selection (v0.28.24): each tab
                     // lights up in its own pastel block colour.
-                    color: index == i
-                        ? (dark
-                              ? theme.colorScheme.primaryContainer
-                              : MochiColors.candyFor(i))
-                        : null,
+color: index == i ? const Color(0xFFFFD166) : null,
                     borderRadius: BorderRadius.circular(22),
                     boxShadow: index == i && !smooth
                         ? [
@@ -475,11 +469,7 @@ class _FloatingNav extends StatelessWidget {
                       Icon(
                         _items[i].$1,
                         size: 22,
-                        color: index == i
-                            ? (dark
-                                  ? theme.colorScheme.onPrimaryContainer
-                                  : MochiColors.ink)
-                            : theme.colorScheme.onSurfaceVariant,
+color: MochiColors.ink,
                       ),
                       const SizedBox(height: 2),
                       Text(
@@ -489,11 +479,7 @@ class _FloatingNav extends StatelessWidget {
                           fontWeight: index == i
                               ? FontWeight.w700
                               : FontWeight.w500,
-                          color: index == i
-                              ? (dark
-                                    ? theme.colorScheme.onPrimaryContainer
-                                    : MochiColors.ink)
-                              : theme.colorScheme.onSurfaceVariant,
+color: MochiColors.ink,
                         ),
                       ),
                     ],

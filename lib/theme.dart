@@ -69,17 +69,17 @@ class MochiColors {
   static const magenta = Color(0xFFD81B60); // 灰玫瑰
   static const cream = Color(0xFFFFF6EC); // 中性暖白底
   static const paper = Color(0xFFFFFDF8); // 纯白卡面
-  static const ink = Color(0xFF3E2723); // 中性深灰正文 (not brown)
-  static const inkSoft = Color(0xFF6D4C41); // 次要文字 (light)
-  static const offWhite = Color(0xFFECEEF0); // 深色正文 (not pure white)
-  static const offWhiteSoft = Color(0xFFAEB4BA); // 次要文字 (dark)
+  static const ink = Color(0xFF1B2A4A); // 中性深灰正文 (not brown)
+  static const inkSoft = Color(0xFFB9C6E4); // 次要文字 (light)
+  static const offWhite = Color(0xFFFFF3D6); // 深色正文 (not pure white)
+  static const offWhiteSoft = Color(0xFFB9C6E4); // 次要文字 (dark)
   static const night = Color(0xFF211A24); // 深色底
   static const nightCard = Color(0xFF2E2433); // 深色卡面
   static const nightCard2 = Color(0xFF3A2E42); // 深色次级面
 
   /// 0.5dp hairline colours (card / input / chip outlines).
-  static const hairlineLight = Color(0xFFF3D9C8);
-  static const hairlineDark = Color(0xFF4A3548);
+  static const hairlineLight = Color(0xFFF5E6C8);
+  static const hairlineDark = Color(0xFFF5E6C8);
 
   static const peach = tangerine;
   static const mint = teal;
@@ -102,12 +102,8 @@ class MochiColors {
   /// Candy block palette (v0.28.24 方案二）: category / nav tiles
   /// cycle these pastel fills with deep ink text.
   static const candyBlocks = <Color>[
-    Color(0xFFF8BBD0),
-    Color(0xFFFFE082),
-    Color(0xFFBBDEFB),
-    Color(0xFFC8E6C9),
-    Color(0xFFE1BEE7),
-    Color(0xFFFFCCBC),
+    Color(0xFFFFD166), Color(0xFFFF8A65), Color(0xFF64B5F6),
+    Color(0xFF81C784), Color(0xFFBA68C8), Color(0xFFF06292),
   ];
   static Color candyFor(int index) =>
       candyBlocks[index.abs() % candyBlocks.length];
@@ -133,57 +129,17 @@ typedef _Palette = ({
 });
 
 const _lightPalettes = <ThemeStyle, _Palette>{
-  ThemeStyle.cute: (
-    background: Color(0xFFFFF6EC),
-    surface: Color(0xFFFFFDF8),
-    primary: Color(0xFFC2185B),
-    secondary: Color(0xFF6A4C93),
-  ),
-  ThemeStyle.glass: (
-    background: Color(0xFFF3F8FF),
-    surface: Color(0xFFFFFDF8),
-    primary: Color(0xFF1565C0),
-    secondary: Color(0xFFC2185B),
-  ),
-  ThemeStyle.crystal: (
-    background: Color(0xFFF0FAF8),
-    surface: Color(0xFFFFFDF8),
-    primary: Color(0xFF00695C),
-    secondary: Color(0xFFAD1457),
-  ),
-  ThemeStyle.spring: (
-    background: Color(0xFFF4FAEC),
-    surface: Color(0xFFFFFDF8),
-    primary: Color(0xFF2E7D32),
-    secondary: Color(0xFFBF360C),
-  ),
+  ThemeStyle.cute: (background: Color(0xFF0D1730), surface: Color(0xFF18264A), primary: Color(0xFFFFD166), secondary: Color(0xFF7FB2F0)),
+  ThemeStyle.glass: (background: Color(0xFF0B1B33), surface: Color(0xFF16294D), primary: Color(0xFF8EC5FF), secondary: Color(0xFFFFD166)),
+  ThemeStyle.crystal: (background: Color(0xFF0A2426), surface: Color(0xFF14373A), primary: Color(0xFF7FE0C3), secondary: Color(0xFFFFD166)),
+  ThemeStyle.spring: (background: Color(0xFF12261A), surface: Color(0xFF1D3A28), primary: Color(0xFFA5D6A7), secondary: Color(0xFFFFCC80)),
 };
 
 const _darkPalettes = <ThemeStyle, _Palette>{
-  ThemeStyle.cute: (
-    background: Color(0xFF211A24),
-    surface: Color(0xFF2E2433),
-    primary: Color(0xFFF48FB1),
-    secondary: Color(0xFFCE93D8),
-  ),
-  ThemeStyle.glass: (
-    background: Color(0xFF18202B),
-    surface: Color(0xFF243040),
-    primary: Color(0xFF90CAF9),
-    secondary: Color(0xFFF48FB1),
-  ),
-  ThemeStyle.crystal: (
-    background: Color(0xFF162625),
-    surface: Color(0xFF223836),
-    primary: Color(0xFF80CBC4),
-    secondary: Color(0xFFF48FB1),
-  ),
-  ThemeStyle.spring: (
-    background: Color(0xFF1B2618),
-    surface: Color(0xFF2A3826),
-    primary: Color(0xFFA5D6A7),
-    secondary: Color(0xFFFFCC80),
-  ),
+  ThemeStyle.cute: (background: Color(0xFF081126), surface: Color(0xFF122040), primary: Color(0xFFFFD166), secondary: Color(0xFF7FB2F0)),
+  ThemeStyle.glass: (background: Color(0xFF07162B), surface: Color(0xFF10233F), primary: Color(0xFF8EC5FF), secondary: Color(0xFFFFD166)),
+  ThemeStyle.crystal: (background: Color(0xFF061D1F), surface: Color(0xFF0F2F31), primary: Color(0xFF7FE0C3), secondary: Color(0xFFFFD166)),
+  ThemeStyle.spring: (background: Color(0xFF0C1F13), surface: Color(0xFF17301F), primary: Color(0xFFA5D6A7), secondary: Color(0xFFFFCC80)),
 };
 
 ThemeData mochiTheme({
@@ -194,38 +150,32 @@ ThemeData mochiTheme({
   bool smooth = false,
 }) {
   final palette = (dark ? _darkPalettes : _lightPalettes)[style]!;
-  final onSurface = dark ? MochiColors.offWhite : MochiColors.ink;
-  final onSurfaceVariant = dark
-      ? MochiColors.offWhiteSoft
-      : MochiColors.inkSoft;
+  final onSurface = MochiColors.offWhite;
+  final onSurfaceVariant = MochiColors.offWhiteSoft;
   // Light: white on the deep primary. Dark: ink on the muted primary.
-  final onPrimary = dark ? MochiColors.ink : Colors.white;
+  final onPrimary = MochiColors.ink;
   final hairline = dark ? MochiColors.hairlineDark : MochiColors.hairlineLight;
   final scheme =
       ColorScheme.fromSeed(
         seedColor: palette.primary,
-        brightness: dark ? Brightness.dark : Brightness.light,
+        brightness: Brightness.dark, // scheme1 navy always
       ).copyWith(
         primary: palette.primary,
         onPrimary: onPrimary,
         primaryContainer: Color.lerp(
           palette.primary,
           palette.background,
-          dark ? 0.78 : 0.86,
+          0.78,
         ),
-        onPrimaryContainer: dark
-            ? Color.lerp(palette.primary, Colors.white, 0.25)
-            : Color.lerp(palette.primary, MochiColors.ink, 0.45),
+onPrimaryContainer: Color.lerp(palette.primary, Colors.white, 0.35),
         secondary: palette.secondary,
         onSecondary: onPrimary,
         secondaryContainer: Color.lerp(
           palette.secondary,
           palette.background,
-          dark ? 0.78 : 0.86,
+          0.78,
         ),
-        onSecondaryContainer: dark
-            ? Color.lerp(palette.secondary, Colors.white, 0.25)
-            : Color.lerp(palette.secondary, MochiColors.ink, 0.45),
+onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
         surface: palette.surface,
         onSurface: onSurface,
         onSurfaceVariant: onSurfaceVariant,
@@ -266,7 +216,7 @@ ThemeData mochiTheme({
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.card),
-        side: BorderSide(color: hairline, width: 1.2),
+        side: BorderSide(color: hairline, width: 3),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
@@ -274,12 +224,12 @@ ThemeData mochiTheme({
       fillColor: palette.surface,
       hintStyle: TextStyle(color: onSurfaceVariant),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(24),
-        borderSide: BorderSide(color: hairline, width: 1.2),
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide(color: hairline, width: 3),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(24),
-        borderSide: BorderSide(color: hairline, width: 1.2),
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide(color: hairline, width: 3),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(24),
@@ -293,7 +243,7 @@ ThemeData mochiTheme({
         borderRadius: BorderRadius.circular(MochiRadius.label),
       ),
       side: BorderSide(color: hairline, width: 1),
-      backgroundColor: dark ? palette.surface : const Color(0xFFFFF1DE),
+      backgroundColor: palette.surface,
       selectedColor: palette.primary,
       labelStyle: TextStyle(fontWeight: FontWeight.w600, color: onSurface),
       secondaryLabelStyle: TextStyle(
@@ -387,17 +337,17 @@ class MochiBackground extends StatelessWidget {
   final Widget child;
 
   static const _lightGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFFFFF6EC), Color(0xFFFFE8F0)],
-    ThemeStyle.glass: [Color(0xFFF3F8FF), Color(0xFFFFF0E6)],
-    ThemeStyle.crystal: [Color(0xFFF0FAF8), Color(0xFFFFF3E0)],
-    ThemeStyle.spring: [Color(0xFFF4FAEC), Color(0xFFFFF6EC)],
+    ThemeStyle.cute: [Color(0xFF0D1730), Color(0xFF13234A)],
+    ThemeStyle.glass: [Color(0xFF0B1B33), Color(0xFF10294D)],
+    ThemeStyle.crystal: [Color(0xFF0A2426), Color(0xFF103638)],
+    ThemeStyle.spring: [Color(0xFF12261A), Color(0xFF1A3624)],
   };
 
   static const _darkGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFF211A24), Color(0xFF2A1E2E)],
-    ThemeStyle.glass: [Color(0xFF18202B), Color(0xFF1E2A38)],
-    ThemeStyle.crystal: [Color(0xFF162625), Color(0xFF1C3331)],
-    ThemeStyle.spring: [Color(0xFF1B2618), Color(0xFF24331F)],
+    ThemeStyle.cute: [Color(0xFF081126), Color(0xFF0E1E42)],
+    ThemeStyle.glass: [Color(0xFF07162B), Color(0xFF0D2445)],
+    ThemeStyle.crystal: [Color(0xFF061D1F), Color(0xFF0B2E30)],
+    ThemeStyle.spring: [Color(0xFF0C1F13), Color(0xFF14301D)],
   };
 
   @override

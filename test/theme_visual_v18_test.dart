@@ -63,7 +63,7 @@ void main() {
                 .last
                 .decoration!
             as BoxDecoration;
-    expect(inner.border!.top.width, 1.2);
+    expect(inner.border!.top.width, 3);
     expect(inner.border!.top.color, MochiColors.hairlineLight);
   });
 
@@ -77,7 +77,7 @@ void main() {
         matching: find.byType(Material),
       ),
     );
-    expect(material.color, const Color(0xFFFFFDF8));
+    expect(material.color, const Color(0xFF18264A));
     expect(material.color!.a, 1.0);
   });
 

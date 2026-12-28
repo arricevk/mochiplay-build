@@ -82,7 +82,7 @@ class PosterCard extends StatelessWidget {
           children: [
             Expanded(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+                padding: const EdgeInsets.fromLTRB(7, 7, 7, 0),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(17),
                   child: Stack(
@@ -150,7 +150,7 @@ class PosterCard extends StatelessWidget {
                                 const Icon(
                                   Icons.star_rounded,
                                   size: 11,
-                                  color: Color(0xFFE3C878),
+                                  color: Color(0xFF1B2A4A),
                                 ),
                                 const SizedBox(width: 2),
                                 Text(
@@ -174,14 +174,10 @@ class PosterCard extends StatelessWidget {
             // height. Episode count already rides the corner
             // badge, so the subtitle is just group · year.
             Container(
-              margin: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+              margin: const EdgeInsets.fromLTRB(7, 5, 7, 7),
               padding: const EdgeInsets.fromLTRB(7, 3, 7, 4),
               decoration: BoxDecoration(
-                color: Color.lerp(
-                  MochiColors.pairFor(entry.title).$2,
-                  Theme.of(context).colorScheme.surface,
-                  Theme.of(context).brightness == Brightness.dark ? 0.72 : 0.62,
-                ),
+                color: MochiColors.pairFor(entry.title).$1,
                 borderRadius: BorderRadius.circular(13),
               ),
               child: Column(
@@ -196,9 +192,10 @@ class PosterCard extends StatelessWidget {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w800,
                       fontSize: 13,
                       height: 1.15,
+                      color: Colors.white,
                     ),
                   ),
                   // Long titles take two lines; drop the
@@ -220,7 +217,7 @@ class PosterCard extends StatelessWidget {
                         fontSize: 10,
                         height: 1.15,
                         fontWeight: FontWeight.w500,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        color: Colors.white70,
                       ),
                     ),
                   ],

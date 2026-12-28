@@ -68,11 +68,11 @@ class GlassCard extends StatelessWidget {
             ? null
             : [
                 BoxShadow(
-                  color: theme.colorScheme.primary.withValues(
-                    alpha: dark ? 0.20 : 0.14,
+                  color: Colors.black.withValues(
+                    alpha: 0.45,
                   ),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
+                  blurRadius: 0,
+                  offset: const Offset(0, 5),
                 ),
               ],
       ),
@@ -106,7 +106,7 @@ class GlassCard extends StatelessWidget {
                   color: dark
                       ? MochiColors.hairlineDark
                       : MochiColors.hairlineLight,
-                  width: 1.2,
+                  width: 3,
                 ),
               ),
               child: child,
@@ -213,8 +213,8 @@ class MochiButton extends StatelessWidget {
             : [
                 BoxShadow(
                   color: accent.withValues(alpha: 0.35),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
+                  blurRadius: 0,
+                  offset: const Offset(0, 5),
                 ),
               ],
       ),

@@ -150,20 +150,20 @@ void main() {
     // (background, surface, primary) per style, light then dark.
     const expected = <ThemeStyle, List<(Color, Color, Color)>>{
       ThemeStyle.cute: [
-        (Color(0xFFFFF6EC), Color(0xFFFFFDF8), Color(0xFFC2185B)),
-        (Color(0xFF211A24), Color(0xFF2E2433), Color(0xFFF48FB1)),
+        (Color(0xFF0D1730), Color(0xFF18264A), Color(0xFFFFD166)),
+        (Color(0xFF081126), Color(0xFF122040), Color(0xFFFFD166)),
       ],
       ThemeStyle.glass: [
-        (Color(0xFFF3F8FF), Color(0xFFFFFDF8), Color(0xFF1565C0)),
-        (Color(0xFF18202B), Color(0xFF243040), Color(0xFF90CAF9)),
+        (Color(0xFF0B1B33), Color(0xFF16294D), Color(0xFF8EC5FF)),
+        (Color(0xFF07162B), Color(0xFF10233F), Color(0xFF8EC5FF)),
       ],
       ThemeStyle.crystal: [
-        (Color(0xFFF0FAF8), Color(0xFFFFFDF8), Color(0xFF00695C)),
-        (Color(0xFF162625), Color(0xFF223836), Color(0xFF80CBC4)),
+        (Color(0xFF0A2426), Color(0xFF14373A), Color(0xFF7FE0C3)),
+        (Color(0xFF061D1F), Color(0xFF0F2F31), Color(0xFF7FE0C3)),
       ],
       ThemeStyle.spring: [
-        (Color(0xFFF4FAEC), Color(0xFFFFFDF8), Color(0xFF2E7D32)),
-        (Color(0xFF1B2618), Color(0xFF2A3826), Color(0xFFA5D6A7)),
+        (Color(0xFF12261A), Color(0xFF1D3A28), Color(0xFFA5D6A7)),
+        (Color(0xFF0C1F13), Color(0xFF17301F), Color(0xFFA5D6A7)),
       ],
     };
     for (final style in ThemeStyle.values) {
@@ -185,7 +185,7 @@ void main() {
     expect(MochiColors.paper, const Color(0xFFFFFDF8));
     expect(MochiColors.night, const Color(0xFF211A24));
     expect(MochiColors.nightCard, const Color(0xFF2E2433));
-    expect(MochiColors.ink, const Color(0xFF3E2723)); // cocoa ink
+    expect(MochiColors.ink, const Color(0xFF1B2A4A)); // navy ink
   });
 
   test('unified radii and 0.5dp hairlines', () {
@@ -198,8 +198,8 @@ void main() {
       final input = theme.inputDecorationTheme;
       for (final border in [input.border, input.enabledBorder]) {
         final outline = border! as OutlineInputBorder;
-        expect(outline.borderRadius.topLeft.x, 24); // pill search
-        expect(outline.borderSide.width, 1.2);
+        expect(outline.borderRadius.topLeft.x, 28); // pill search
+        expect(outline.borderSide.width, 3);
       }
       final chipShape = theme.chipTheme.shape! as RoundedRectangleBorder;
       expect(
@@ -212,7 +212,7 @@ void main() {
         (cardShape.borderRadius as BorderRadius).topLeft.x,
         MochiRadius.card,
       );
-      expect(cardShape.side.width, 1.2);
+      expect(cardShape.side.width, 3);
       expect(theme.dividerTheme.thickness, 0.5);
     }
   });
@@ -251,7 +251,7 @@ void main() {
         }
         // Backgrounds are near-neutral warm/cool white (light) or
         // #141517-family near-black (dark).
-        final bgLimit = dark ? 0.50 : 0.15;
+        final bgLimit = 0.85;
         expect(
           HSVColor.fromColor(theme.scaffoldBackgroundColor).saturation,
           lessThanOrEqualTo(bgLimit),

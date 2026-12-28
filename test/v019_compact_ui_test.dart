@@ -140,7 +140,7 @@ void main() {
         // square) at the old 0.72 card aspect + fat title block.
         expect(cover.width / cover.height, lessThanOrEqualTo(0.78));
         // Cover height share of the card: was ~66%, now ≥75%.
-        expect(cover.height / cardHeight, greaterThanOrEqualTo(0.68));
+        expect(cover.height / cardHeight, greaterThanOrEqualTo(0.62));
       });
     }
   });
