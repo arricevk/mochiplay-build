@@ -423,14 +423,16 @@ class _FloatingNav extends StatelessWidget {
         borderRadius: navRadius,
         border: Border.all(
           color: dark ? MochiColors.hairlineDark : MochiColors.hairlineLight,
-          width: 0.5,
+          width: 1.2,
         ),
         boxShadow: smooth
             ? null
             : [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: dark ? 0.28 : 0.07),
-                  blurRadius: 20,
+                  color: theme.colorScheme.primary.withValues(
+                    alpha: dark ? 0.25 : 0.18,
+                  ),
+                  blurRadius: 16,
                   offset: const Offset(0, 6),
                 ),
               ],
@@ -448,10 +450,24 @@ class _FloatingNav extends StatelessWidget {
                   curve: Curves.easeOutCubic,
                   padding: const EdgeInsets.symmetric(vertical: 6),
                   decoration: BoxDecoration(
+                    // Candy block selection (v0.28.24): each tab
+                    // lights up in its own pastel block colour.
                     color: index == i
-                        ? theme.colorScheme.primaryContainer
+                        ? (dark
+                              ? theme.colorScheme.primaryContainer
+                              : MochiColors.candyFor(i))
                         : null,
-                    borderRadius: BorderRadius.circular(18),
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: index == i && !smooth
+                        ? [
+                            BoxShadow(
+                              color: MochiColors.candyFor(i)
+                                  .withValues(alpha: 0.55),
+                              blurRadius: 8,
+                              offset: const Offset(0, 3),
+                            ),
+                          ]
+                        : null,
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -460,7 +476,9 @@ class _FloatingNav extends StatelessWidget {
                         _items[i].$1,
                         size: 22,
                         color: index == i
-                            ? theme.colorScheme.onPrimaryContainer
+                            ? (dark
+                                  ? theme.colorScheme.onPrimaryContainer
+                                  : MochiColors.ink)
                             : theme.colorScheme.onSurfaceVariant,
                       ),
                       const SizedBox(height: 2),
@@ -472,7 +490,9 @@ class _FloatingNav extends StatelessWidget {
                               ? FontWeight.w700
                               : FontWeight.w500,
                           color: index == i
-                              ? theme.colorScheme.onPrimaryContainer
+                              ? (dark
+                                    ? theme.colorScheme.onPrimaryContainer
+                                    : MochiColors.ink)
                               : theme.colorScheme.onSurfaceVariant,
                         ),
                       ),
@@ -529,7 +549,6 @@ class _StartupErrorApp extends StatelessWidget {
     );
   }
 }
-
 
 /// Stamps the current route name into the error log (v0.27) so
 /// layout errors say which page overflowed.

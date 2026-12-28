@@ -27,17 +27,17 @@ import 'settings.dart';
 
 /// Unified corner radii (v0.18).
 abstract final class MochiRadius {
-  static const double card = 16;
-  static const double button = 10;
+  static const double card = 22;
+  static const double button = 16;
 
   /// Chips / small labels share the button radius.
-  static const double label = 10;
+  static const double label = 14;
 
   /// Bottom floating navigation capsule.
-  static const double nav = 24;
+  static const double nav = 32;
 
   /// Tiny poster corner badges.
-  static const double badge = 8;
+  static const double badge = 10;
 }
 
 /// Whether the 流畅模式 (smooth / low-end) visual downgrade is on:
@@ -60,26 +60,26 @@ bool smoothVisualsEnabled(AppSettings settings, {bool? lowEndDevice}) =>
 class MochiColors {
   // Legacy names kept for existing widgets; values are the new
   // low-saturation system, so untouched pages follow automatically.
-  static const coral = Color(0xFF4F6B55); // 鼠尾草绿 (was terracotta)
-  static const tangerine = Color(0xFF7A6650); // 柔和焦糖灰
-  static const sunny = Color(0xFF8A764F); // 灰沙金
-  static const teal = Color(0xFF4C7268); // 灰桉叶
-  static const blue = Color(0xFF4E687E); // 雾霾蓝
-  static const violet = Color(0xFF666E7E); // 石板灰紫
-  static const magenta = Color(0xFF7D6570); // 灰玫瑰
-  static const cream = Color(0xFFF8F7F4); // 中性暖白底
-  static const paper = Color(0xFFFFFFFF); // 纯白卡面
-  static const ink = Color(0xFF23252A); // 中性深灰正文 (not brown)
-  static const inkSoft = Color(0xFF5F646B); // 次要文字 (light)
+  static const coral = Color(0xFFC2185B); // 鼠尾草绿 (was terracotta)
+  static const tangerine = Color(0xFF6A4C93); // 柔和焦糖灰
+  static const sunny = Color(0xFFF9A825); // 灰沙金
+  static const teal = Color(0xFF00897B); // 灰桉叶
+  static const blue = Color(0xFF1976D2); // 雾霾蓝
+  static const violet = Color(0xFF7B1FA2); // 石板灰紫
+  static const magenta = Color(0xFFD81B60); // 灰玫瑰
+  static const cream = Color(0xFFFFF6EC); // 中性暖白底
+  static const paper = Color(0xFFFFFDF8); // 纯白卡面
+  static const ink = Color(0xFF3E2723); // 中性深灰正文 (not brown)
+  static const inkSoft = Color(0xFF6D4C41); // 次要文字 (light)
   static const offWhite = Color(0xFFECEEF0); // 深色正文 (not pure white)
   static const offWhiteSoft = Color(0xFFAEB4BA); // 次要文字 (dark)
-  static const night = Color(0xFF141517); // 深色底
-  static const nightCard = Color(0xFF1E2024); // 深色卡面
-  static const nightCard2 = Color(0xFF26292E); // 深色次级面
+  static const night = Color(0xFF211A24); // 深色底
+  static const nightCard = Color(0xFF2E2433); // 深色卡面
+  static const nightCard2 = Color(0xFF3A2E42); // 深色次级面
 
   /// 0.5dp hairline colours (card / input / chip outlines).
-  static const hairlineLight = Color(0xFFE8E6E1);
-  static const hairlineDark = Color(0xFF2C2F34);
+  static const hairlineLight = Color(0xFFF3D9C8);
+  static const hairlineDark = Color(0xFF4A3548);
 
   static const peach = tangerine;
   static const mint = teal;
@@ -91,13 +91,26 @@ class MochiColors {
   /// contrast against the white placeholder letter.
   /// (Name kept from v3 for API compatibility.)
   static const boldPairs = <(Color, Color)>[
-    (Color(0xFF4F6B55), Color(0xFF5F7A63)), // sage
-    (Color(0xFF4E687E), Color(0xFF5B7186)), // haze blue
-    (Color(0xFF446A7A), Color(0xFF52798A)), // mist blue-grey
-    (Color(0xFF6B5B47), Color(0xFF7A6650)), // caramel grey
-    (Color(0xFF52705F), Color(0xFF5F7A63)), // grey-green
-    (Color(0xFF5E646B), Color(0xFF70767E)), // slate
+    (Color(0xFFC2185B), Color(0xFFAD1457)),
+    (Color(0xFF1565C0), Color(0xFF0D47A1)),
+    (Color(0xFF00796B), Color(0xFF00695C)),
+    (Color(0xFFD84315), Color(0xFFBF360C)),
+    (Color(0xFF7B1FA2), Color(0xFF6A1B9A)),
+    (Color(0xFF2E7D32), Color(0xFF1B5E20)),
   ];
+
+  /// Candy block palette (v0.28.24 方案二）: category / nav tiles
+  /// cycle these pastel fills with deep ink text.
+  static const candyBlocks = <Color>[
+    Color(0xFFF8BBD0),
+    Color(0xFFFFE082),
+    Color(0xFFBBDEFB),
+    Color(0xFFC8E6C9),
+    Color(0xFFE1BEE7),
+    Color(0xFFFFCCBC),
+  ];
+  static Color candyFor(int index) =>
+      candyBlocks[index.abs() % candyBlocks.length];
 
   static (Color, Color) pairFor(String seed) {
     var hash = 0;
@@ -120,62 +133,56 @@ typedef _Palette = ({
 });
 
 const _lightPalettes = <ThemeStyle, _Palette>{
-  // 可爱: warm-white + sage / caramel grey.
   ThemeStyle.cute: (
-    background: Color(0xFFF8F7F4),
-    surface: Color(0xFFFFFFFF),
-    primary: Color(0xFF4F6B55),
-    secondary: Color(0xFF7A6650),
+    background: Color(0xFFFFF6EC),
+    surface: Color(0xFFFFFDF8),
+    primary: Color(0xFFC2185B),
+    secondary: Color(0xFF6A4C93),
   ),
-  // 通透: cool-white + haze blue / slate grey.
   ThemeStyle.glass: (
-    background: Color(0xFFF5F7F8),
-    surface: Color(0xFFFFFFFF),
-    primary: Color(0xFF4E687E),
-    secondary: Color(0xFF5E6872),
+    background: Color(0xFFF3F8FF),
+    surface: Color(0xFFFFFDF8),
+    primary: Color(0xFF1565C0),
+    secondary: Color(0xFFC2185B),
   ),
-  // 晶莹剔透: mist white + mist blue-grey / grey-green.
   ThemeStyle.crystal: (
-    background: Color(0xFFF4F7F7),
-    surface: Color(0xFFFAFCFC),
-    primary: Color(0xFF446A7A),
-    secondary: Color(0xFF52705F),
+    background: Color(0xFFF0FAF8),
+    surface: Color(0xFFFFFDF8),
+    primary: Color(0xFF00695C),
+    secondary: Color(0xFFAD1457),
   ),
-  // 如沐春风: pale sprout white + deeper sage / caramel grey.
   ThemeStyle.spring: (
-    background: Color(0xFFF6F8F3),
-    surface: Color(0xFFFFFFFF),
-    primary: Color(0xFF435F3E),
-    secondary: Color(0xFF75644A),
+    background: Color(0xFFF4FAEC),
+    surface: Color(0xFFFFFDF8),
+    primary: Color(0xFF2E7D32),
+    secondary: Color(0xFFBF360C),
   ),
 };
 
 const _darkPalettes = <ThemeStyle, _Palette>{
-  // One near-black ground (#141517 family) + #1E2024-family cards;
-  // only a faint tint and the muted primary tell themes apart.
   ThemeStyle.cute: (
-    background: Color(0xFF141517),
-    surface: Color(0xFF1E2024),
-    primary: Color(0xFF9DB3A0), // muted sage
-    secondary: Color(0xFFABA28E), // muted caramel grey
+    background: Color(0xFF211A24),
+    surface: Color(0xFF2E2433),
+    primary: Color(0xFFF48FB1),
+    secondary: Color(0xFFCE93D8),
   ),
   ThemeStyle.glass: (
-    background: Color(0xFF141618),
-    surface: Color(0xFF1E2124),
-    primary: Color(0xFF97ACB9), // muted haze blue
-    secondary: Color(0xFFA2AAB3),
+    background: Color(0xFF18202B),
+    surface: Color(0xFF243040),
+    primary: Color(0xFF90CAF9),
+    secondary: Color(0xFFF48FB1),
   ),
   ThemeStyle.crystal: (
-    background: Color(0xFF141718),
-    surface: Color(0xFF1E2224),
-    primary: Color(0xFF94AEB6), // muted mist blue-grey
-    secondary: Color(0xFF9CA99E),
+    background: Color(0xFF162625),
+    surface: Color(0xFF223836),
+    primary: Color(0xFF80CBC4),
+    secondary: Color(0xFFF48FB1),
   ),
   ThemeStyle.spring: (
-    background: Color(0xFF141714),
-    surface: Color(0xFF1E221E),
-    primary: Color(0xFF9DB48F), // muted deeper sage
-    secondary: Color(0xFFB0B48E),
+    background: Color(0xFF1B2618),
+    surface: Color(0xFF2A3826),
+    primary: Color(0xFFA5D6A7),
+    secondary: Color(0xFFFFCC80),
   ),
 };
 
@@ -234,7 +241,19 @@ ThemeData mochiTheme({
     colorScheme: scheme,
     scaffoldBackgroundColor: palette.background,
     fontFamilyFallback: const ['Noto Sans CJK SC', 'PingFang SC', 'sans-serif'],
+    textTheme: const TextTheme(
+      headlineSmall: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 0.2),
+      titleLarge: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 0.2),
+      titleMedium: TextStyle(fontWeight: FontWeight.w700),
+      bodyMedium: TextStyle(height: 1.35),
+    ),
     appBarTheme: AppBarTheme(
+      titleTextStyle: TextStyle(
+        color: onSurface,
+        fontSize: 20,
+        fontWeight: FontWeight.w800,
+        letterSpacing: 0.3,
+      ),
       backgroundColor: Colors.transparent,
       foregroundColor: onSurface,
       elevation: 0,
@@ -242,11 +261,12 @@ ThemeData mochiTheme({
     ),
     cardTheme: CardThemeData(
       color: palette.surface,
-      elevation: 0,
+      elevation: smooth ? 0 : 3,
+      shadowColor: palette.primary.withValues(alpha: 0.18),
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.card),
-        side: hairlineSide,
+        side: BorderSide(color: hairline, width: 1.2),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
@@ -254,24 +274,26 @@ ThemeData mochiTheme({
       fillColor: palette.surface,
       hintStyle: TextStyle(color: onSurfaceVariant),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(MochiRadius.button),
-        borderSide: hairlineSide,
+        borderRadius: BorderRadius.circular(24),
+        borderSide: BorderSide(color: hairline, width: 1.2),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(MochiRadius.button),
-        borderSide: hairlineSide,
+        borderRadius: BorderRadius.circular(24),
+        borderSide: BorderSide(color: hairline, width: 1.2),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(MochiRadius.button),
-        borderSide: BorderSide(color: palette.primary, width: 1.2),
+        borderRadius: BorderRadius.circular(24),
+        borderSide: BorderSide(color: palette.primary, width: 2),
       ),
     ),
     chipTheme: ChipThemeData(
+      elevation: smooth ? 0 : 2,
+      shadowColor: palette.primary.withValues(alpha: 0.25),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.label),
       ),
-      side: hairlineSide,
-      backgroundColor: palette.surface,
+      side: BorderSide(color: hairline, width: 1),
+      backgroundColor: dark ? palette.surface : const Color(0xFFFFF1DE),
       selectedColor: palette.primary,
       labelStyle: TextStyle(fontWeight: FontWeight.w600, color: onSurface),
       secondaryLabelStyle: TextStyle(
@@ -282,14 +304,16 @@ ThemeData mochiTheme({
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         shape: buttonShape,
-        elevation: 0,
+        elevation: smooth ? 0 : 3,
+        shadowColor: palette.primary.withValues(alpha: 0.35),
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
       ),
     ),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
         shape: buttonShape,
-        elevation: smooth ? 0 : 1,
+        elevation: smooth ? 0 : 3,
+        shadowColor: palette.primary.withValues(alpha: 0.3),
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
       ),
     ),
@@ -363,17 +387,17 @@ class MochiBackground extends StatelessWidget {
   final Widget child;
 
   static const _lightGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFFF8F7F4), Color(0xFFF4F5F1)],
-    ThemeStyle.glass: [Color(0xFFF5F7F8), Color(0xFFF2F4F5)],
-    ThemeStyle.crystal: [Color(0xFFF4F7F7), Color(0xFFF1F5F4)],
-    ThemeStyle.spring: [Color(0xFFF6F8F3), Color(0xFFF3F6EE)],
+    ThemeStyle.cute: [Color(0xFFFFF6EC), Color(0xFFFFE8F0)],
+    ThemeStyle.glass: [Color(0xFFF3F8FF), Color(0xFFFFF0E6)],
+    ThemeStyle.crystal: [Color(0xFFF0FAF8), Color(0xFFFFF3E0)],
+    ThemeStyle.spring: [Color(0xFFF4FAEC), Color(0xFFFFF6EC)],
   };
 
   static const _darkGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFF141517), Color(0xFF121315)],
-    ThemeStyle.glass: [Color(0xFF141618), Color(0xFF121416)],
-    ThemeStyle.crystal: [Color(0xFF141718), Color(0xFF121517)],
-    ThemeStyle.spring: [Color(0xFF141714), Color(0xFF121511)],
+    ThemeStyle.cute: [Color(0xFF211A24), Color(0xFF2A1E2E)],
+    ThemeStyle.glass: [Color(0xFF18202B), Color(0xFF1E2A38)],
+    ThemeStyle.crystal: [Color(0xFF162625), Color(0xFF1C3331)],
+    ThemeStyle.spring: [Color(0xFF1B2618), Color(0xFF24331F)],
   };
 
   @override

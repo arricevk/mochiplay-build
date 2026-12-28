@@ -582,7 +582,11 @@ class VodContentFilterEditor extends StatelessWidget {
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w700,
-              color: selected ? scheme.onPrimary : scheme.onSurface,
+              color: selected
+                  ? scheme.onPrimary
+                  : (scheme.brightness == Brightness.dark
+                        ? scheme.onSurface
+                        : MochiColors.ink),
             ),
           ),
         ),
@@ -970,16 +974,32 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
           borderRadius: BorderRadius.circular(999),
           onTap: onTap,
           child: Container(
-            height: 28,
+            height: 32,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 11),
+            padding: const EdgeInsets.symmetric(horizontal: 13),
             decoration: BoxDecoration(
-              color: selected ? scheme.primary : scheme.surface,
-              borderRadius: BorderRadius.circular(999),
+              // Candy block (v0.28.24): unselected categories are
+              // pastel blocks cycling by label; selected is the
+              // deep primary with a raised shadow.
+              color: selected
+                  ? scheme.primary
+                  : (scheme.brightness == Brightness.dark
+                        ? scheme.surface
+                        : MochiColors.candyFor(label.hashCode)),
+              borderRadius: BorderRadius.circular(14),
               border: Border.all(
                 color: scheme.outlineVariant.withValues(alpha: 0.7),
-                width: 0.5,
+                width: 1,
               ),
+              boxShadow: selected
+                  ? [
+                      BoxShadow(
+                        color: scheme.primary.withValues(alpha: 0.35),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3),
+                      ),
+                    ]
+                  : null,
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -990,7 +1010,11 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: selected ? scheme.onPrimary : scheme.onSurface,
+                    color: selected
+                        ? scheme.onPrimary
+                        : (scheme.brightness == Brightness.dark
+                              ? scheme.onSurface
+                              : MochiColors.ink),
                   ),
                 ),
                 if (trailingIcon != null) ...[
@@ -998,7 +1022,11 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                   Icon(
                     trailingIcon,
                     size: 13,
-                    color: selected ? scheme.onPrimary : scheme.onSurface,
+                    color: selected
+                        ? scheme.onPrimary
+                        : (scheme.brightness == Brightness.dark
+                              ? scheme.onSurface
+                              : MochiColors.ink),
                   ),
                 ],
               ],
@@ -1350,10 +1378,7 @@ class _VodTabState extends State<VodTab> {
               _autoSwitchCooldownUntil = DateTime.now().add(
                 const Duration(minutes: 5),
               );
-              ErrorLog.breadcrumb(
-                'site-load',
-                '自动切换链失败，熔断 5 分钟（不再连环切换）',
-              );
+              ErrorLog.breadcrumb('site-load', '自动切换链失败，熔断 5 分钟（不再连环切换）');
             }
             setState(
               () => _siteError = failures.length == 1
@@ -2313,16 +2338,32 @@ class _VodTabState extends State<VodTab> {
           borderRadius: BorderRadius.circular(999),
           onTap: onTap,
           child: Container(
-            height: 28,
+            height: 32,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 11),
+            padding: const EdgeInsets.symmetric(horizontal: 13),
             decoration: BoxDecoration(
-              color: selected ? scheme.primary : scheme.surface,
-              borderRadius: BorderRadius.circular(999),
+              // Candy block (v0.28.24): unselected categories are
+              // pastel blocks cycling by label; selected is the
+              // deep primary with a raised shadow.
+              color: selected
+                  ? scheme.primary
+                  : (scheme.brightness == Brightness.dark
+                        ? scheme.surface
+                        : MochiColors.candyFor(label.hashCode)),
+              borderRadius: BorderRadius.circular(14),
               border: Border.all(
                 color: scheme.outlineVariant.withValues(alpha: 0.7),
-                width: 0.5,
+                width: 1,
               ),
+              boxShadow: selected
+                  ? [
+                      BoxShadow(
+                        color: scheme.primary.withValues(alpha: 0.35),
+                        blurRadius: 8,
+                        offset: const Offset(0, 3),
+                      ),
+                    ]
+                  : null,
             ),
             child: Text(
               label,
@@ -2330,7 +2371,11 @@ class _VodTabState extends State<VodTab> {
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w700,
-                color: selected ? scheme.onPrimary : scheme.onSurface,
+                color: selected
+                    ? scheme.onPrimary
+                    : (scheme.brightness == Brightness.dark
+                          ? scheme.onSurface
+                          : MochiColors.ink),
               ),
             ),
           ),

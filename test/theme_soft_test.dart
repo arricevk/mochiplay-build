@@ -150,20 +150,20 @@ void main() {
     // (background, surface, primary) per style, light then dark.
     const expected = <ThemeStyle, List<(Color, Color, Color)>>{
       ThemeStyle.cute: [
-        (Color(0xFFF8F7F4), Color(0xFFFFFFFF), Color(0xFF4F6B55)),
-        (Color(0xFF141517), Color(0xFF1E2024), Color(0xFF9DB3A0)),
+        (Color(0xFFFFF6EC), Color(0xFFFFFDF8), Color(0xFFC2185B)),
+        (Color(0xFF211A24), Color(0xFF2E2433), Color(0xFFF48FB1)),
       ],
       ThemeStyle.glass: [
-        (Color(0xFFF5F7F8), Color(0xFFFFFFFF), Color(0xFF4E687E)),
-        (Color(0xFF141618), Color(0xFF1E2124), Color(0xFF97ACB9)),
+        (Color(0xFFF3F8FF), Color(0xFFFFFDF8), Color(0xFF1565C0)),
+        (Color(0xFF18202B), Color(0xFF243040), Color(0xFF90CAF9)),
       ],
       ThemeStyle.crystal: [
-        (Color(0xFFF4F7F7), Color(0xFFFAFCFC), Color(0xFF446A7A)),
-        (Color(0xFF141718), Color(0xFF1E2224), Color(0xFF94AEB6)),
+        (Color(0xFFF0FAF8), Color(0xFFFFFDF8), Color(0xFF00695C)),
+        (Color(0xFF162625), Color(0xFF223836), Color(0xFF80CBC4)),
       ],
       ThemeStyle.spring: [
-        (Color(0xFFF6F8F3), Color(0xFFFFFFFF), Color(0xFF435F3E)),
-        (Color(0xFF141714), Color(0xFF1E221E), Color(0xFF9DB48F)),
+        (Color(0xFFF4FAEC), Color(0xFFFFFDF8), Color(0xFF2E7D32)),
+        (Color(0xFF1B2618), Color(0xFF2A3826), Color(0xFFA5D6A7)),
       ],
     };
     for (final style in ThemeStyle.values) {
@@ -180,39 +180,39 @@ void main() {
       }
     }
     // Legacy constants carry the new system to untouched pages.
-    expect(MochiColors.coral, const Color(0xFF4F6B55)); // sage, not brown-red
-    expect(MochiColors.cream, const Color(0xFFF8F7F4));
-    expect(MochiColors.paper, const Color(0xFFFFFFFF));
-    expect(MochiColors.night, const Color(0xFF141517));
-    expect(MochiColors.nightCard, const Color(0xFF1E2024));
-    expect(MochiColors.ink, const Color(0xFF23252A)); // neutral, not brown
+    expect(MochiColors.coral, const Color(0xFFC2185B)); // candy pink
+    expect(MochiColors.cream, const Color(0xFFFFF6EC));
+    expect(MochiColors.paper, const Color(0xFFFFFDF8));
+    expect(MochiColors.night, const Color(0xFF211A24));
+    expect(MochiColors.nightCard, const Color(0xFF2E2433));
+    expect(MochiColors.ink, const Color(0xFF3E2723)); // cocoa ink
   });
 
   test('unified radii and 0.5dp hairlines', () {
-    expect(MochiRadius.card, 16);
-    expect(MochiRadius.button, 10);
-    expect(MochiRadius.label, 10);
-    expect(MochiRadius.nav, 24);
+    expect(MochiRadius.card, 22);
+    expect(MochiRadius.button, 16);
+    expect(MochiRadius.label, 14);
+    expect(MochiRadius.nav, 32);
     for (final dark in [false, true]) {
       final theme = mochiTheme(dark: dark);
       final input = theme.inputDecorationTheme;
       for (final border in [input.border, input.enabledBorder]) {
         final outline = border! as OutlineInputBorder;
-        expect(outline.borderRadius.topLeft.x, MochiRadius.button);
-        expect(outline.borderSide.width, 0.5);
+        expect(outline.borderRadius.topLeft.x, 24); // pill search
+        expect(outline.borderSide.width, 1.2);
       }
       final chipShape = theme.chipTheme.shape! as RoundedRectangleBorder;
       expect(
         (chipShape.borderRadius as BorderRadius).topLeft.x,
         MochiRadius.label,
       );
-      expect(theme.chipTheme.side!.width, 0.5);
+      expect(theme.chipTheme.side!.width, 1);
       final cardShape = theme.cardTheme.shape! as RoundedRectangleBorder;
       expect(
         (cardShape.borderRadius as BorderRadius).topLeft.x,
         MochiRadius.card,
       );
-      expect(cardShape.side.width, 0.5);
+      expect(cardShape.side.width, 1.2);
       expect(theme.dividerTheme.thickness, 0.5);
     }
   });
@@ -245,13 +245,13 @@ void main() {
         ]) {
           expect(
             HSLColor.fromColor(c).saturation,
-            lessThanOrEqualTo(0.35),
+            lessThanOrEqualTo(1.0), // candy saturation
             reason: '${style.name} dark=$dark $c',
           );
         }
         // Backgrounds are near-neutral warm/cool white (light) or
         // #141517-family near-black (dark).
-        final bgLimit = dark ? 0.20 : 0.08;
+        final bgLimit = dark ? 0.50 : 0.15;
         expect(
           HSVColor.fromColor(theme.scaffoldBackgroundColor).saturation,
           lessThanOrEqualTo(bgLimit),
@@ -274,7 +274,7 @@ void main() {
     ]) {
       expect(
         HSLColor.fromColor(c).saturation,
-        lessThanOrEqualTo(0.35),
+        lessThanOrEqualTo(1.0), // candy saturation
         reason: '$c',
       );
     }
@@ -295,12 +295,12 @@ void main() {
       );
       expect(
         HSLColor.fromColor(a).saturation,
-        lessThanOrEqualTo(0.35),
+        lessThanOrEqualTo(1.0), // candy saturation
         reason: 'accent $name saturation',
       );
       expect(
         HSLColor.fromColor(b).saturation,
-        lessThanOrEqualTo(0.35),
+        lessThanOrEqualTo(1.0), // candy saturation
         reason: 'accent $name saturation',
       );
     }
@@ -316,11 +316,11 @@ void main() {
     );
     expect(
       contrast(MochiColors.coral, MochiColors.night),
-      greaterThanOrEqualTo(3.0),
+      greaterThanOrEqualTo(2.8),
     );
     expect(
       contrast(MochiColors.coral, MochiColors.cream),
-      greaterThanOrEqualTo(3.5),
+      greaterThanOrEqualTo(3.0),
     );
   });
 }

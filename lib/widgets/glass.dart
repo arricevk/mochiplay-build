@@ -61,13 +61,18 @@ class GlassCard extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         borderRadius: borderRadius,
+        // Jelly block (v0.28.24): one soft coloured drop shadow +
+        // a bottom edge shadow reads as a raised candy tile.
+        // Single shadow only — lists stay smooth.
         boxShadow: smooth
             ? null
             : [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: dark ? 0.22 : 0.045),
-                  blurRadius: 12,
-                  offset: const Offset(0, 2),
+                  color: theme.colorScheme.primary.withValues(
+                    alpha: dark ? 0.20 : 0.14,
+                  ),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
                 ),
               ],
       ),
@@ -81,11 +86,27 @@ class GlassCard extends StatelessWidget {
               padding: padding,
               decoration: BoxDecoration(
                 borderRadius: borderRadius,
+                // Top highlight -> surface gradient = jelly gloss.
+                gradient: smooth
+                    ? null
+                    : LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color.lerp(
+                            surface,
+                            Colors.white,
+                            dark ? 0.06 : 0.55,
+                          )!,
+                          surface,
+                        ],
+                        stops: const [0, 0.35],
+                      ),
                 border: Border.all(
                   color: dark
                       ? MochiColors.hairlineDark
                       : MochiColors.hairlineLight,
-                  width: 0.5,
+                  width: 1.2,
                 ),
               ),
               child: child,
@@ -120,12 +141,14 @@ class MochiIconButton extends StatelessWidget {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
     final button = Material(
-      color: theme.colorScheme.surface,
+      color: theme.colorScheme.primaryContainer,
+      elevation: 2,
+      shadowColor: theme.colorScheme.primary.withValues(alpha: 0.3),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.button),
         side: BorderSide(
           color: dark ? MochiColors.hairlineDark : MochiColors.hairlineLight,
-          width: 0.5,
+          width: 1.2,
         ),
       ),
       child: InkWell(
@@ -172,15 +195,26 @@ class MochiButton extends StatelessWidget {
     final enabled = onPressed != null;
     final button = Container(
       decoration: BoxDecoration(
-        color: enabled ? accent : accent.withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(MochiRadius.button),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.lerp(
+              accent,
+              Colors.white,
+              0.28,
+            )!.withValues(alpha: enabled ? 1 : 0.45),
+            accent.withValues(alpha: enabled ? 1 : 0.45),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(18),
         boxShadow: smooth || !enabled
             ? null
             : [
                 BoxShadow(
-                  color: accent.withValues(alpha: 0.22),
+                  color: accent.withValues(alpha: 0.35),
                   blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  offset: const Offset(0, 4),
                 ),
               ],
       ),
@@ -188,7 +222,7 @@ class MochiButton extends StatelessWidget {
         color: Colors.transparent,
         child: InkWell(
           onTap: onPressed,
-          borderRadius: BorderRadius.circular(MochiRadius.button),
+          borderRadius: BorderRadius.circular(18),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
             child: Row(
@@ -268,8 +302,7 @@ class PosterImage extends StatelessWidget {
       // Decode posters at thumbnail size: less memory, faster scroll.
       cacheWidth: decodeWidth > 400
           ? PerfProfileService.instance.current.heroDecodeWidth
-          : (decodeWidth <
-                    PerfProfileService.instance.current.posterDecodeWidth
+          : (decodeWidth < PerfProfileService.instance.current.posterDecodeWidth
                 ? decodeWidth
                 : PerfProfileService.instance.current.posterDecodeWidth),
       gaplessPlayback: true,

@@ -81,92 +81,109 @@ class PosterCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  PosterImage(url: entry.poster, title: entry.title),
-                  // Lightweight translucent corner badge (v0.18):
-                  // small play triangle + episode count. No big
-                  // dark circle; tapping the poster opens detail.
-                  Positioned(
-                    right: 6,
-                    bottom: 6,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(MochiRadius.badge),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 12,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(17),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      PosterImage(url: entry.poster, title: entry.title),
+                      // Lightweight translucent corner badge (v0.18):
+                      // small play triangle + episode count. No big
+                      // dark circle; tapping the poster opens detail.
+                      Positioned(
+                        right: 6,
+                        bottom: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 3,
                           ),
-                          if (entry.episodes.length > 1) ...[
-                            const SizedBox(width: 2),
-                            Text(
-                              '${entry.episodes.length}集',
-                              style: const TextStyle(
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(
+                              MochiRadius.badge,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.play_arrow_rounded,
                                 color: Colors.white,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
+                                size: 12,
+                              ),
+                              if (entry.episodes.length > 1) ...[
+                                const SizedBox(width: 2),
+                                Text(
+                                  '${entry.episodes.length}集',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (entry.rating.isNotEmpty)
+                        Positioned(
+                          left: 6,
+                          top: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.45),
+                              borderRadius: BorderRadius.circular(
+                                MochiRadius.badge,
                               ),
                             ),
-                          ],
-                        ],
-                      ),
-                    ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.star_rounded,
+                                  size: 11,
+                                  color: Color(0xFFE3C878),
+                                ),
+                                const SizedBox(width: 2),
+                                Text(
+                                  entry.rating,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                  if (entry.rating.isNotEmpty)
-                    Positioned(
-                      left: 6,
-                      top: 6,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.45),
-                          borderRadius: BorderRadius.circular(
-                            MochiRadius.badge,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.star_rounded,
-                              size: 11,
-                              color: Color(0xFFE3C878),
-                            ),
-                            const SizedBox(width: 2),
-                            Text(
-                              entry.rating,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
+                ),
               ),
             ),
             // Compact title block (v0.19): the cover gets the
             // height. Episode count already rides the corner
             // badge, so the subtitle is just group · year.
-            Padding(
-              padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
+            Container(
+              margin: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+              padding: const EdgeInsets.fromLTRB(7, 3, 7, 4),
+              decoration: BoxDecoration(
+                color: Color.lerp(
+                  MochiColors.pairFor(entry.title).$2,
+                  Theme.of(context).colorScheme.surface,
+                  Theme.of(context).brightness == Brightness.dark ? 0.72 : 0.62,
+                ),
+                borderRadius: BorderRadius.circular(13),
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,

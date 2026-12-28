@@ -358,12 +358,12 @@ class AppSettings {
   /// ends keep >= 3.5 contrast against the white bold button text
   /// drawn on them (asserted in test/theme_soft_test.dart).
   static const accents = <(String, Color, Color)>[
-    ('鼠尾草', Color(0xFF5F7A63), Color(0xFF71876F)),
-    ('雾霾蓝', Color(0xFF5B7186), Color(0xFF6E8398)),
-    ('焦糖灰', Color(0xFF8A6F57), Color(0xFF9B8064)),
-    ('桉叶青', Color(0xFF4F7A70), Color(0xFF618A7D)),
-    ('灰玫瑰', Color(0xFF96707C), Color(0xFFA57F8A)),
-    ('石板灰', Color(0xFF5E646B), Color(0xFF70767E)),
+    ('草莓粉', Color(0xFFC2185B), Color(0xFFEC407A)),
+    ('天空蓝', Color(0xFF1565C0), Color(0xFF42A5F5)),
+    ('蜜柑橙', Color(0xFFBF360C), Color(0xFFFB8C00)),
+    ('薄荷绿', Color(0xFF00796B), Color(0xFF26A69A)),
+    ('葡萄紫', Color(0xFF7B1FA2), Color(0xFFAB47BC)),
+    ('苹果绿', Color(0xFF2E7D32), Color(0xFF66BB6A)),
   ];
 
   PlayerSkin get effectivePlayerSkin => switch (playerSkin) {

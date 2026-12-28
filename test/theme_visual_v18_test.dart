@@ -63,7 +63,7 @@ void main() {
                 .last
                 .decoration!
             as BoxDecoration;
-    expect(inner.border!.top.width, 0.5);
+    expect(inner.border!.top.width, 1.2);
     expect(inner.border!.top.color, MochiColors.hairlineLight);
   });
 
@@ -77,7 +77,7 @@ void main() {
         matching: find.byType(Material),
       ),
     );
-    expect(material.color, const Color(0xFFFFFFFF));
+    expect(material.color, const Color(0xFFFFFDF8));
     expect(material.color!.a, 1.0);
   });
 
@@ -150,10 +150,7 @@ void main() {
                 )
                 .decoration!
             as BoxDecoration;
-    expect(
-      (buttonBox.borderRadius! as BorderRadius).topLeft.x,
-      MochiRadius.button,
-    );
+    expect((buttonBox.borderRadius! as BorderRadius).topLeft.x, 18);
     // 流畅模式 also drops the button shadow.
     expect(buttonBox.boxShadow, isNull);
     final iconShape =
@@ -170,6 +167,6 @@ void main() {
       (iconShape.borderRadius as BorderRadius).topLeft.x,
       MochiRadius.button,
     );
-    expect(iconShape.side.width, 0.5);
+    expect(iconShape.side.width, 1.2);
   });
 }
