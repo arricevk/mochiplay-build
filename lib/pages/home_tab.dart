@@ -91,8 +91,8 @@ class _HomeTabState extends State<HomeTab> {
             sliver: SliverGrid(
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
+                mainAxisSpacing: 12,
+                crossAxisSpacing: 12,
                 childAspectRatio: posterCardAspectRatio,
               ),
               delegate: SliverChildBuilderDelegate(
@@ -155,8 +155,8 @@ class _HomeTabState extends State<HomeTab> {
             sliver: SliverGrid(
               gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: 3,
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
+                mainAxisSpacing: 12,
+                crossAxisSpacing: 12,
                 childAspectRatio: posterCardAspectRatio,
               ),
               delegate: SliverChildBuilderDelegate(
@@ -415,11 +415,7 @@ class _HomeTabState extends State<HomeTab> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(
-                          icon,
-                          size: 22,
-                          color: Theme.of(context).colorScheme.primary,
-                        ),
+                        Icon(icon, size: 22, color: Colors.white),
                         const SizedBox(height: 3),
                         Text(
                           label,
@@ -478,7 +474,20 @@ class _HomeTabState extends State<HomeTab> {
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
       child: Row(
         children: [
-          const MochiMascot(size: 40),
+          // v0.28.26 Netflix 风二顶栏：红底白播放键 + 白色标题。
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: MochiColors.netflixRed,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: const Icon(
+              Icons.play_arrow_rounded,
+              color: Colors.white,
+              size: 26,
+            ),
+          ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -568,7 +577,7 @@ class _HomeTabState extends State<HomeTab> {
                               vertical: 4,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.45),
+                              color: MochiColors.netflixRed,
                               borderRadius: BorderRadius.circular(
                                 MochiRadius.badge,
                               ),

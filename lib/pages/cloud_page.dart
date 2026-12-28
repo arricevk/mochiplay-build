@@ -9,6 +9,7 @@ import '../theme.dart';
 import '../widgets/glass.dart';
 import '../widgets/mochi_mascot.dart';
 import 'cloud_login_page.dart';
+import 'pan_self_check_page.dart';
 import 'player_page.dart';
 
 /// Domestic cloud drives (+ 哔哩哔哩): credential login +
@@ -67,6 +68,16 @@ class CloudPage extends StatelessWidget {
                   ),
                 ),
               ),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                leading: const Icon(Icons.fact_check_rounded),
+                title: const Text('网盘凭据自检'),
+                subtitle: const Text('登录了站点仍报未配置 Cookie 时点这里，截图即可定位'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const PanSelfCheckPage()),
+                ),
+              ),
               for (final kind in CloudKind.values) ...[
                 Builder(
                   builder: (context) {
@@ -101,7 +112,7 @@ class CloudPage extends StatelessWidget {
                             decoration: BoxDecoration(
                               borderRadius: BorderRadius.circular(16),
                               gradient: const LinearGradient(
-                                colors: [MochiColors.coral, Color(0xFFB97748)],
+                                colors: [MochiColors.coral, Color(0xFF7A0C12)],
                               ),
                             ),
                             child: const Icon(

@@ -571,7 +571,7 @@ class VodContentFilterEditor extends StatelessWidget {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             color: selected ? scheme.primary : scheme.surface,
-            borderRadius: BorderRadius.circular(999),
+            borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: scheme.outlineVariant.withValues(alpha: 0.7),
               width: 0.5,
@@ -582,11 +582,7 @@ class VodContentFilterEditor extends StatelessWidget {
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w700,
-              color: selected
-                  ? scheme.onPrimary
-                  : (scheme.brightness == Brightness.dark
-                        ? scheme.onSurface
-                        : MochiColors.ink),
+              color: selected ? Colors.white : const Color(0xFFB3B3B3),
             ),
           ),
         ),
@@ -890,12 +886,17 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
             ),
           ),
         if (siteName != null && (keyword.isNotEmpty || categories.isNotEmpty))
-          SizedBox(
+          Container(
             height: 32,
+            margin: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1A1A1A),
+              borderRadius: BorderRadius.circular(10),
+            ),
             child: ListView(
               controller: _categoryScroll,
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
               children: [
                 if (keyword.isNotEmpty)
                   _pill(
@@ -939,7 +940,7 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(horizontal: 11),
           decoration: BoxDecoration(
-            color: selected ? scheme.primary : Colors.transparent,
+            color: selected ? const Color(0xFF333333) : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
           ),
           child: Text(
@@ -947,7 +948,7 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w700,
-              color: selected ? scheme.onPrimary : scheme.onSurfaceVariant,
+              color: selected ? Colors.white : scheme.onSurfaceVariant,
             ),
           ),
         ),
@@ -963,10 +964,9 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
     VoidCallback? onTap,
     IconData? trailingIcon,
   }) {
-    final scheme = Theme.of(context).colorScheme;
     return Padding(
       key: key,
-      padding: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.only(right: 16),
       child: Semantics(
         button: true,
         selected: selected,
@@ -976,30 +976,16 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
           child: Container(
             height: 32,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            // v0.28.26 Netflix 风二：文字标签，选中白色 + 红色下划线，
+            // 未选中灰色，无色块无阴影。
             decoration: BoxDecoration(
-              // Candy block (v0.28.24): unselected categories are
-              // pastel blocks cycling by label; selected is the
-              // deep primary with a raised shadow.
-              color: selected
-                  ? scheme.primary
-                  : (scheme.brightness == Brightness.dark
-                        ? scheme.surface
-                        : MochiColors.candyFor(label.hashCode)),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: scheme.outlineVariant.withValues(alpha: 0.7),
-                width: 1,
+              border: Border(
+                bottom: BorderSide(
+                  color: selected ? MochiColors.netflixRed : Colors.transparent,
+                  width: 2.5,
+                ),
               ),
-              boxShadow: selected
-                  ? [
-                      BoxShadow(
-                        color: scheme.primary.withValues(alpha: 0.35),
-                        blurRadius: 8,
-                        offset: const Offset(0, 3),
-                      ),
-                    ]
-                  : null,
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1010,11 +996,7 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w700,
-                    color: selected
-                        ? scheme.onPrimary
-                        : (scheme.brightness == Brightness.dark
-                              ? scheme.onSurface
-                              : MochiColors.ink),
+                    color: selected ? Colors.white : const Color(0xFFB3B3B3),
                   ),
                 ),
                 if (trailingIcon != null) ...[
@@ -1022,11 +1004,7 @@ class _VodCompactHeaderState extends State<VodCompactHeader> {
                   Icon(
                     trailingIcon,
                     size: 13,
-                    color: selected
-                        ? scheme.onPrimary
-                        : (scheme.brightness == Brightness.dark
-                              ? scheme.onSurface
-                              : MochiColors.ink),
+                    color: selected ? Colors.white : const Color(0xFFB3B3B3),
                   ),
                 ],
               ],
@@ -2156,8 +2134,8 @@ class _VodTabState extends State<VodTab> {
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 96),
       gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 3,
-        mainAxisSpacing: 8,
-        crossAxisSpacing: 8,
+        mainAxisSpacing: 12,
+        crossAxisSpacing: 12,
         childAspectRatio: posterCardAspectRatio,
       ),
       itemCount: cards.length + (_loadingMore ? 1 : 0),
@@ -2309,8 +2287,8 @@ class _VodTabState extends State<VodTab> {
                   padding: const EdgeInsets.fromLTRB(10, 6, 10, 96),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: 3,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 12,
                     childAspectRatio: posterCardAspectRatio,
                   ),
                   itemCount: cards.length,
@@ -2328,9 +2306,8 @@ class _VodTabState extends State<VodTab> {
 
   /// Compact 28dp pill (v0.19; ChoiceChip was ~40dp tall).
   Widget _chip(String label, bool selected, VoidCallback onTap) {
-    final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.only(right: 16),
       child: Semantics(
         button: true,
         selected: selected,
@@ -2340,30 +2317,16 @@ class _VodTabState extends State<VodTab> {
           child: Container(
             height: 32,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            // v0.28.26 Netflix 风二：文字标签，选中白色 + 红色下划线，
+            // 未选中灰色，无色块无阴影。
             decoration: BoxDecoration(
-              // Candy block (v0.28.24): unselected categories are
-              // pastel blocks cycling by label; selected is the
-              // deep primary with a raised shadow.
-              color: selected
-                  ? scheme.primary
-                  : (scheme.brightness == Brightness.dark
-                        ? scheme.surface
-                        : MochiColors.candyFor(label.hashCode)),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: scheme.outlineVariant.withValues(alpha: 0.7),
-                width: 1,
+              border: Border(
+                bottom: BorderSide(
+                  color: selected ? MochiColors.netflixRed : Colors.transparent,
+                  width: 2.5,
+                ),
               ),
-              boxShadow: selected
-                  ? [
-                      BoxShadow(
-                        color: scheme.primary.withValues(alpha: 0.35),
-                        blurRadius: 8,
-                        offset: const Offset(0, 3),
-                      ),
-                    ]
-                  : null,
             ),
             child: Text(
               label,
@@ -2371,11 +2334,7 @@ class _VodTabState extends State<VodTab> {
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w700,
-                color: selected
-                    ? scheme.onPrimary
-                    : (scheme.brightness == Brightness.dark
-                          ? scheme.onSurface
-                          : MochiColors.ink),
+                color: selected ? Colors.white : const Color(0xFFB3B3B3),
               ),
             ),
           ),

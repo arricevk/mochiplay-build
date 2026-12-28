@@ -27,17 +27,18 @@ import 'settings.dart';
 
 /// Unified corner radii (v0.18).
 abstract final class MochiRadius {
-  static const double card = 22;
-  static const double button = 16;
+  // v0.28.26 Netflix 风二：海报小圆角、无厚框，卡片/按钮统一小半径。
+  static const double card = 8;
+  static const double button = 8;
 
   /// Chips / small labels share the button radius.
-  static const double label = 14;
+  static const double label = 8;
 
-  /// Bottom floating navigation capsule.
-  static const double nav = 32;
+  /// Bottom navigation bar (full-width black bar, no capsule).
+  static const double nav = 0;
 
   /// Tiny poster corner badges.
-  static const double badge = 10;
+  static const double badge = 4;
 }
 
 /// Whether the 流畅模式 (smooth / low-end) visual downgrade is on:
@@ -60,26 +61,28 @@ bool smoothVisualsEnabled(AppSettings settings, {bool? lowEndDevice}) =>
 class MochiColors {
   // Legacy names kept for existing widgets; values are the new
   // low-saturation system, so untouched pages follow automatically.
-  static const coral = Color(0xFFC2185B); // 鼠尾草绿 (was terracotta)
-  static const tangerine = Color(0xFF6A4C93); // 柔和焦糖灰
-  static const sunny = Color(0xFFF9A825); // 灰沙金
-  static const teal = Color(0xFF00897B); // 灰桉叶
-  static const blue = Color(0xFF1976D2); // 雾霾蓝
-  static const violet = Color(0xFF7B1FA2); // 石板灰紫
-  static const magenta = Color(0xFFD81B60); // 灰玫瑰
-  static const cream = Color(0xFFFFF6EC); // 中性暖白底
-  static const paper = Color(0xFFFFFDF8); // 纯白卡面
-  static const ink = Color(0xFF1B2A4A); // 中性深灰正文 (not brown)
-  static const inkSoft = Color(0xFFB9C6E4); // 次要文字 (light)
-  static const offWhite = Color(0xFFFFF3D6); // 深色正文 (not pure white)
-  static const offWhiteSoft = Color(0xFFB9C6E4); // 次要文字 (dark)
-  static const night = Color(0xFF211A24); // 深色底
-  static const nightCard = Color(0xFF2E2433); // 深色卡面
-  static const nightCard2 = Color(0xFF3A2E42); // 深色次级面
+  /// Netflix red accent (v0.28.26).
+  static const netflixRed = Color(0xFFE50914);
+  static const coral = netflixRed;
+  static const tangerine = Color(0xFFB3B3B3);
+  static const sunny = Color(0xFFF5C518); // rating gold
+  static const teal = Color(0xFF8C8C8C);
+  static const blue = Color(0xFFB3B3B3);
+  static const violet = Color(0xFF737373);
+  static const magenta = netflixRed;
+  static const cream = Color(0xFF141414); // dark surface (legacy name)
+  static const paper = Color(0xFF1A1A1A); // dark card (legacy name)
+  static const ink = Color(0xFF141414); // near-black text on light fills
+  static const inkSoft = Color(0xFFB3B3B3); // secondary text
+  static const offWhite = Color(0xFFFFFFFF); // primary text on black
+  static const offWhiteSoft = Color(0xFFB3B3B3); // secondary text on black
+  static const night = Color(0xFF000000); // pure black ground
+  static const nightCard = Color(0xFF141414); // dark card
+  static const nightCard2 = Color(0xFF1F1F1F); // dark secondary surface
 
-  /// 0.5dp hairline colours (card / input / chip outlines).
-  static const hairlineLight = Color(0xFFF5E6C8);
-  static const hairlineDark = Color(0xFFF5E6C8);
+  /// Hairline colours (card / input / chip outlines): quiet dark grey.
+  static const hairlineLight = Color(0xFF262626);
+  static const hairlineDark = Color(0xFF262626);
 
   static const peach = tangerine;
   static const mint = teal;
@@ -91,19 +94,23 @@ class MochiColors {
   /// contrast against the white placeholder letter.
   /// (Name kept from v3 for API compatibility.)
   static const boldPairs = <(Color, Color)>[
-    (Color(0xFFC2185B), Color(0xFFAD1457)),
-    (Color(0xFF1565C0), Color(0xFF0D47A1)),
-    (Color(0xFF00796B), Color(0xFF00695C)),
-    (Color(0xFFD84315), Color(0xFFBF360C)),
-    (Color(0xFF7B1FA2), Color(0xFF6A1B9A)),
-    (Color(0xFF2E7D32), Color(0xFF1B5E20)),
+    (Color(0xFF262626), Color(0xFF141414)),
+    (Color(0xFF3A0A0E), Color(0xFF1A0507)),
+    (Color(0xFF2E2E2E), Color(0xFF181818)),
+    (Color(0xFF421016), Color(0xFF20080B)),
+    (Color(0xFF333333), Color(0xFF1C1C1C)),
+    (Color(0xFF4A0E14), Color(0xFF24070A)),
   ];
 
-  /// Candy block palette (v0.28.24 方案二）: category / nav tiles
-  /// cycle these pastel fills with deep ink text.
+  /// Legacy category/nav tile fills: now flat dark greys so the
+  /// posters and the red accent carry the colour (v0.28.26).
   static const candyBlocks = <Color>[
-    Color(0xFFFFD166), Color(0xFFFF8A65), Color(0xFF64B5F6),
-    Color(0xFF81C784), Color(0xFFBA68C8), Color(0xFFF06292),
+    Color(0xFF1F1F1F),
+    Color(0xFF262626),
+    Color(0xFF1A1A1A),
+    Color(0xFF2E2E2E),
+    Color(0xFF222222),
+    Color(0xFF333333),
   ];
   static Color candyFor(int index) =>
       candyBlocks[index.abs() % candyBlocks.length];
@@ -128,18 +135,60 @@ typedef _Palette = ({
   Color secondary,
 });
 
+// v0.28.26 Netflix 风二：所有风格统一纯黑/深黑底 + 红色强调，
+// 风格之间只差底色/卡面深浅与红色色阶，选中态一律红色。
 const _lightPalettes = <ThemeStyle, _Palette>{
-  ThemeStyle.cute: (background: Color(0xFF0D1730), surface: Color(0xFF18264A), primary: Color(0xFFFFD166), secondary: Color(0xFF7FB2F0)),
-  ThemeStyle.glass: (background: Color(0xFF0B1B33), surface: Color(0xFF16294D), primary: Color(0xFF8EC5FF), secondary: Color(0xFFFFD166)),
-  ThemeStyle.crystal: (background: Color(0xFF0A2426), surface: Color(0xFF14373A), primary: Color(0xFF7FE0C3), secondary: Color(0xFFFFD166)),
-  ThemeStyle.spring: (background: Color(0xFF12261A), surface: Color(0xFF1D3A28), primary: Color(0xFFA5D6A7), secondary: Color(0xFFFFCC80)),
+  ThemeStyle.cute: (
+    background: Color(0xFF0D0D0D),
+    surface: Color(0xFF1A1A1A),
+    primary: Color(0xFFE50914),
+    secondary: Color(0xFFB3B3B3),
+  ),
+  ThemeStyle.glass: (
+    background: Color(0xFF0A0A0A),
+    surface: Color(0xFF1F1F1F),
+    primary: Color(0xFFDB202C),
+    secondary: Color(0xFFA6A6A6),
+  ),
+  ThemeStyle.crystal: (
+    background: Color(0xFF111111),
+    surface: Color(0xFF242424),
+    primary: Color(0xFFD81F26),
+    secondary: Color(0xFFBFBFBF),
+  ),
+  ThemeStyle.spring: (
+    background: Color(0xFF080808),
+    surface: Color(0xFF181818),
+    primary: Color(0xFFEC0E1A),
+    secondary: Color(0xFF999999),
+  ),
 };
 
 const _darkPalettes = <ThemeStyle, _Palette>{
-  ThemeStyle.cute: (background: Color(0xFF081126), surface: Color(0xFF122040), primary: Color(0xFFFFD166), secondary: Color(0xFF7FB2F0)),
-  ThemeStyle.glass: (background: Color(0xFF07162B), surface: Color(0xFF10233F), primary: Color(0xFF8EC5FF), secondary: Color(0xFFFFD166)),
-  ThemeStyle.crystal: (background: Color(0xFF061D1F), surface: Color(0xFF0F2F31), primary: Color(0xFF7FE0C3), secondary: Color(0xFFFFD166)),
-  ThemeStyle.spring: (background: Color(0xFF0C1F13), surface: Color(0xFF17301F), primary: Color(0xFFA5D6A7), secondary: Color(0xFFFFCC80)),
+  ThemeStyle.cute: (
+    background: Color(0xFF000000),
+    surface: Color(0xFF141414),
+    primary: Color(0xFFE50914),
+    secondary: Color(0xFFB3B3B3),
+  ),
+  ThemeStyle.glass: (
+    background: Color(0xFF050505),
+    surface: Color(0xFF181818),
+    primary: Color(0xFFDB202C),
+    secondary: Color(0xFFA6A6A6),
+  ),
+  ThemeStyle.crystal: (
+    background: Color(0xFF0A0A0A),
+    surface: Color(0xFF1F1F1F),
+    primary: Color(0xFFD81F26),
+    secondary: Color(0xFFBFBFBF),
+  ),
+  ThemeStyle.spring: (
+    background: Color(0xFF030303),
+    surface: Color(0xFF121212),
+    primary: Color(0xFFEC0E1A),
+    secondary: Color(0xFF999999),
+  ),
 };
 
 ThemeData mochiTheme({
@@ -153,7 +202,7 @@ ThemeData mochiTheme({
   final onSurface = MochiColors.offWhite;
   final onSurfaceVariant = MochiColors.offWhiteSoft;
   // Light: white on the deep primary. Dark: ink on the muted primary.
-  final onPrimary = MochiColors.ink;
+  final onPrimary = Colors.white; // white on Netflix red
   final hairline = dark ? MochiColors.hairlineDark : MochiColors.hairlineLight;
   final scheme =
       ColorScheme.fromSeed(
@@ -162,24 +211,20 @@ ThemeData mochiTheme({
       ).copyWith(
         primary: palette.primary,
         onPrimary: onPrimary,
-        primaryContainer: Color.lerp(
-          palette.primary,
-          palette.background,
-          0.78,
-        ),
-onPrimaryContainer: Color.lerp(palette.primary, Colors.white, 0.35),
+        primaryContainer: Color.lerp(palette.primary, palette.background, 0.78),
+        onPrimaryContainer: Color.lerp(palette.primary, Colors.white, 0.35),
         secondary: palette.secondary,
-        onSecondary: onPrimary,
+        onSecondary: Colors.black, // black on grey secondary
         secondaryContainer: Color.lerp(
           palette.secondary,
           palette.background,
           0.78,
         ),
-onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
+        onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
         surface: palette.surface,
         onSurface: onSurface,
         onSurfaceVariant: onSurfaceVariant,
-        outline: dark ? const Color(0xFF3A3E44) : const Color(0xFFD8D5CF),
+        outline: const Color(0xFF333333),
         outlineVariant: hairline,
       );
   final hairlineSide = BorderSide(color: hairline, width: 0.5);
@@ -211,12 +256,11 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
     ),
     cardTheme: CardThemeData(
       color: palette.surface,
-      elevation: smooth ? 0 : 3,
-      shadowColor: palette.primary.withValues(alpha: 0.18),
+      elevation: 0, // flat Netflix surfaces: no shadows (fluency)
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.card),
-        side: BorderSide(color: hairline, width: 3),
+        side: BorderSide(color: hairline, width: 0.5),
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
@@ -224,25 +268,24 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
       fillColor: palette.surface,
       hintStyle: TextStyle(color: onSurfaceVariant),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(28),
-        borderSide: BorderSide(color: hairline, width: 3),
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: hairline, width: 0.5),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(28),
-        borderSide: BorderSide(color: hairline, width: 3),
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: hairline, width: 0.5),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(24),
-        borderSide: BorderSide(color: palette.primary, width: 2),
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: palette.primary, width: 1.5),
       ),
     ),
     chipTheme: ChipThemeData(
-      elevation: smooth ? 0 : 2,
-      shadowColor: palette.primary.withValues(alpha: 0.25),
+      elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.label),
       ),
-      side: BorderSide(color: hairline, width: 1),
+      side: BorderSide(color: hairline, width: 0.5),
       backgroundColor: palette.surface,
       selectedColor: palette.primary,
       labelStyle: TextStyle(fontWeight: FontWeight.w600, color: onSurface),
@@ -254,16 +297,14 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         shape: buttonShape,
-        elevation: smooth ? 0 : 3,
-        shadowColor: palette.primary.withValues(alpha: 0.35),
+        elevation: 0,
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
       ),
     ),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
         shape: buttonShape,
-        elevation: smooth ? 0 : 3,
-        shadowColor: palette.primary.withValues(alpha: 0.3),
+        elevation: 0,
         textStyle: const TextStyle(fontWeight: FontWeight.w600),
       ),
     ),
@@ -285,7 +326,7 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: palette.surface,
-      elevation: smooth ? 0 : 2,
+      elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.card),
         side: hairlineSide,
@@ -293,7 +334,7 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: palette.surface,
-      elevation: smooth ? 0 : 2,
+      elevation: 0,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(
           top: Radius.circular(MochiRadius.card),
@@ -316,7 +357,7 @@ onSecondaryContainer: Color.lerp(palette.secondary, Colors.white, 0.35),
     ),
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
-      backgroundColor: dark ? MochiColors.nightCard2 : MochiColors.ink,
+      backgroundColor: MochiColors.nightCard2,
       contentTextStyle: const TextStyle(
         color: MochiColors.offWhite,
         fontWeight: FontWeight.w600,
@@ -337,17 +378,17 @@ class MochiBackground extends StatelessWidget {
   final Widget child;
 
   static const _lightGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFF0D1730), Color(0xFF13234A)],
-    ThemeStyle.glass: [Color(0xFF0B1B33), Color(0xFF10294D)],
-    ThemeStyle.crystal: [Color(0xFF0A2426), Color(0xFF103638)],
-    ThemeStyle.spring: [Color(0xFF12261A), Color(0xFF1A3624)],
+    ThemeStyle.cute: [Color(0xFF0D0D0D), Color(0xFF0D0D0D)],
+    ThemeStyle.glass: [Color(0xFF0A0A0A), Color(0xFF0A0A0A)],
+    ThemeStyle.crystal: [Color(0xFF111111), Color(0xFF111111)],
+    ThemeStyle.spring: [Color(0xFF080808), Color(0xFF080808)],
   };
 
   static const _darkGradients = <ThemeStyle, List<Color>>{
-    ThemeStyle.cute: [Color(0xFF081126), Color(0xFF0E1E42)],
-    ThemeStyle.glass: [Color(0xFF07162B), Color(0xFF0D2445)],
-    ThemeStyle.crystal: [Color(0xFF061D1F), Color(0xFF0B2E30)],
-    ThemeStyle.spring: [Color(0xFF0C1F13), Color(0xFF14301D)],
+    ThemeStyle.cute: [Color(0xFF000000), Color(0xFF000000)],
+    ThemeStyle.glass: [Color(0xFF050505), Color(0xFF050505)],
+    ThemeStyle.crystal: [Color(0xFF0A0A0A), Color(0xFF0A0A0A)],
+    ThemeStyle.spring: [Color(0xFF030303), Color(0xFF030303)],
   };
 
   @override

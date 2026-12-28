@@ -150,20 +150,20 @@ void main() {
     // (background, surface, primary) per style, light then dark.
     const expected = <ThemeStyle, List<(Color, Color, Color)>>{
       ThemeStyle.cute: [
-        (Color(0xFF0D1730), Color(0xFF18264A), Color(0xFFFFD166)),
-        (Color(0xFF081126), Color(0xFF122040), Color(0xFFFFD166)),
+        (Color(0xFF0D0D0D), Color(0xFF1A1A1A), Color(0xFFE50914)),
+        (Color(0xFF000000), Color(0xFF141414), Color(0xFFE50914)),
       ],
       ThemeStyle.glass: [
-        (Color(0xFF0B1B33), Color(0xFF16294D), Color(0xFF8EC5FF)),
-        (Color(0xFF07162B), Color(0xFF10233F), Color(0xFF8EC5FF)),
+        (Color(0xFF0A0A0A), Color(0xFF1F1F1F), Color(0xFFDB202C)),
+        (Color(0xFF050505), Color(0xFF181818), Color(0xFFDB202C)),
       ],
       ThemeStyle.crystal: [
-        (Color(0xFF0A2426), Color(0xFF14373A), Color(0xFF7FE0C3)),
-        (Color(0xFF061D1F), Color(0xFF0F2F31), Color(0xFF7FE0C3)),
+        (Color(0xFF111111), Color(0xFF242424), Color(0xFFD81F26)),
+        (Color(0xFF0A0A0A), Color(0xFF1F1F1F), Color(0xFFD81F26)),
       ],
       ThemeStyle.spring: [
-        (Color(0xFF12261A), Color(0xFF1D3A28), Color(0xFFA5D6A7)),
-        (Color(0xFF0C1F13), Color(0xFF17301F), Color(0xFFA5D6A7)),
+        (Color(0xFF080808), Color(0xFF181818), Color(0xFFEC0E1A)),
+        (Color(0xFF030303), Color(0xFF121212), Color(0xFFEC0E1A)),
       ],
     };
     for (final style in ThemeStyle.values) {
@@ -180,39 +180,39 @@ void main() {
       }
     }
     // Legacy constants carry the new system to untouched pages.
-    expect(MochiColors.coral, const Color(0xFFC2185B)); // candy pink
-    expect(MochiColors.cream, const Color(0xFFFFF6EC));
-    expect(MochiColors.paper, const Color(0xFFFFFDF8));
-    expect(MochiColors.night, const Color(0xFF211A24));
-    expect(MochiColors.nightCard, const Color(0xFF2E2433));
-    expect(MochiColors.ink, const Color(0xFF1B2A4A)); // navy ink
+    expect(MochiColors.coral, const Color(0xFFE50914)); // Netflix red
+    expect(MochiColors.cream, const Color(0xFF141414));
+    expect(MochiColors.paper, const Color(0xFF1A1A1A));
+    expect(MochiColors.night, const Color(0xFF000000));
+    expect(MochiColors.nightCard, const Color(0xFF141414));
+    expect(MochiColors.ink, const Color(0xFF141414)); // near-black ink
   });
 
   test('unified radii and 0.5dp hairlines', () {
-    expect(MochiRadius.card, 22);
-    expect(MochiRadius.button, 16);
-    expect(MochiRadius.label, 14);
-    expect(MochiRadius.nav, 32);
+    expect(MochiRadius.card, 8);
+    expect(MochiRadius.button, 8);
+    expect(MochiRadius.label, 8);
+    expect(MochiRadius.nav, 0);
     for (final dark in [false, true]) {
       final theme = mochiTheme(dark: dark);
       final input = theme.inputDecorationTheme;
       for (final border in [input.border, input.enabledBorder]) {
         final outline = border! as OutlineInputBorder;
-        expect(outline.borderRadius.topLeft.x, 28); // pill search
-        expect(outline.borderSide.width, 3);
+        expect(outline.borderRadius.topLeft.x, 8); // Netflix small radius
+        expect(outline.borderSide.width, 0.5);
       }
       final chipShape = theme.chipTheme.shape! as RoundedRectangleBorder;
       expect(
         (chipShape.borderRadius as BorderRadius).topLeft.x,
         MochiRadius.label,
       );
-      expect(theme.chipTheme.side!.width, 1);
+      expect(theme.chipTheme.side!.width, 0.5);
       final cardShape = theme.cardTheme.shape! as RoundedRectangleBorder;
       expect(
         (cardShape.borderRadius as BorderRadius).topLeft.x,
         MochiRadius.card,
       );
-      expect(cardShape.side.width, 3);
+      expect(cardShape.side.width, 0.5);
       expect(theme.dividerTheme.thickness, 0.5);
     }
   });

@@ -58,59 +58,26 @@ class GlassCard extends StatelessWidget {
             alpha: 0.92 + settings.bgOpacity.clamp(0.0, 1.0) * 0.08,
           )
         : theme.colorScheme.surface;
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: borderRadius,
-        // Jelly block (v0.28.24): one soft coloured drop shadow +
-        // a bottom edge shadow reads as a raised candy tile.
-        // Single shadow only — lists stay smooth.
-        boxShadow: smooth
-            ? null
-            : [
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: 0.45,
-                  ),
-                  blurRadius: 0,
-                  offset: const Offset(0, 5),
-                ),
-              ],
-      ),
-      child: ClipRRect(
-        borderRadius: borderRadius,
-        child: Material(
-          color: surface,
-          child: InkWell(
-            onTap: onTap,
-            child: Container(
-              padding: padding,
-              decoration: BoxDecoration(
-                borderRadius: borderRadius,
-                // Top highlight -> surface gradient = jelly gloss.
-                gradient: smooth
-                    ? null
-                    : LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          Color.lerp(
-                            surface,
-                            Colors.white,
-                            dark ? 0.06 : 0.55,
-                          )!,
-                          surface,
-                        ],
-                        stops: const [0, 0.35],
-                      ),
-                border: Border.all(
-                  color: dark
-                      ? MochiColors.hairlineDark
-                      : MochiColors.hairlineLight,
-                  width: 3,
-                ),
+    // v0.28.26 Netflix 风二：flat dark surface, hairline only —
+    // no shadow, no gloss gradient (lists stay smooth).
+    return ClipRRect(
+      borderRadius: borderRadius,
+      child: Material(
+        color: surface,
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            padding: padding,
+            decoration: BoxDecoration(
+              borderRadius: borderRadius,
+              border: Border.all(
+                color: dark
+                    ? MochiColors.hairlineDark
+                    : MochiColors.hairlineLight,
+                width: 0.5,
               ),
-              child: child,
             ),
+            child: child,
           ),
         ),
       ),
@@ -139,17 +106,11 @@ class MochiIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
     final button = Material(
-      color: theme.colorScheme.primaryContainer,
-      elevation: 2,
-      shadowColor: theme.colorScheme.primary.withValues(alpha: 0.3),
+      color: Colors.transparent,
+      elevation: 0,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(MochiRadius.button),
-        side: BorderSide(
-          color: dark ? MochiColors.hairlineDark : MochiColors.hairlineLight,
-          width: 1.2,
-        ),
       ),
       child: InkWell(
         onTap: onPressed,
@@ -191,58 +152,32 @@ class MochiButton extends StatelessWidget {
     // Darkened 15% toward ink so the white label keeps >= 4.5
     // contrast on every accent (lightest: 灰玫瑰 at 4.28 raw).
     final accent = Color.lerp(settings.accentPair.$1, MochiColors.ink, 0.15)!;
-    final smooth = smoothVisualsEnabled(settings);
     final enabled = onPressed != null;
-    final button = Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            Color.lerp(
-              accent,
-              Colors.white,
-              0.28,
-            )!.withValues(alpha: enabled ? 1 : 0.45),
-            accent.withValues(alpha: enabled ? 1 : 0.45),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: smooth || !enabled
-            ? null
-            : [
-                BoxShadow(
-                  color: accent.withValues(alpha: 0.35),
-                  blurRadius: 0,
-                  offset: const Offset(0, 5),
-                ),
+    final button = Material(
+      color: accent.withValues(alpha: enabled ? 1 : 0.45),
+      borderRadius: BorderRadius.circular(MochiRadius.button),
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(MochiRadius.button),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+          child: Row(
+            mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 18, color: Colors.white),
+                const SizedBox(width: 7),
               ],
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: onPressed,
-          borderRadius: BorderRadius.circular(18),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
-            child: Row(
-              mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                if (icon != null) ...[
-                  Icon(icon, size: 18, color: Colors.white),
-                  const SizedBox(width: 7),
-                ],
-                Text(
-                  label,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 15,
-                  ),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 15,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),

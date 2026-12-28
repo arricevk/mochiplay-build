@@ -227,13 +227,18 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
   /// from cloud_sms.dart; only the landing URL is the direct login
   /// page instead of the homepage.
   Future<void> _openGuangyaDevice() async {
-    setState(() { _busy = true; _error = null; _notice = '正在获取光鸭授权码…'; });
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = '正在获取光鸭授权码…';
+    });
     try {
       final svc = GuangyaDeviceLogin();
       final code = await svc.requestCode();
       if (!mounted) return;
-      setState(() => _notice =
-          '授权码 ${code.userCode}：请在打开的官方授权页完成登录确认，完成后点右上角「完成」。');
+      setState(
+        () => _notice = '授权码 ${code.userCode}：请在打开的官方授权页完成登录确认，完成后点右上角「完成」。',
+      );
       const channel = MethodChannel('mochiplay/cloud_login');
       await channel.invokeMapMethod<String, dynamic>('openLoginPage', {
         'url': code.authUrl,
@@ -253,11 +258,18 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
         await Future<void>.delayed(const Duration(seconds: 2));
         if (!mounted) return;
       }
-      setState(() { _busy = false; _officialFailed = true;
-        _error = '还没确认到光鸭授权，请重试并在授权页完成登录确认'; });
+      setState(() {
+        _busy = false;
+        _officialFailed = true;
+        _error = '还没确认到光鸭授权，请重试并在授权页完成登录确认';
+      });
     } catch (e) {
       if (!mounted) return;
-      setState(() { _busy = false; _officialFailed = true; _error = _readable(e); });
+      setState(() {
+        _busy = false;
+        _officialFailed = true;
+        _error = _readable(e);
+      });
     }
   }
 
@@ -392,7 +404,7 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(20),
                           gradient: const LinearGradient(
-                            colors: [MochiColors.coral, Color(0xFFB97748)],
+                            colors: [MochiColors.coral, Color(0xFF7A0C12)],
                           ),
                         ),
                         child: const Icon(

@@ -99,7 +99,7 @@ void main() {
     }
 
     test('card aspect is taller than the old 0.72', () {
-      expect(posterCardAspectRatio, 0.58);
+      expect(posterCardAspectRatio, 0.64);
       expect(posterCardAspectRatio, lessThan(0.72));
     });
 

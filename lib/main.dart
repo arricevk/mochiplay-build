@@ -388,10 +388,9 @@ class _ShellState extends State<_Shell> {
   }
 }
 
-/// Floating bottom navigation (v0.18): 24dp capsule, hairline
-/// outline, soft shadow, muted primaryContainer selection pill.
-/// 流畅模式: opaque surface, no backdrop blur, no shadow, no
-/// selection animation.
+/// Bottom navigation (v0.28.26 Netflix 风二): full-width black
+/// bar, white icon+label when selected with a red dot under the
+/// label, grey otherwise. No blur, no capsule, no shadow.
 class _FloatingNav extends StatelessWidget {
   const _FloatingNav({required this.index, required this.onChanged});
   final int index;
@@ -408,104 +407,61 @@ class _FloatingNav extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final smooth = context.select<AppState, bool>(
-      (s) => smoothVisualsEnabled(s.settings),
-    );
-    final navRadius = BorderRadius.circular(MochiRadius.nav);
-    final bar = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-      decoration: BoxDecoration(
-color: const Color(0xFFF5E6C8),
-        borderRadius: navRadius,
-        border: Border.all(
-          color: dark ? MochiColors.hairlineDark : MochiColors.hairlineLight,
-          width: 3,
-        ),
-        boxShadow: smooth
-            ? null
-            : [
-                BoxShadow(
-                  color: theme.colorScheme.primary.withValues(
-                    alpha: dark ? 0.25 : 0.18,
-                  ),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
-                ),
-              ],
+    return Container(
+      decoration: const BoxDecoration(
+        color: Color(0xFF000000),
+        border: Border(top: BorderSide(color: Color(0xFF1F1F1F), width: 0.5)),
+      ),
+      padding: EdgeInsets.only(
+        top: 6,
+        bottom: 6 + MediaQuery.paddingOf(context).bottom,
       ),
       child: Row(
         children: [
           for (var i = 0; i < _items.length; i++)
             Expanded(
               child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
                 onTap: () => onChanged(i),
-                child: AnimatedContainer(
-                  duration: smooth
-                      ? Duration.zero
-                      : const Duration(milliseconds: 200),
-                  curve: Curves.easeOutCubic,
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  decoration: BoxDecoration(
-                    // Candy block selection (v0.28.24): each tab
-                    // lights up in its own pastel block colour.
-color: index == i ? const Color(0xFFFFD166) : null,
-                    borderRadius: BorderRadius.circular(22),
-                    boxShadow: index == i && !smooth
-                        ? [
-                            BoxShadow(
-                              color: MochiColors.candyFor(i)
-                                  .withValues(alpha: 0.55),
-                              blurRadius: 8,
-                              offset: const Offset(0, 3),
-                            ),
-                          ]
-                        : null,
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _items[i].$1,
-                        size: 22,
-color: MochiColors.ink,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _items[i].$1,
+                      size: 23,
+                      color: index == i
+                          ? Colors.white
+                          : const Color(0xFF8C8C8C),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _items[i].$2,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: index == i
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                        color: index == i
+                            ? Colors.white
+                            : const Color(0xFF8C8C8C),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _items[i].$2,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: index == i
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-color: MochiColors.ink,
-                        ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: 5,
+                      height: 5,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: index == i
+                            ? MochiColors.netflixRed
+                            : Colors.transparent,
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
         ],
-      ),
-    );
-    return Padding(
-      // Bottom inset respects the gesture bar / nav bar safe area.
-      padding: EdgeInsets.fromLTRB(
-        12,
-        0,
-        12,
-        12 + MediaQuery.paddingOf(context).bottom * 0.5,
-      ),
-      child: ClipRRect(
-        borderRadius: navRadius,
-        child: smooth
-            ? bar
-            : BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                child: bar,
-              ),
       ),
     );
   }

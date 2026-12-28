@@ -20,6 +20,7 @@ import '../services/site_diagnostics.dart';
 import '../services/spider_jar.dart';
 import '../widgets/glass.dart';
 import 'cloud_page.dart';
+import 'pan_self_check_page.dart';
 import 'webdav_page.dart';
 
 /// Appearance / filter / network / playback / backup settings.
@@ -64,10 +65,10 @@ class SettingsPage extends StatelessWidget {
                   runSpacing: 10,
                   children: [
                     for (final (style, title, sub) in [
-                      (ThemeStyle.cute, '可爱风', '珊瑚配色 · 圆润卡片'),
-                      (ThemeStyle.glass, '通透风', '毛玻璃 · 亚克力'),
-                      (ThemeStyle.crystal, '晶莹剔透', '冰蓝水晶 · 清透毛玻璃'),
-                      (ThemeStyle.spring, '如沐春风', '浅绿奶油 · 春日柔和'),
+                      (ThemeStyle.cute, 'Netflix经典', '纯黑底 · 红色强调'),
+                      (ThemeStyle.glass, '深黑影院', '深黑底 · 红色强调'),
+                      (ThemeStyle.crystal, '炭黑', '炭黑底 · 红色强调'),
+                      (ThemeStyle.spring, '影院黑', '近黑底 · 红色强调'),
                     ])
                       SizedBox(
                         width: (MediaQuery.of(context).size.width - 62) / 2,
@@ -677,6 +678,16 @@ class SettingsPage extends StatelessWidget {
                   onTap: () => Navigator.of(
                     context,
                   ).push(MaterialPageRoute(builder: (_) => const CloudPage())),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.fact_check_rounded),
+                  title: const Text('网盘凭据自检'),
+                  subtitle: const Text('同步通道回读与一键重新同步，截图即可定位断点'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const PanSelfCheckPage()),
+                  ),
                 ),
                 ListTile(
                   contentPadding: EdgeInsets.zero,

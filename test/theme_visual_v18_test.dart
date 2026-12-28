@@ -46,12 +46,12 @@ void main() {
     return containers.first.decoration! as BoxDecoration;
   }
 
-  testWidgets('GlassCard: 16dp, 0.5dp hairline, soft shadow', (tester) async {
+  testWidgets('GlassCard: 8dp, 0.5dp hairline, flat (Netflix)', (tester) async {
     final state = await stateWith(SmoothMode.off);
     await tester.pumpWidget(host(state, const GlassCard(child: Text('card'))));
     final outer = cardDecoration(tester);
     expect((outer.borderRadius! as BorderRadius).topLeft.x, MochiRadius.card);
-    expect(outer.boxShadow, isNotEmpty);
+    expect(outer.boxShadow, isNull); // flat, no shadow
     final inner =
         tester
                 .widgetList<Container>(
@@ -63,7 +63,7 @@ void main() {
                 .last
                 .decoration!
             as BoxDecoration;
-    expect(inner.border!.top.width, 3);
+    expect(inner.border!.top.width, 0.5);
     expect(inner.border!.top.color, MochiColors.hairlineLight);
   });
 
@@ -77,7 +77,7 @@ void main() {
         matching: find.byType(Material),
       ),
     );
-    expect(material.color, const Color(0xFF18264A));
+    expect(material.color, const Color(0xFF1A1A1A));
     expect(material.color!.a, 1.0);
   });
 
@@ -107,10 +107,10 @@ void main() {
         ),
       ),
     );
-    // Small triangle + episode count in the corner badge…
-    final play = tester.widget<Icon>(find.byIcon(Icons.play_arrow_rounded));
-    expect(play.size, lessThanOrEqualTo(14));
-    expect(find.text('3集'), findsOneWidget);
+    // v0.28.26 single-block card: episode count rides the
+    // gradient-overlay subtitle, no corner play badge.
+    expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);
+    expect(find.textContaining('3集'), findsOneWidget);
     // …and no circular play button anywhere on the card.
     for (final c in tester.widgetList<Container>(
       find.descendant(
@@ -125,7 +125,7 @@ void main() {
     expect(tapped, isTrue);
   });
 
-  testWidgets('MochiButton/MochiIconButton use 10dp corners', (tester) async {
+  testWidgets('MochiButton/MochiIconButton use 8dp corners', (tester) async {
     final state = await stateWith(SmoothMode.on);
     await tester.pumpWidget(
       host(
@@ -140,19 +140,17 @@ void main() {
         ),
       ),
     );
-    final buttonBox =
-        tester
-                .widget<Container>(
-                  find.descendant(
-                    of: find.byType(MochiButton),
-                    matching: find.byType(Container),
-                  ),
-                )
-                .decoration!
-            as BoxDecoration;
-    expect((buttonBox.borderRadius! as BorderRadius).topLeft.x, 18);
-    // 流畅模式 also drops the button shadow.
-    expect(buttonBox.boxShadow, isNull);
+    final buttonMaterial = tester.widget<Material>(
+      find.descendant(
+        of: find.byType(MochiButton),
+        matching: find.byType(Material),
+      ),
+    );
+    expect(
+      (buttonMaterial.borderRadius! as BorderRadius).topLeft.x,
+      MochiRadius.button,
+    );
+    expect(buttonMaterial.elevation, 0); // flat Netflix button
     final iconShape =
         tester
                 .widget<Material>(
@@ -167,6 +165,6 @@ void main() {
       (iconShape.borderRadius as BorderRadius).topLeft.x,
       MochiRadius.button,
     );
-    expect(iconShape.side.width, 1.2);
+    expect(iconShape.side.width, 0); // borderless top-bar icon
   });
 }

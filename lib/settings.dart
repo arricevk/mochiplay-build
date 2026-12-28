@@ -358,7 +358,7 @@ class AppSettings {
   /// ends keep >= 3.5 contrast against the white bold button text
   /// drawn on them (asserted in test/theme_soft_test.dart).
   static const accents = <(String, Color, Color)>[
-    ('草莓粉', Color(0xFFC2185B), Color(0xFFEC407A)),
+    ('Netflix红', Color(0xFFE50914), Color(0xFFB00610)),
     ('天空蓝', Color(0xFF1565C0), Color(0xFF42A5F5)),
     ('蜜柑橙', Color(0xFFBF360C), Color(0xFFFB8C00)),
     ('薄荷绿', Color(0xFF00796B), Color(0xFF26A69A)),

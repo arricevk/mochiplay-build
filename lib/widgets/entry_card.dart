@@ -62,7 +62,7 @@ void openPlayer(
 /// closer to a 2:3 portrait poster than the old near-square crop —
 /// and the cover takes ~79% of the card height (was ~66%) once
 /// the compact title block below is accounted for.
-const posterCardAspectRatio = 0.58;
+const posterCardAspectRatio = 0.64;
 
 /// Poster card for VOD entries in the home grid.
 class PosterCard extends StatelessWidget {
@@ -72,151 +72,72 @@ class PosterCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final ratingValue = double.tryParse(entry.rating) ?? 0;
+    final subtitle = [
+      if (entry.remarks.isNotEmpty) entry.remarks,
+      entry.group,
+      if (entry.year.isNotEmpty) entry.year,
+      if (entry.area.isNotEmpty) entry.area,
+    ].join(' · ');
     return RepaintBoundary(
       child: GlassCard(
         padding: EdgeInsets.zero,
         radius: MochiRadius.card,
         onTap: onTap ?? () => openPlayer(context, entry),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        // v0.28.26 Netflix 风二: one single block — the poster fills
+        // the whole card; title / subtitle / episode count ride
+        // a translucent gradient overlay at the bottom instead of
+        // a separate saturated title block (user: 分成两块太燥).
+        child: Stack(
+          fit: StackFit.expand,
           children: [
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(7, 7, 7, 0),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(17),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      PosterImage(url: entry.poster, title: entry.title),
-                      // Lightweight translucent corner badge (v0.18):
-                      // small play triangle + episode count. No big
-                      // dark circle; tapping the poster opens detail.
-                      Positioned(
-                        right: 6,
-                        bottom: 6,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.45),
-                            borderRadius: BorderRadius.circular(
-                              MochiRadius.badge,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 12,
-                              ),
-                              if (entry.episodes.length > 1) ...[
-                                const SizedBox(width: 2),
-                                Text(
-                                  '${entry.episodes.length}集',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (entry.rating.isNotEmpty)
-                        Positioned(
-                          left: 6,
-                          top: 6,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.45),
-                              borderRadius: BorderRadius.circular(
-                                MochiRadius.badge,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(
-                                  Icons.star_rounded,
-                                  size: 11,
-                                  color: Color(0xFF1B2A4A),
-                                ),
-                                const SizedBox(width: 2),
-                                Text(
-                                  entry.rating,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
+            PosterImage(url: entry.poster, title: entry.title),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Color(0x66000000),
+                    Color(0xCC000000),
+                  ],
+                  stops: [0.45, 0.72, 1],
                 ),
               ),
             ),
-            // Compact title block (v0.19): the cover gets the
-            // height. Episode count already rides the corner
-            // badge, so the subtitle is just group · year.
-            Container(
-              margin: const EdgeInsets.fromLTRB(7, 5, 7, 7),
-              padding: const EdgeInsets.fromLTRB(7, 3, 7, 4),
-              decoration: BoxDecoration(
-                color: MochiColors.pairFor(entry.title).$1,
-                borderRadius: BorderRadius.circular(13),
-              ),
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 9,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     entry.title,
-                    // Two lines (v0.20) so long titles stay
-                    // readable; the Expanded cover above absorbs
-                    // the extra line, grid cells keep their size.
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w700,
                       fontSize: 13,
                       height: 1.15,
                       color: Colors.white,
                     ),
                   ),
-                  // Long titles take two lines; drop the
-                  // group · year subtitle then so the cover
-                  // keeps its v0.19 share of the card (the
-                  // detail page still shows group/year).
-                  if (entry.title.runes.length <= 9) ...[
-                    const SizedBox(height: 1),
+                  if (subtitle.isNotEmpty || entry.episodes.length > 1) ...[
+                    const SizedBox(height: 2),
                     Text(
                       [
-                        if (entry.remarks.isNotEmpty) entry.remarks,
-                        entry.group,
-                        if (entry.year.isNotEmpty) entry.year,
-                        if (entry.area.isNotEmpty) entry.area,
+                        if (subtitle.isNotEmpty) subtitle,
+                        if (entry.episodes.length > 1)
+                          '${entry.episodes.length}集',
                       ].join(' · '),
-                      maxLines: 2,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 10,
+                      style: const TextStyle(
+                        fontSize: 10.5,
                         height: 1.15,
-                        fontWeight: FontWeight.w500,
                         color: Colors.white70,
                       ),
                     ),
@@ -224,6 +145,42 @@ class PosterCard extends StatelessWidget {
                 ],
               ),
             ),
+            // Rating only when real: 0.0 badges on every card
+            // were pure noise (v0.28.26).
+            if (ratingValue > 0)
+              Positioned(
+                left: 8,
+                top: 8,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.45),
+                    borderRadius: BorderRadius.circular(MochiRadius.badge),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.star_rounded,
+                        size: 11,
+                        color: Color(0xFFFFD166),
+                      ),
+                      const SizedBox(width: 2),
+                      Text(
+                        entry.rating,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),

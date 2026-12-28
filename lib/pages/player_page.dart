@@ -5788,10 +5788,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// the accent (progress track / active key), kept light enough
   /// to read on black.
   ({Color fg, Color accent}) _skinColors(PlayerSkin skin) => switch (skin) {
-    PlayerSkin.crystal => (fg: Colors.white, accent: const Color(0xFF9BE7FF)),
-    PlayerSkin.spring => (fg: Colors.white, accent: const Color(0xFF9BD8A4)),
+    PlayerSkin.crystal => (fg: Colors.white, accent: const Color(0xFFFF4D55)),
+    PlayerSkin.spring => (fg: Colors.white, accent: const Color(0xFFE50914)),
     PlayerSkin.classic ||
-    PlayerSkin.follow => (fg: Colors.white, accent: const Color(0xFFB9D2B0)),
+    PlayerSkin.follow => (fg: Colors.white, accent: const Color(0xFFE50914)),
   };
 
   Widget _barButton(
