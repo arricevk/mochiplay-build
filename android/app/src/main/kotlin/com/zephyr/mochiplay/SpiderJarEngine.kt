@@ -793,11 +793,16 @@ object SpiderJarEngine {
             return
         }
         try {
-            var file = File(ctx.cacheDir, "pan_sync.json")
+            // v0.28.14: Dart Directory.systemTemp is code_cache,
+            // not cache — reading only cache/files missed the
+            // sync file entirely and prefs were never written.
+            var file = File(ctx.codeCacheDir, "pan_sync.json")
             if (!file.isFile) {
-                val filesCopy = File(ctx.filesDir, "pan_sync.json")
+                val filesCopy = File(ctx.cacheDir, "pan_sync.json")
                 if (filesCopy.isFile) {
                     file = filesCopy
+                } else if (File(ctx.filesDir, "pan_sync.json").isFile) {
+                    file = File(ctx.filesDir, "pan_sync.json")
                 } else {
                     panSyncDiag(
                         ctx,
@@ -1303,7 +1308,7 @@ object SpiderJarEngine {
         if (ctx == null || detail == panSyncDiagSignature) return
         panSyncDiagSignature = detail
         try {
-            val log = File(ctx.cacheDir, "mochiplay_errors.log")
+            val log = File(ctx.codeCacheDir, "mochiplay_errors.log")
             if (log.isFile && log.length() > 512 * 1024) return
             val line = "[${java.time.Instant.now()}] breadcrumb:" +
                 " pan-sync-native $detail\n---\n"

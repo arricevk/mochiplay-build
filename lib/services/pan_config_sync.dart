@@ -96,7 +96,11 @@ class PanChannelOutcome {
 
   String summary(String channel) =>
       '$channel:w=$written v=$verified r=$removed f=${failures.length}'
-      '${staleKeys.isEmpty ? '' : ' stale=${staleKeys.join(',')}'}';
+      '${staleKeys.isEmpty ? '' : ' stale=${staleKeys.join(',')}'}'
+      // prefs-missing notes were invisible in breadcrumbs, which
+      // hid the code_cache/cache sync-file path mismatch for
+      // several versions (v0.28.14): surface key names only.
+      '${notes.isEmpty ? '' : ' notes=${notes.join(',')}'}';
 }
 
 /// Result of one six-channel sync run.
@@ -498,6 +502,28 @@ class PanConfigSync {
         try {
           tmp.deleteSync();
         } catch (_) {}
+      }
+      // v0.28.14 ROOT CAUSE: Directory.systemTemp on Android is
+      // <appDir>/code_cache, but native syncPanConfig read
+      // cacheDir/pan_sync.json (<appDir>/cache) and
+      // filesDir/pan_sync.json — never code_cache. The sync file
+      // was written correctly every time and native never saw
+      // it, so NewWexFnw_preferences was never written and every
+      // Wex spider answered 还没有配置夸克 Cookie despite login
+      // (wex-prefs v counted only sync-file readback; the XML
+      // prefs-missing notes were not logged). Native now reads
+      // codeCacheDir first; mirror copies here too so any
+      // native build (source or incremental) finds the file.
+      final parent = file.parent;
+      if (parent.path.endsWith('/code_cache') ||
+          parent.path.endsWith('/cache')) {
+        final appDir = parent.parent.path;
+        for (final dir in ['$appDir/cache', '$appDir/files']) {
+          try {
+            Directory(dir).createSync(recursive: true);
+            File('$dir/pan_sync.json').writeAsStringSync(text, flush: true);
+          } catch (_) {}
+        }
       }
       final summary = syncSummary();
       if (summary != _lastSummary) {
