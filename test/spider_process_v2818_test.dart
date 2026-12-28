@@ -155,4 +155,27 @@ void main() {
     expect(maxInFlight, 1);
     service.dispose();
   });
+
+  test('v0.28.19 timeout circuit: code site not retried', () async {
+    var probes = 0;
+    final service = SiteHealthService(
+      probe: (site, depth, onStage) async {
+        probes++;
+        return SiteHealth(
+          status: SiteHealthStatus.partial,
+          level: SiteHealthLevel.pending,
+          stage: SiteCheckStage.list,
+          depth: depth,
+          reason: '检测超时（30s），未判定',
+          checkedAt: DateTime.now(),
+        );
+      },
+      loadRaw: () async => null,
+      saveRaw: (_) async {},
+    );
+    await service.check(jarSite('j1'), force: true);
+    await service.check(jarSite('j1'), force: true);
+    expect(probes, 1);
+    service.dispose();
+  });
 }

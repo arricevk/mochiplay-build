@@ -1948,6 +1948,23 @@ class AppState extends ChangeNotifier {
       final parses = _store.loadParses(s.id);
       if (parses.isNotEmpty) _parsesBySource[s.id] = parses;
     }
+    // v0.28.19: crash-suspect site is auto-disabled (noResource
+    // verdict), not just skipped for one session — it stays out
+    // of default/fallback/screening until the user manually
+    // picks/restores it.
+    if (crashSuspectSiteKey != null) {
+      for (final site in supportedSites) {
+        if (site.key == crashSuspectSiteKey) {
+          siteHealth.recordResult(
+            site,
+            ok: false,
+            level: SiteHealthLevel.noResource,
+            reason: '上次加载时闪退，已自动禁用（手动选择可恢复）',
+          );
+          break;
+        }
+      }
+    }
     loading = false;
     _syncDrpyGate();
     _invalidateDataCaches();

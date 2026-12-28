@@ -3871,6 +3871,13 @@ public final class SpiderNativeFix {
      * spider_error exactly as a local failure would.
      */
     public static Map remoteDispatch(Object callObj) throws Exception {
+        // v0.28.19 rollback: Guard shell hangs/refuses in the
+        // :spider process (ensureJar 120s timeout, no covers on
+        // device), so process isolation is disabled — return
+        // null so the original local dispatch runs in the main
+        // process, MisaTV-style same-process. Init-once and
+        // loader caps from v0.28.18 are retained.
+        if (true) return null;
         if (isSpiderProcess()) return null;
         String method;
         Map args;

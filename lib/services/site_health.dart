@@ -1776,6 +1776,19 @@ class SiteHealthService extends ChangeNotifier {
     Duration? timeoutOverride,
   }) {
     final cached = healthOf(site);
+    // v0.28.19 timeout circuit: a code-exec site that just
+    // timed out is not retried for 30 minutes, even under
+    // screening force — the wedged Guard thread may still be
+    // running underneath and re-entry stacks native state
+    // (switch/screening crash exposure). Manual browsing is
+    // unaffected (it does not go through check()).
+    if (isCodeExecSite(site) &&
+        (cached.reason ?? '').contains('超时') &&
+        cached.checkedAt != null &&
+        _now().difference(cached.checkedAt!) <
+            const Duration(minutes: 30)) {
+      return Future.value(cached);
+    }
     if (!force && _satisfies(cached, depth)) return Future.value(cached);
     final running = _inFlight[site.fingerprint];
     if (running != null) return running;
