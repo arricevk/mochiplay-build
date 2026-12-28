@@ -234,10 +234,14 @@ class AppState extends ChangeNotifier {
     final index = _searchIndex ??= [
       for (final e in allEntries) (e, '${e.title}\n${e.group}'.toLowerCase()),
     ];
-    return [
-      for (final (entry, haystack) in index)
-        if (haystack.contains(q)) entry,
-    ];
+    final out = <MediaEntry>[];
+    for (final (entry, haystack) in index) {
+      if (haystack.contains(q)) {
+        out.add(entry);
+        if (out.length >= 200) break;
+      }
+    }
+    return out;
   }
 
   List<VodSite> get allSites =>
@@ -790,6 +794,7 @@ class AppState extends ChangeNotifier {
     // forced a full 重新梳理. New/changed sites (new fingerprint),
     // pending and manually-restored sites are (re-)evaluated.
     bool needsDeep(VodSite s) {
+      if (s.key == crashSuspectSiteKey) return false;
       if (force) return true;
       final h = siteHealth.healthOf(s);
       if (!h.isFresh(DateTime.now(), siteHealth.ttl) || h.restored) {
@@ -2897,12 +2902,16 @@ class AppState extends ChangeNotifier {
       resp.bodyBytes,
       contentType: resp.headers['content-type'],
     );
+    _nestedCache.remove(cacheKey);
     _nestedCache[cacheKey] = (
       text: text,
       etag: resp.headers['etag'],
       lastMod: resp.headers['last-modified'],
       at: DateTime.now(),
     );
+    while (_nestedCache.length > 32) {
+      _nestedCache.remove(_nestedCache.keys.first);
+    }
     return text;
   }
 

@@ -154,42 +154,42 @@ class PerfProfile {
 
   static const standard = PerfProfile(
     isSmooth: false,
-    imageCacheMaxImages: 140,
-    imageCacheMaxBytes: 40 << 20,
-    posterDecodeWidth: 300,
-    heroDecodeWidth: 720,
+    imageCacheMaxImages: 100,
+    imageCacheMaxBytes: 28 << 20,
+    posterDecodeWidth: 260,
+    heroDecodeWidth: 640,
     prefetchSegments: 10,
     prefetchMaxSegments: 16,
     prefetchConcurrency: 6,
     prefetchMaxConcurrency: 8,
-    proxyCacheCapBytes: 64 << 20,
+    proxyCacheCapBytes: 48 << 20,
     filePrefetchBlocks: 2,
-    mpvCacheCapMb: 512,
+    mpvCacheCapMb: 256,
     defaultQualityCapHeight: null,
-    backgroundConcurrency: 6,
-    deepBackgroundConcurrency: 3,
-    maxConnectionsPerHost: 12,
-    listCacheExtent: 200,
+    backgroundConcurrency: 4,
+    deepBackgroundConcurrency: 2,
+    maxConnectionsPerHost: 8,
+    listCacheExtent: 160,
   );
 
   static const smooth = PerfProfile(
     isSmooth: true,
-    imageCacheMaxImages: 80,
-    imageCacheMaxBytes: 24 << 20,
-    posterDecodeWidth: 180,
-    heroDecodeWidth: 480,
-    prefetchSegments: 5,
-    prefetchMaxSegments: 6,
-    prefetchConcurrency: 3,
-    prefetchMaxConcurrency: 3,
-    proxyCacheCapBytes: 32 << 20,
+    imageCacheMaxImages: 60,
+    imageCacheMaxBytes: 16 << 20,
+    posterDecodeWidth: 160,
+    heroDecodeWidth: 420,
+    prefetchSegments: 4,
+    prefetchMaxSegments: 5,
+    prefetchConcurrency: 2,
+    prefetchMaxConcurrency: 2,
+    proxyCacheCapBytes: 24 << 20,
     filePrefetchBlocks: 1,
-    mpvCacheCapMb: 96,
+    mpvCacheCapMb: 64,
     defaultQualityCapHeight: 720,
     backgroundConcurrency: 2,
     deepBackgroundConcurrency: 1,
     maxConnectionsPerHost: 6,
-    listCacheExtent: 160,
+    listCacheExtent: 120,
   );
 
   /// Resolve the tier for [mode] on [device] (null = unmeasured).
@@ -281,9 +281,7 @@ class PerfProfile {
   /// capped by the tier's background budget in smooth mode.
   int effectiveScreeningConcurrency(int userConcurrency) {
     final user = userConcurrency.clamp(1, 24);
-    return isSmooth && user > backgroundConcurrency
-        ? backgroundConcurrency
-        : user;
+    return user > backgroundConcurrency ? backgroundConcurrency : user;
   }
 
   /// Deep-phase （深度验播） worker cap for this tier (v0.25).
@@ -295,7 +293,7 @@ class PerfProfile {
   /// its background budget (1). Quick stays user-chosen: it is
   /// one capped list response per site.
   int get screeningDeepConcurrencyCap =>
-      isSmooth ? deepBackgroundConcurrency : 4;
+      isSmooth ? deepBackgroundConcurrency : 2;
 
   /// [planDeep] narrowed to this tier's deep cap.
   int effectiveScreeningDeepConcurrency(int planDeep) =>

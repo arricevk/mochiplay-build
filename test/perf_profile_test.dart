@@ -25,44 +25,44 @@ void main() {
       // Tightened in v0.19 (was 200 / 64 MiB / 360 / 900 / 128 MiB
       // / Flutter-default 250 cacheExtent). Proxy cap 96 -> 64 MiB
       // in v0.24 and is now global across sessions.
-      expect(p.imageCacheMaxImages, 140);
-      expect(p.imageCacheMaxBytes, 40 << 20);
-      expect(p.posterDecodeWidth, 300);
-      expect(p.heroDecodeWidth, 720);
-      expect(p.proxyCacheCapBytes, 64 << 20);
-      expect(p.listCacheExtent, 200);
+      expect(p.imageCacheMaxImages, 100);
+      expect(p.imageCacheMaxBytes, 28 << 20);
+      expect(p.posterDecodeWidth, 260);
+      expect(p.heroDecodeWidth, 640);
+      expect(p.proxyCacheCapBytes, 48 << 20);
+      expect(p.listCacheExtent, 160);
       // Playback-network budgets unchanged.
       expect(p.prefetchSegments, HlsProxy.prefetchAhead);
       expect(p.prefetchMaxSegments, 16);
       expect(p.prefetchConcurrency, HlsProxy.prefetchConcurrency);
       expect(p.prefetchMaxConcurrency, 8);
       expect(p.filePrefetchBlocks, HlsProxy.filePrefetchBlocks);
-      expect(p.mpvCacheCapMb, 512);
+      expect(p.mpvCacheCapMb, 256);
       expect(p.defaultQualityCapHeight, isNull);
-      expect(p.backgroundConcurrency, 6);
-      expect(p.deepBackgroundConcurrency, 3);
-      expect(p.maxConnectionsPerHost, 12);
+      expect(p.backgroundConcurrency, 4);
+      expect(p.deepBackgroundConcurrency, 2);
+      expect(p.maxConnectionsPerHost, 8);
     });
 
     test('smooth parameter table unchanged (no low-end regression)', () {
       const s = PerfProfile.smooth;
-      expect(s.imageCacheMaxImages, 80);
-      expect(s.imageCacheMaxBytes, 24 << 20);
-      expect(s.posterDecodeWidth, 180);
-      expect(s.heroDecodeWidth, 480);
-      expect(s.prefetchSegments, 5);
-      expect(s.prefetchMaxSegments, 6);
-      expect(s.prefetchConcurrency, 3);
-      expect(s.prefetchMaxConcurrency, 3);
-      expect(s.proxyCacheCapBytes, 32 << 20);
+      expect(s.imageCacheMaxImages, 60);
+      expect(s.imageCacheMaxBytes, 16 << 20);
+      expect(s.posterDecodeWidth, 160);
+      expect(s.heroDecodeWidth, 420);
+      expect(s.prefetchSegments, 4);
+      expect(s.prefetchMaxSegments, 5);
+      expect(s.prefetchConcurrency, 2);
+      expect(s.prefetchMaxConcurrency, 2);
+      expect(s.proxyCacheCapBytes, 24 << 20);
       expect(s.filePrefetchBlocks, 1);
-      expect(s.mpvCacheCapMb, 96);
+      expect(s.mpvCacheCapMb, 64);
       expect(s.defaultQualityCapHeight, 720);
       expect(s.backgroundConcurrency, 2);
       expect(s.deepBackgroundConcurrency, 1);
       expect(s.maxConnectionsPerHost, 6);
       // New in v0.19 (was Flutter's 250 default).
-      expect(s.listCacheExtent, 160);
+      expect(s.listCacheExtent, 120);
     });
 
     test('smooth shrinks every budget', () {
@@ -164,14 +164,14 @@ void main() {
     test('screening concurrency capped only in smooth mode', () {
       expect(PerfProfile.smooth.effectiveScreeningConcurrency(6), 2);
       expect(PerfProfile.smooth.effectiveScreeningConcurrency(1), 1);
-      expect(PerfProfile.standard.effectiveScreeningConcurrency(12), 12);
-      expect(PerfProfile.standard.effectiveScreeningConcurrency(99), 24);
+      expect(PerfProfile.standard.effectiveScreeningConcurrency(12), 4);
+      expect(PerfProfile.standard.effectiveScreeningConcurrency(99), 4);
     });
 
     test('mpv cache clamp', () {
-      expect(PerfProfile.smooth.clampMpvCacheMb(512), 96);
+      expect(PerfProfile.smooth.clampMpvCacheMb(512), 64);
       expect(PerfProfile.smooth.clampMpvCacheMb(64), 64);
-      expect(PerfProfile.standard.clampMpvCacheMb(512), 512);
+      expect(PerfProfile.standard.clampMpvCacheMb(512), 256);
       expect(PerfProfile.standard.clampMpvCacheMb(1), 16);
     });
 
@@ -225,8 +225,8 @@ void main() {
       );
       PerfProfile.standard.applyToImageCache();
       final cache = PaintingBinding.instance.imageCache;
-      expect(cache.maximumSize, 140);
-      expect(cache.maximumSizeBytes, 40 << 20);
+      expect(cache.maximumSize, 100);
+      expect(cache.maximumSizeBytes, 28 << 20);
 
       service.handleTrimMemory(TrimLevel.runningLow);
       expect(cache.maximumSize, 70);
@@ -237,8 +237,8 @@ void main() {
       expect(cache.maximumSize, 70);
 
       service.didChangeAppLifecycleState(AppLifecycleState.resumed);
-      expect(cache.maximumSize, 140);
-      expect(cache.maximumSizeBytes, 40 << 20);
+      expect(cache.maximumSize, 100);
+      expect(cache.maximumSizeBytes, 28 << 20);
     });
 
     test('critical trim clears and halves; ignore level is a no-op', () {
@@ -248,7 +248,7 @@ void main() {
       PerfProfile.standard.applyToImageCache();
       service.handleTrimMemory(0);
       final cache = PaintingBinding.instance.imageCache;
-      expect(cache.maximumSize, 140);
+      expect(cache.maximumSize, 100);
       service.handleTrimMemory(TrimLevel.runningCritical);
       expect(cache.currentSize, 0);
       expect(cache.maximumSize, 70);

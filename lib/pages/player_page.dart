@@ -4267,7 +4267,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     await set('hr-seek', live ? 'no' : 'yes');
     await set('force-seekable', 'no');
     await set('demuxer-seekable-cache', live ? 'no' : 'yes');
-    await set('cache-pause-wait', '3');
+    await set('cache-pause-wait', '1');
     await set('ytdl', 'no');
     await set('hls-bitrate', _effectiveQuality.mpvHlsBitrate);
     await set('audio-delay', (settings.audioDelayMs / 1000).toString());
@@ -4311,9 +4311,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // with a short delay cap covers real drops.
     await set(
       'demuxer-lavf-o',
-      'reconnect=1,reconnect_delay_max=2,'
+      'reconnect=1,reconnect_delay_max=1,'
           'http_persistent=1,multiple_requests=1,'
-          'probesize=524288,analyzeduration=500000',
+          'probesize=262144,analyzeduration=300000',
     );
     if (settings.proxy.isNotEmpty) {
       await set('http-proxy', settings.proxy);
