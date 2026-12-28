@@ -303,6 +303,14 @@ class SpiderJarService {
         }
       },
       key: _jarKey(method, arguments),
+      // v0.28.17: interactive calls queued behind the global
+      // serial slot are dropped when the user switches
+      // site/warehouse (epoch bump) instead of running stale
+      // site code after the switch. Background screening calls
+      // keep their own cancellation and pass no epoch.
+      epoch: CodeExecGuards.inBackgroundZone
+          ? null
+          : CodeExecGuards.jarEpoch,
     );
   }
 }

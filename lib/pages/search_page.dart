@@ -101,7 +101,9 @@ class _SearchPageState extends State<SearchPage> {
       }
     }
 
-    await Future.wait([for (var i = 0; i < 4; i++) worker()]);
+    // v0.28.17: 2 workers (was 4) — jar calls are globally
+    // serial now, extra workers only pile queued Guard calls.
+    await Future.wait([for (var i = 0; i < 2; i++) worker()]);
     if (mounted && gen == _searchGen) {
       setState(() => _siteSearching = false);
     }

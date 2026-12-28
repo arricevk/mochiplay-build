@@ -631,15 +631,15 @@ class MainActivity : FlutterActivity() {
      * see jar-thread / WebView / mpv native crashes, so those
      * flash-crashes left no trace in 设置 → 错误日志. Append a
      * bounded entry to the same file ErrorLog reads
-     * (cacheDir/mochiplay_errors.log == Dart systemTemp on
-     * Android), then delegate to the previous handler so the
+     * (codeCacheDir/mochiplay_errors.log == Dart systemTemp;
+     * v0.28.17: was cacheDir, which Dart never reads), then delegate to the previous handler so the
      * crash behaviour itself is unchanged.
      */
     private fun installNativeCrashLog() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         if (previous is NativeCrashLogHandler) return
         Thread.setDefaultUncaughtExceptionHandler(
-            NativeCrashLogHandler(cacheDir, previous)
+            NativeCrashLogHandler(codeCacheDir, previous)
         )
     }
 
@@ -708,7 +708,7 @@ class MainActivity : FlutterActivity() {
                     else -> "${exit.importance}"
                 }
                 NativeErrorLog.append(
-                    cacheDir,
+                    codeCacheDir,
                     "PreviousExit",
                     "上次进程退出：$reasonName 时间=${Date(exit.timestamp)} " +
                         "进程=${exit.processName} pid=${exit.pid} " +
@@ -744,7 +744,7 @@ class MainActivity : FlutterActivity() {
 
 /**
  * Shared native-side append to the Dart error log file
- * (cacheDir/mochiplay_errors.log == Dart systemTemp on Android),
+ * (codeCacheDir/mochiplay_errors.log == Dart systemTemp),
  * bounded per entry and capped overall exactly like
  * ErrorLog._record, so native crash / renderer-death / previous
  * exit entries show up in 设置 → 错误日志. Never throws.

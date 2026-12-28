@@ -1110,6 +1110,14 @@ class _VodTabState extends State<VodTab> {
   /// 换站点 instead). Auto-fallback is for a dead current site on
   /// entry, not for overriding a deliberate pick.
   String? _manualSiteKey;
+
+  /// Auto-switch circuit breaker (v0.28.17): the v0.28.16 log
+  /// shows collectProbe fail → auto-switch → empty home →
+  /// restart, repeatedly. After an auto-switch chain fails
+  /// outright, auto-fallback cools down for 5 minutes (error
+  /// page instead of another chain); a collectProbe first
+  /// failure gets exactly one switch, never a chain.
+  DateTime? _autoSwitchCooldownUntil;
   String _keyword = '';
   final _scroll = ScrollController();
 
@@ -1199,7 +1207,9 @@ class _VodTabState extends State<VodTab> {
         _keyword.isEmpty &&
         _categoryId == null &&
         _manualSiteKey != site.key &&
-        !_contentFilter.isActive;
+        !_contentFilter.isActive &&
+        (_autoSwitchCooldownUntil == null ||
+            DateTime.now().isAfter(_autoSwitchCooldownUntil!));
     setState(() {
       _loadingSite = true;
       _loadingSiteKey = site.key;
@@ -1300,7 +1310,11 @@ class _VodTabState extends State<VodTab> {
           ErrorLog.breadcrumb('site-load', '「${current.name}」加载失败：$reason');
           failures.add('「${current.name}」$reason');
           state.siteHealth.recordResult(current, ok: false, reason: reason);
-          final candidates = autoFallback && tried.length < 3
+          // v0.28.17: collectProbe first failure → one switch
+          // max (tried cap 2), other sites keep the 3-attempt
+          // chain. A chain that still fails trips the cooldown.
+          final maxTried = site.kind == SiteKind.collectProbe ? 2 : 3;
+          final candidates = autoFallback && tried.length < maxTried
               ? fallbackCandidates(
                   state.supportedSites,
                   excludeKeys: {
@@ -1309,13 +1323,27 @@ class _VodTabState extends State<VodTab> {
                     // process died loading (crash-loop breaker).
                     if (state.crashSuspectSiteKey != null)
                       state.crashSuspectSiteKey!,
+                    // Never auto-switch INTO a collectProbe site:
+                    // probing is the slowest, least certain kind
+                    // and was the head of the crash chain.
+                    for (final s in state.supportedSites)
+                      if (s.kind == SiteKind.collectProbe) s.key,
                   },
                   healthOf: state.siteHealth.healthOf,
                   now: DateTime.now(),
-                  limit: 3 - tried.length,
+                  limit: maxTried - tried.length,
                 )
               : const <VodSite>[];
           if (candidates.isEmpty) {
+            if (autoFallback && tried.length > 1) {
+              _autoSwitchCooldownUntil = DateTime.now().add(
+                const Duration(minutes: 5),
+              );
+              ErrorLog.breadcrumb(
+                'site-load',
+                '自动切换链失败，熔断 5 分钟（不再连环切换）',
+              );
+            }
             setState(
               () => _siteError = failures.length == 1
                   ? '站点「${current.name}」加载失败：$reason'

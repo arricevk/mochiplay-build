@@ -161,6 +161,10 @@ object SpiderJarEngine {
     // v0.28.16 switch-crash gate (mirrors SpiderNativeFix):
     // invokes hold read, credential write sync holds write.
     private val spiderGate = ReentrantReadWriteLock(true)
+    // v0.28.17 global serialisation (mirrors SpiderNativeFix):
+    // browsing methods never overlap across sites/jars;
+    // playerContent/proxy exempt (playback re-entry).
+    private val globalSpiderLock = ReentrantLock(true)
     @Volatile private var panVerifyFailedHash: String? = null
     private val loaderLocks: MutableMap<ClassLoader, ReentrantLock> =
         Collections.synchronizedMap(WeakHashMap())
@@ -844,7 +848,7 @@ object SpiderJarEngine {
                     quarkPrefLen(ctx), quarkInFile, 0)
                 return
             }
-            if (!changed && hash == panVerifyFailedHash) {
+            if (!changed && values.size > 1 && hash == panVerifyFailedHash) {
                 panSyncDiag(ctx, "skip:verify-failed-once jarPrefers=0",
                     quarkPrefLen(ctx), quarkInFile, 0)
                 return
@@ -1233,7 +1237,11 @@ object SpiderJarEngine {
         val creds = values.entries.filter {
             it.key != panSeedKey && it.key != "_mochi_sync_nonce" }
         if (creds.isEmpty()) {
-            prefs.getString("Wex_quark_cookie", null).isNullOrEmpty()
+            // v0.28.17 seed-only: any known key held is stale
+            // residue (stale=thunderCfg); false routes to the
+            // removal write path.
+            panKnownKeys.all {
+                prefs.getString(it, null).isNullOrEmpty() }
         } else {
             creds.all { !prefs.getString(it.key, null).isNullOrEmpty() }
         }
@@ -1382,6 +1390,20 @@ object SpiderJarEngine {
         if (!locked) {
             throw SpiderException("spider jar 正忙（同 jar 其它站点执行中），请稍后再试")
         }
+        var globalLocked = false
+        if (method != "playerContent" && method != "proxy") {
+            globalLocked = try {
+                globalSpiderLock.tryLock(45, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                lock.unlock()
+                throw SpiderException("spider 调用被中断（$method）")
+            }
+            if (!globalLocked) {
+                lock.unlock()
+                throw SpiderException("spider jar 正忙（其它站点执行中），请稍后再试")
+            }
+        }
         spiderGate.readLock().lock()
         val result = try {
             synchronized(instance) {
@@ -1391,6 +1413,7 @@ object SpiderJarEngine {
             }
         } finally {
             spiderGate.readLock().unlock()
+            if (globalLocked) globalSpiderLock.unlock()
             lock.unlock()
         }
         if (result.length > MAX_RESULT_CHARS) {

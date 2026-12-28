@@ -86,7 +86,9 @@ void main() {
       expect(CodeExecGuards.jar.effectiveMaxConcurrent, 1);
       CodeExecGuards.endScreening();
       expect(CodeExecGuards.screeningActive, isFalse);
-      expect(CodeExecGuards.jar.effectiveMaxConcurrent, 2);
+      // v0.28.17: jar is globally serial (1) even outside
+      // screening; drpy restores to 2.
+      expect(CodeExecGuards.jar.effectiveMaxConcurrent, 1);
       expect(CodeExecGuards.drpy.effectiveMaxConcurrent, 2);
     });
   });

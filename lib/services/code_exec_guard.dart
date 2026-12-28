@@ -71,6 +71,15 @@ class CodeExecGuard {
   int _runningBackground = 0;
   final List<_Waiter> _waiters = [];
 
+  /// Keys (jar identities) with an execution in flight (v0.28.11).
+  /// Two calls into the SAME Guard jar must never run at once:
+  /// they share one shell, one Init and one native decryptor, and
+  /// concurrent homeContent/Init from a site switch + picker
+  /// retest/screening is the prime suspect for the switch-source
+  /// native crash loop. Different jars may still run in parallel
+  /// up to the cap.
+  final Set<String> _runningKeys = {};
+
   /// Temporary tighter cap while screening runs (v0.25); null =
   /// the normal [maxConcurrent]. Lowering it never preempts a
   /// running execution — new acquires simply wait until the
@@ -105,8 +114,9 @@ class CodeExecGuard {
   bool get _interactiveWaiting => _waiters.any((w) => !w.background);
 
   /// Can a waiter of this priority start now?
-  bool _canStart(bool background) {
+  bool _canStart(bool background, [String? key]) {
     if (_running >= maxConcurrent) return false;
+    if (key != null && _runningKeys.contains(key)) return false;
     if (!background) return true;
     // Background yields: never start while a user call waits,
     // and during screening hold at most the tightened cap so
@@ -120,6 +130,7 @@ class CodeExecGuard {
     w.granted = true;
     _running++;
     if (w.background) _runningBackground++;
+    if (w.key != null) _runningKeys.add(w.key!);
     w.completer.complete();
   }
 
@@ -128,8 +139,10 @@ class CodeExecGuard {
   void _pump() {
     for (final background in [false, true]) {
       while (true) {
-        final idx = _waiters.indexWhere((w) => w.background == background);
-        if (idx < 0 || !_canStart(background)) break;
+        final idx = _waiters.indexWhere(
+          (w) => w.background == background && _canStart(background, w.key),
+        );
+        if (idx < 0) break;
         final next = _waiters.removeAt(idx);
         if (next.completer.isCompleted) continue;
         _grant(next);
@@ -143,26 +156,52 @@ class CodeExecGuard {
   /// gets priority. Throws a readable [Exception] when the
   /// queue is full (background only) or no slot frees within
   /// the priority's acquire timeout — the body is NOT run.
-  Future<T> run<T>(Future<T> Function() body, {bool? background}) async {
+  /// [key] serialises executions sharing one third-party runtime
+  /// (one spider jar): a keyed call never overlaps another call
+  /// with the same key, whatever the priorities; interactive
+  /// waiters still jump ahead of background waiters for the key.
+  Future<T> run<T>(
+    Future<T> Function() body, {
+    bool? background,
+    String? key,
+    int? epoch,
+  }) async {
     final bg = background ?? CodeExecGuards.inBackgroundZone;
-    await _acquire(bg);
+    await _acquire(bg, key, epoch);
     try {
       return await body();
     } finally {
-      _release(bg);
+      _release(bg, key);
     }
   }
 
-  Future<void> _acquire(bool background) async {
-    if (_waiters.isEmpty && _canStart(background)) {
+  /// Drop queued waiters captured under a superseded epoch
+  /// (v0.28.17 switch cancellation). Running executions and
+  /// background waiters (epoch null) are untouched.
+  void dropStaleWaiters() {
+    final stale = _waiters
+        .where((w) => w.epoch != null && w.epoch != CodeExecGuards.jarEpoch)
+        .toList();
+    for (final w in stale) {
+      _waiters.remove(w);
+      if (!w.completer.isCompleted) {
+        w.completer.completeError(const StaleSpiderCallException());
+      }
+    }
+    if (stale.isNotEmpty) _pump();
+  }
+
+  Future<void> _acquire(bool background, String? key, [int? epoch]) async {
+    if (_waiters.isEmpty && _canStart(background, key)) {
       _running++;
       if (background) _runningBackground++;
+      if (key != null) _runningKeys.add(key);
       return;
     }
     if (background && _waiters.length >= maxQueued) {
       throw Exception('$label 排队过多，请稍后再试（已限制并发以防闪退）');
     }
-    final waiter = _Waiter(background: background);
+    final waiter = _Waiter(background: background, key: key, epoch: epoch);
     _waiters.add(waiter);
     _pump();
     if (waiter.granted) return;
@@ -170,7 +209,7 @@ class CodeExecGuard {
       await waiter.completer.future.timeout(
         background ? acquireTimeout : interactiveAcquireTimeout,
         onTimeout: () {
-          if (waiter.granted) _release(background);
+          if (waiter.granted) _release(background, key);
           throw TimeoutException('acquire');
         },
       );
@@ -185,19 +224,51 @@ class CodeExecGuard {
     }
   }
 
-  void _release(bool background) {
+  void _release(bool background, [String? key]) {
     if (_running > 0) _running--;
     if (background && _runningBackground > 0) _runningBackground--;
+    if (key != null) _runningKeys.remove(key);
     _pump();
   }
 }
 
+/// Thrown when a queued interactive jar call is superseded by a
+/// site/warehouse switch before it starts (v0.28.17). The body
+/// never ran, so callers can treat it as a silent discard.
+class StaleSpiderCallException implements Exception {
+  const StaleSpiderCallException();
+  @override
+  String toString() => 'spider 调用已被切源取消';
+}
+
 /// Shared guards: one per engine so a hung jar cannot starve JS
-/// sites and vice versa; combined worst case is 4 concurrent
-/// third-party executions, 2 while screening (v0.25).
+/// sites and vice versa.
+///
+/// v0.28.17: jar cap is 1 GLOBALLY, not per jar. The v0.28.16
+/// device log crashed with no pan login at all while
+/// PanConfig/MyPan/BiliYs/AiNewHuaJuan home/category/detail/
+/// search calls overlapped across sites — Guard shells share
+/// statics/native decryptor state beyond one jar file, so
+/// cross-site parallelism is itself the crash surface.
+/// Interactive calls still jump the background queue; they just
+/// never overlap each other. drpy stays 2 (WebView sessions are
+/// isolated processes; no crash evidence against it).
 abstract final class CodeExecGuards {
-  static final jar = CodeExecGuard(label: 'spider jar');
+  static final jar = CodeExecGuard(label: 'spider jar', maxConcurrent: 1);
   static final drpy = CodeExecGuard(label: 'drpy JS');
+
+  /// Interactive jar epoch (v0.28.17): bumped on site/warehouse
+  /// switch. Queued interactive calls captured under an older
+  /// epoch are dropped before they start instead of executing
+  /// stale site code after the switch; a call already running
+  /// native code cannot be interrupted and finishes (its result
+  /// is discarded by the caller's generation check).
+  static int _jarEpoch = 0;
+  static int get jarEpoch => _jarEpoch;
+  static void bumpJarEpoch() {
+    _jarEpoch++;
+    jar.dropStaleWaiters();
+  }
 
   static int _screeningDepth = 0;
 
@@ -239,8 +310,10 @@ abstract final class CodeExecGuards {
 }
 
 class _Waiter {
-  _Waiter({required this.background});
+  _Waiter({required this.background, this.key, this.epoch});
   final bool background;
+  final String? key;
+  final int? epoch;
   final completer = Completer<void>();
   bool granted = false;
 }

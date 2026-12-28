@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
@@ -21,9 +22,32 @@ import 'services/store.dart';
 import 'theme.dart';
 
 Future<void> main() async {
+  // v0.28.17: merge native crash/exit entries (cacheDir file)
+  // into the exportable log before anything else, so the
+  // previous process's death reason is the first thing in it.
+  ErrorLog.mergeNativeCrashLog();
+  // Isolate errors (v0.28.17): background isolates (screening /
+  // parsing) had no handler at all; breadcrumb synchronously.
+  Isolate.current.addErrorListener(
+    RawReceivePort((dynamic pair) {
+      try {
+        final list = pair as List;
+        ErrorLog.recordSync(
+          'Isolate',
+          list.isNotEmpty ? '${list[0]}' : 'unknown',
+          list.length > 1 && list[1] != null
+              ? StackTrace.fromString('${list[1]}')
+              : null,
+        );
+      } catch (_) {}
+    }).sendPort,
+  );
   // Global async error capture (v0.8): uncaught zone errors are
-  // logged instead of killing the app silently.
+  // logged instead of killing the app silently. Synchronous
+  // breadcrumb first (v0.28.17) — async record may not flush
+  // before process death.
   await runZonedGuarded(_main, (e, st) {
+    ErrorLog.recordSync('Zone', e, st);
     // ignore: unawaited_futures
     ErrorLog.record('Zone', e, st);
   });
@@ -80,6 +104,7 @@ Future<void> _main() async {
     );
   };
   FlutterError.onError = (d) {
+    ErrorLog.recordSync('FlutterError', d.exception, d.stack);
     FlutterError.presentError(d);
     // v0.27: carry library/context/screen width — a bare
     // 「RenderFlex overflowed by 6.8px」 with no widget info
@@ -103,6 +128,7 @@ Future<void> _main() async {
     );
   };
   PlatformDispatcher.instance.onError = (e, st) {
+    ErrorLog.recordSync('Platform', e, st);
     // ignore: unawaited_futures
     ErrorLog.record('Platform', e, st);
     return true;

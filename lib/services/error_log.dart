@@ -50,6 +50,60 @@ class ErrorLog {
   static File get _file =>
       File('${Directory.systemTemp.path}/mochiplay_errors.log');
 
+  /// Native crash/exit log location (v0.28.17): MainActivity's
+  /// UncaughtExceptionHandler + PreviousExit writer append to
+  /// `cacheDir/mochiplay_errors.log`, but Dart's
+  /// Directory.systemTemp is `code_cache` on Android — the same
+  /// path-class mismatch that hid pan_sync.json until v0.28.14.
+  /// Native crash traces therefore never reached the log the
+  /// user exports. Derive the sibling cache dir and merge.
+  static File? get nativeCrashFile {
+    final temp = Directory.systemTemp.path;
+    if (!temp.endsWith('/code_cache')) return null;
+    return File(
+      '${temp.substring(0, temp.length - 'code_cache'.length)}'
+      'cache/mochiplay_errors.log',
+    );
+  }
+
+  /// Test seam for [nativeCrashFile].
+  static File? debugNativeCrashFileOverride;
+
+  /// Merge any native-side crash/exit entries into the main log
+  /// (synchronous, startup): appends them under a marker and
+  /// truncates the native file so each crash is reported once.
+  /// Returns the merged text ('' when nothing pending).
+  static String mergeNativeCrashLog() {
+    try {
+      final native = debugNativeCrashFileOverride ?? nativeCrashFile;
+      if (native == null || !native.existsSync()) return '';
+      final text = native.readAsStringSync().trim();
+      if (text.isEmpty) return '';
+      final capped = text.length > 16384
+          ? text.substring(text.length - 16384)
+          : text;
+      breadcrumb('native-crash-merged', '\n$capped');
+      native.writeAsStringSync('', flush: true);
+      return capped;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Synchronous crash record (v0.28.17): async [record] may
+  /// never flush before the process dies, so uncaught-error
+  /// handlers breadcrumb synchronously first (bounded stack),
+  /// then record async for the full entry.
+  static void recordSync(String kind, Object e, StackTrace? st) {
+    var detail = '$e';
+    if (st != null) {
+      final lines = st.toString().split('\n').take(12).join('\n');
+      detail = '$detail\n$lines';
+    }
+    if (detail.length > 2048) detail = detail.substring(0, 2048);
+    breadcrumb('uncaught-$kind', detail);
+  }
+
   /// On-disk location (shown in settings for transparency).
   static String get filePath => _file.path;
 
@@ -129,14 +183,28 @@ class ErrorLog {
   /// signed URLs — stage + host only.
   static void breadcrumb(String stage, [String detail = '']) {
     try {
+      final f = _file;
+      // v0.28.11: breadcrumbs now trace every site-switch step, so
+      // the file needs the same cap record() has — rotate to the
+      // newest half past 512 KiB instead of growing unbounded
+      // (native pan-sync diag already stops writing past that).
+      if (f.existsSync() && f.lengthSync() > 512 * 1024) {
+        final text = f.readAsStringSync();
+        final keep = text.length > 256 * 1024
+            ? text.substring(text.length - 256 * 1024)
+            : text;
+        f.writeAsStringSync(keep, flush: true);
+      }
       final line =
           '[${DateTime.now().toIso8601String()}] breadcrumb: $stage'
           '${detail.isEmpty ? '' : ' $detail'}\n---\n';
-      _file.writeAsStringSync(line, mode: FileMode.append, flush: true);
+      f.writeAsStringSync(line, mode: FileMode.append, flush: true);
     } catch (_) {}
   }
 
   static Future<String> read() async {
+    // Pick up native crash entries written since startup too.
+    mergeNativeCrashLog();
     try {
       final f = _file;
       if (!await f.exists()) return '暂无错误记录';

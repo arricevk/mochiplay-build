@@ -1186,6 +1186,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> selectSite(VodSite site, {bool persist = true}) {
+    // v0.28.17: switching sites supersedes queued interactive
+    // spider calls from the previous site — drop them before
+    // they start (running native calls finish, results are
+    // generation-discarded by the caller).
+    CodeExecGuards.bumpJarEpoch();
     // A manual pick is explicit intent: it clears crash
     // suspicion for that site and breadcrumbs the switch so a
     // native crash during its load is attributable.
@@ -2370,6 +2375,9 @@ class AppState extends ChangeNotifier {
       '「${current.name}」仓库选择变更：启用 $enabled/'
           '${current.warehouses.length}',
     );
+    // v0.28.17: queued interactive spider calls belong to the
+    // old warehouse's sites; drop them before they start.
+    CodeExecGuards.bumpJarEpoch();
     // Screening walks the old warehouse's site list; switching
     // warehouses mid-run would verdict sites that just left the
     // catalog while the refresh rebuilds it (v0.28.11). Cancel
