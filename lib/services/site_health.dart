@@ -481,6 +481,17 @@ String screeningFailureLabel(Map<ScreeningFailureCategory, int> counts) {
   return parts.isEmpty ? '' : '失败：${parts.join(' · ')}';
 }
 
+/// A capped download exceeded its byte ceiling (v0.28.22).
+/// Deterministic: retrying the same URL re-downloads the same
+/// oversized body, so retry loops must not retry it.
+class OversizedBodyException implements Exception {
+  OversizedBodyException(this.message, {required this.maxBytes});
+  final String message;
+  final int maxBytes;
+  @override
+  String toString() => message;
+}
+
 /// Collect a response body stream with a hard byte cap
 /// (v0.25 screening fetch): aborts as soon as [maxBytes] is
 /// exceeded instead of buffering an unbounded body per worker
@@ -492,6 +503,11 @@ Future<List<int>> collectCappedBytes(
   Stream<List<int>> stream, {
   required int maxBytes,
   Duration? timeout,
+
+  /// What is being downloaded, for the oversized message
+  /// (v0.28.22 config/site caps), e.g. `配置`. Null keeps the
+  /// original screening wording （待测， never removed).
+  String? label,
 }) {
   final completer = Completer<List<int>>();
   final chunks = <List<int>>[];
@@ -513,10 +529,15 @@ Future<List<int>> collectCappedBytes(
       if (total > maxBytes) {
         finish(
           () => completer.completeError(
-            Exception(
-              '站点返回数据过大（超过 '
-              '${(maxBytes / (1024 * 1024)).toStringAsFixed(0)}MB），'
-              '梳理时已跳过，未判定',
+            OversizedBodyException(
+              label == null
+                  ? '站点返回数据过大（超过 '
+                        '${(maxBytes / (1024 * 1024)).toStringAsFixed(0)}MB），'
+                        '梳理时已跳过，未判定'
+                  : '$label数据过大（超过 '
+                        '${(maxBytes / (1024 * 1024)).toStringAsFixed(0)}MB），'
+                        '已中止下载',
+              maxBytes: maxBytes,
             ),
           ),
         );

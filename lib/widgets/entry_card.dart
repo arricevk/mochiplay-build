@@ -24,13 +24,24 @@ void openPlayer(
   // parallel with navigation so playback starts without network wait.
   try {
     final settings = context.read<AppState>().settings;
-    if (settings.localProxy && entry.playableEpisodes.isNotEmpty) {
+    if (entry.playableEpisodes.isNotEmpty) {
       final ep = entry.playableEpisodes.first;
-      HlsProxy.instance.prewarm(
-        ep.url,
-        headers: {...settings.networkHeaders, ...entry.headers, ...ep.headers},
-        isLive: entry.isLive,
-      );
+      final headers = {
+        ...settings.networkHeaders,
+        ...entry.headers,
+        ...ep.headers,
+      };
+      if (settings.localProxy) {
+        HlsProxy.instance.prewarm(
+          ep.url,
+          headers: headers,
+          isLive: entry.isLive,
+        );
+      } else {
+        // Proxy off: still pre-build DNS+TCP+TLS to the stream
+        // host in parallel with navigation (v0.28.22 起播预热）.
+        HlsProxy.instance.warmConnection(ep.url, headers: headers);
+      }
     }
   } catch (_) {
     // No AppState in this subtree; player will prepare on open.
@@ -213,11 +224,13 @@ class ChannelTile extends StatelessWidget {
     required this.entry,
     this.subtitle,
     this.trailing,
+    this.onTap,
   });
 
   final MediaEntry entry;
   final String? subtitle;
   final Widget? trailing;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -225,7 +238,7 @@ class ChannelTile extends StatelessWidget {
       child: GlassCard(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         radius: MochiRadius.card,
-        onTap: () => openPlayer(context, entry),
+        onTap: onTap ?? () => openPlayer(context, entry),
         child: Row(
           children: [
             ClipRRect(

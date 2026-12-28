@@ -30,7 +30,7 @@ import 'quality.dart';
 ///   seek target and aborts in-flight downloads outside the window,
 ///   instead of letting stale prefetch hog the pipe while mpv waits.
 /// - Non-HLS files (mp4/mkv/…): Range requests are streamed through
-///   (never fully cached), with the next 4MB blocks prefetched into
+///   (never fully cached), with the next 8MiB blocks prefetched into
 ///   the same LRU so sequential reads and small seeks hit memory.
 ///
 /// Failure policy: if preparing a session fails (playlist unreachable,
@@ -70,10 +70,30 @@ class HlsProxy {
   /// instead of buffering unbounded text.
   static const playlistCapBytes = 4 * 1024 * 1024;
 
-  /// Block size for file (mp4/mkv) range prefetch. Fixed across
-  /// tiers: block alignment keys the cache, so only the block
-  /// *count* shrinks in smooth mode.
-  static const fileBlockBytes = 4 * 1024 * 1024;
+  /// Block size for file (mp4/mkv) range prefetch (v0.28.22:
+  /// 4 -> 8 MiB — 网盘/CDN upstreams throttle per-request, so
+  /// bigger Range segments mean fewer RTT-bound restarts and a
+  /// steadier sequential read; research/misatv.md 首段 8MB).
+  /// Fixed across tiers: block alignment keys the cache, so only
+  /// the block *count* shrinks in smooth mode. The global cache
+  /// cap still bounds resident bytes.
+  static const fileBlockBytes = 8 * 1024 * 1024;
+
+  /// Demand-read window for file sessions (v0.28.22 Range 夹取）:
+  /// a miss streams at most this many bytes upstream (two
+  /// blocks) instead of mpv's open-ended `bytes=start-` to EOF
+  /// on one connection, and the blocks after the window are
+  /// prefetched in parallel meanwhile. mpv simply re-requests
+  /// the next range, which then hits the prefetched blocks.
+  static const fileDemandWindowBytes = 2 * fileBlockBytes;
+
+  /// Manual-redirect hop ceiling (v0.28.22, see [fetch]).
+  static const maxRedirectHops = 5;
+
+  /// How long a warmed origin connection counts as warm
+  /// (v0.28.22, see [warmConnection]); the pool idle timeout is
+  /// 90s, so re-warming inside a minute would be a wasted RTT.
+  static const connectionWarmTtl = Duration(seconds: 60);
 
   /// Standard-tier file blocks prefetched ahead of the read pos.
   static const filePrefetchBlocks = 4;
@@ -550,6 +570,95 @@ class HlsProxy {
     return _preparing.keys.any((k) => k.startsWith('$key|'));
   }
 
+  /// Origins already connection-warmed, with when (v0.28.22).
+  final Map<String, DateTime> _connectionWarmedAt = {};
+  final Set<String> _connectionWarming = {};
+
+  /// Pre-build a pooled connection (DNS + TCP + TLS) to [url]'s
+  /// origin before playback needs it (v0.28.22 起播预热）: one
+  /// HEAD through the shared proxy client (redirects followed
+  /// manually so the final CDN host is warmed too), response
+  /// drained so the socket returns to the pool for the first
+  /// playlist/segment/file fetch. HEAD, not a Range GET: it
+  /// cannot burn a one-time signed URL or pull media bytes,
+  /// and even a 403/405 answer proves the connection is built.
+  /// Deduped per origin within [connectionWarmTtl] and while
+  /// in flight.
+  ///
+  /// Loopback is skipped: no DNS/TLS to warm, and a 127.0.0.1
+  /// stream is a spider Go-service session that must not be
+  /// probed in parallel (v0.28.6). Returns true when a warm-up
+  /// was kicked off or the origin is already warm.
+  bool warmConnection(String url, {Map<String, String> headers = const {}}) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty ||
+        uri.host == '127.0.0.1' ||
+        uri.host == 'localhost' ||
+        uri.host == '::1') {
+      return false;
+    }
+    warmDns(uri.host);
+    final originKey =
+        '${uri.scheme}://${uri.host}:${uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80)}';
+    final now = DateTime.now();
+    final warmedAt = _connectionWarmedAt[originKey];
+    if (warmedAt != null && now.difference(warmedAt) < connectionWarmTtl) {
+      return true;
+    }
+    if (!_connectionWarming.add(originKey)) return true;
+    if (_connectionWarmedAt.length > 128) {
+      _connectionWarmedAt.removeWhere(
+        (_, at) => now.difference(at) >= connectionWarmTtl,
+      );
+    }
+    unawaited(() async {
+      HttpClientRequest? request;
+      try {
+        var current = uri;
+        var hopHeaders = headers;
+        for (var hop = 0;; hop++) {
+          request = await _http.headUrl(current).timeout(
+            const Duration(seconds: 5),
+          );
+          request.followRedirects = false;
+          hopHeaders.forEach(request.headers.set);
+          final response = await request.close().timeout(
+            const Duration(seconds: 5),
+          );
+          final target = proxyRedirectTarget(
+            statusCode: response.statusCode,
+            location: response.headers.value(HttpHeaders.locationHeader),
+            current: current,
+            hop: hop,
+          );
+          await _drainBounded(response, () => request);
+          if (target == null) break;
+          hopHeaders = redirectHeaders(
+            hopHeaders,
+            from: current,
+            to: target,
+          );
+          current = target;
+          // The redirect target origin is warm too.
+          _connectionWarmedAt[
+                  '${target.scheme}://${target.host}:${target.hasPort ? target.port : (target.scheme == 'https' ? 443 : 80)}'] =
+              DateTime.now();
+        }
+        _connectionWarmedAt[originKey] = DateTime.now();
+      } catch (_) {
+        try {
+          request?.abort();
+        } catch (_) {}
+        _connectionWarmedAt.remove(originKey);
+      } finally {
+        _connectionWarming.remove(originKey);
+      }
+    }());
+    return true;
+  }
+
   /// Fire-and-forget warm-up: create the session, fetch the playlist
   /// and prefetch the first segments so tapping play starts
   /// instantly. Safe to call repeatedly / concurrently with
@@ -581,6 +690,13 @@ class HlsProxy {
       unawaited(prepareFile(originUrl, headers: headers, prewarm: true));
       return true;
     }
+    // Not proxyable (extensionless / proxy will fall back to
+    // direct): still pre-build the connection so起播 does not
+    // pay DNS+TCP+TLS on the critical path (v0.28.22). The
+    // playlist/file paths above establish pooled connections
+    // through their own fetches, so they need no extra probe
+    // (which could also burn a one-time signed URL).
+    warmConnection(originUrl, headers: headers);
     return false;
   }
 
@@ -653,9 +769,18 @@ class HlsProxy {
     await request.response.close();
   }
 
-  /// Upstream GET with the session headers. Follows redirects (dart:io
-  /// default) and returns the final response + effective URL.
-  /// [onRequest] exposes the request so callers can abort it (seek /
+  /// Upstream GET with the session headers, following redirects
+  /// MANUALLY (v0.28.22) and returning the final response +
+  /// effective URL.
+  ///
+  /// dart:io's automatic redirect handling drops custom headers
+  /// on cross-host hops — exactly the anti-hotlink UA/Referer
+  /// (and the Range) these CDNs check, so a 302 to the real CDN
+  /// host answered 403 or a full 200 body. Each hop here
+  /// re-applies the session headers + Range verbatim (see
+  /// [redirectHeaders] for the one exception: Cookie /
+  /// Authorization do not cross hosts). [onRequest] exposes
+  /// each hop's request so callers can abort it (seek /
   /// session teardown cancelling stale downloads).
   Future<(HttpClientResponse, Uri)> fetch(
     Uri uri,
@@ -664,22 +789,140 @@ class HlsProxy {
     void Function(HttpClientRequest)? onRequest,
     bool acceptGzip = false,
   }) async {
-    final request = await _http.getUrl(uri);
-    onRequest?.call(request);
-    headers.forEach(request.headers.set);
-    // v0.20: gzip only for playlists (text). Segments/blocks are
-    // already-compressed media; advertising gzip there only risks
-    // a CDN gzipping them and burning low-end CPU on decompress.
-    if (acceptGzip) {
-      request.headers.set(HttpHeaders.acceptEncodingHeader, 'gzip');
+    var current = uri;
+    var hopHeaders = headers;
+    for (var hop = 0; ; hop++) {
+      final request = await _http.getUrl(current);
+      onRequest?.call(request);
+      request.followRedirects = false;
+      hopHeaders.forEach(request.headers.set);
+      // v0.20: gzip only for playlists (text). Segments/blocks are
+      // already-compressed media; advertising gzip there only risks
+      // a CDN gzipping them and burning low-end CPU on decompress.
+      if (acceptGzip) {
+        request.headers.set(HttpHeaders.acceptEncodingHeader, 'gzip');
+      }
+      if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
+      final response = await request.close();
+      final target = proxyRedirectTarget(
+        statusCode: response.statusCode,
+        location: response.headers.value(HttpHeaders.locationHeader),
+        current: current,
+        hop: hop,
+      );
+      if (target == null) return (response, current);
+      // Drain the (tiny) redirect body so its connection returns
+      // to the pool for the next hop; bounded + abort on excess.
+      // A drain error means the caller aborted this request
+      // (seek/teardown) or the socket died: do not resurrect
+      // the download by continuing to the next hop.
+      if (!await _drainBounded(response, () => request)) {
+        throw const HttpException('redirect drain aborted');
+      }
+      hopHeaders = redirectHeaders(hopHeaders, from: current, to: target);
+      current = target;
     }
-    if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
-    final response = await request.close();
-    return (
-      response,
-      response.redirects.isEmpty ? uri : response.redirects.last.location,
-    );
   }
+}
+
+/// Drain a response body up to [maxBytes] so its connection can
+/// be reused; past the cap (or on [timeout]) abort the request
+/// instead of buffering. Used for redirect bodies and the
+/// connection-warm probe (v0.28.22). Returns false only when
+/// the stream errored (external abort / dead socket) — cap and
+/// timeout aborts are ours and return true.
+Future<bool> _drainBounded(
+  HttpClientResponse response,
+  HttpClientRequest? Function() requestOf, {
+  int maxBytes = 64 * 1024,
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  var received = 0;
+  try {
+    await for (final chunk in response.timeout(timeout)) {
+      received += chunk.length;
+      if (received > maxBytes) {
+        try {
+          requestOf()?.abort();
+        } catch (_) {}
+        return true;
+      }
+    }
+    return true;
+  } on TimeoutException {
+    try {
+      requestOf()?.abort();
+    } catch (_) {}
+    return true;
+  } catch (_) {
+    try {
+      requestOf()?.abort();
+    } catch (_) {}
+    return false;
+  }
+}
+
+/// Next hop for a manual redirect (v0.28.22), or null when
+/// [statusCode] is not a redirect, [location] is missing /
+/// unusable, or the hop ceiling is reached (the 3xx response
+/// itself is then returned and the caller fails it as non-2xx).
+/// Relative locations resolve against [current]; only http(s)
+/// targets are followed.
+Uri? proxyRedirectTarget({
+  required int statusCode,
+  required String? location,
+  required Uri current,
+  required int hop,
+  int maxHops = HlsProxy.maxRedirectHops,
+}) {
+  if (hop >= maxHops) return null;
+  if (statusCode != HttpStatus.movedPermanently &&
+      statusCode != HttpStatus.found &&
+      statusCode != HttpStatus.seeOther &&
+      statusCode != HttpStatus.temporaryRedirect &&
+      statusCode != HttpStatus.permanentRedirect) {
+    return null;
+  }
+  if (location == null || location.trim().isEmpty) return null;
+  final target = current.resolve(location.trim());
+  if (target.scheme != 'http' && target.scheme != 'https') return null;
+  if (target.host.isEmpty) return null;
+  return target;
+}
+
+/// Headers carried across one redirect hop (v0.28.22): verbatim
+/// same-host; cross-host everything is kept — UA/Referer and
+/// custom anti-hotlink headers are the point of manual
+/// redirects — except Cookie / Authorization, which must not
+/// leak to a different host chosen by the origin.
+Map<String, String> redirectHeaders(
+  Map<String, String> headers, {
+  required Uri from,
+  required Uri to,
+}) {
+  if (from.host.toLowerCase() == to.host.toLowerCase()) return headers;
+  return {
+    for (final e in headers.entries)
+      if (e.key.toLowerCase() != 'cookie' &&
+          e.key.toLowerCase() != 'authorization')
+        e.key: e.value,
+  };
+}
+
+/// Clamp a file demand read to the sequential window
+/// (v0.28.22 Range 夹取， see [HlsProxy.fileDemandWindowBytes]):
+/// returns the inclusive upstream end for a read starting at
+/// [start] whose caller asked through [end] of a [total]-byte
+/// file. Short reads (probes, tail, small seeks) pass through.
+int clampFileDemandEnd({
+  required int start,
+  required int end,
+  required int total,
+  int windowBytes = HlsProxy.fileDemandWindowBytes,
+}) {
+  final capped = start + windowBytes - 1;
+  final wanted = end < total - 1 ? end : total - 1;
+  return wanted < capped ? wanted : capped;
 }
 
 class ProxyPlayback {
@@ -1501,6 +1744,15 @@ class _Session {
       if (total == null || total <= 0) return false;
       _fileTotal = total;
       _fileContentType = type.isEmpty ? null : type;
+      // 起播预热 (v0.28.22): a prewarmed session pulls the head
+      // blocks now so tapping play hits memory; a real session
+      // prefetches the blocks AFTER the demand window (mpv's
+      // first read streams blocks 0-1 itself, tee-cached, so
+      // prefetching those too would duplicate the same bytes on
+      // competing connections). Either way several pooled
+      // connections are built before/at first frame. A resume
+      // seek re-windows via onSeek and cancels the stale queue.
+      _scheduleFileBlocks(warmedOnly ? 0 : HlsProxy.fileDemandWindowBytes);
       return true;
     } catch (_) {
       return false;
@@ -2263,15 +2515,33 @@ class _Session {
     }
 
     // Miss: stream the requested range through, teeing whole aligned
-    // blocks into the cache for the next read/seek.
+    // blocks into the cache for the next read/seek. The upstream
+    // range is clamped to the demand window (v0.28.22 Range
+    // 夹取）: mpv's open-ended read no longer pins one connection
+    // to EOF while the prefetched blocks sit idle — the blocks
+    // after the window download in parallel and mpv's next
+    // range request hits them.
     _misses++;
+    final upstreamEnd = clampFileDemandEnd(
+      start: start,
+      end: end,
+      total: total,
+    );
+    final clamped = upstreamEnd < end;
+    if (clamped) {
+      final nextBlock =
+          upstreamEnd -
+          (upstreamEnd % HlsProxy.fileBlockBytes) +
+          HlsProxy.fileBlockBytes;
+      _scheduleFileBlocks(nextBlock);
+    }
     HttpClientRequest? upstreamRequest;
     try {
       final (response, _) = await proxy
           .fetch(
             origin,
             headers,
-            range: 'bytes=$start-$end',
+            range: 'bytes=$start-$upstreamEnd',
             onRequest: (r) => upstreamRequest = r,
           )
           .timeout(const Duration(seconds: 15));
@@ -2296,7 +2566,14 @@ class _Session {
         await request.response.close();
         return;
       }
+      // Bytes we will actually serve: the clamped window, even
+      // when the origin ignored Range (200 from 0) or overruns
+      // the range it was asked for.
+      final windowLength = upstreamEnd - start + 1;
       final length = response.contentLength;
+      final servedLength = length > 0 && length < windowLength
+          ? length
+          : windowLength;
       request.response
         ..statusCode = HttpStatus.partialContent
         ..headers.contentType = _fileContentType == null
@@ -2305,9 +2582,9 @@ class _Session {
         ..headers.set(HttpHeaders.acceptRangesHeader, 'bytes')
         ..headers.set(
           HttpHeaders.contentRangeHeader,
-          'bytes $start-${length > 0 ? start + length - 1 : end}/$total',
-        );
-      if (length > 0) request.response.contentLength = length;
+          'bytes $start-${start + servedLength - 1}/$total',
+        )
+        ..contentLength = servedLength;
 
       final sw = Stopwatch()..start();
       var received = 0;
@@ -2317,7 +2594,21 @@ class _Session {
       var sinceFlush = 0;
       // Stall guard: a wedged upstream must fail the range read
       // (mpv retries) instead of hanging playback forever.
-      await for (final chunk in response.timeout(const Duration(seconds: 10))) {
+      await for (final rawChunk in response.timeout(
+        const Duration(seconds: 10),
+      )) {
+        // Never serve past the clamped window (origin ignoring
+        // Range / overrunning it): slice the final chunk and
+        // stop pulling upstream.
+        final room = servedLength - received;
+        if (room <= 0) break;
+        final chunk = rawChunk.length <= room
+            ? rawChunk
+            : Uint8List.sublistView(
+                rawChunk is Uint8List ? rawChunk : Uint8List.fromList(rawChunk),
+                0,
+                room,
+              );
         request.response.add(chunk);
         received += chunk.length;
         sinceFlush += chunk.length;
@@ -2354,6 +2645,14 @@ class _Session {
           }
         }
         offset += chunk.length;
+        if (received >= servedLength) break;
+      }
+      if (received >= servedLength && clamped) {
+        // Window served; stop the upstream pull (a 200-ignoring-
+        // Range origin would otherwise keep sending to EOF).
+        try {
+          upstreamRequest?.abort();
+        } catch (_) {}
       }
       // Tail block at EOF is cacheable even when short.
       if (tee != null && offset >= total && !closed) {

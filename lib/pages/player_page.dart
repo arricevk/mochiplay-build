@@ -488,6 +488,79 @@ bool shouldCountStall({
   return true;
 }
 
+/// What a stall episode should trigger (v0.28.22 卡顿自动换线）.
+enum StallAction {
+  /// Ride it out (or only hint, when there is no backup line).
+  none,
+
+  /// Switch to the next untried backup line, position kept.
+  switchLine,
+
+  /// No backup line: enter the recovery ladder (same-line
+  /// reconnect / cross-site) instead of buffering forever.
+  recover,
+}
+
+/// Continuous buffering with no position advance that判死 the
+/// current line (v0.28.22 顺读判死/缓冲超时）: VOD 12s, live 10s
+/// (a live channel buffering that long has lost the edge).
+Duration stallBufferTimeout({required bool isLive}) =>
+    Duration(seconds: isLive ? 10 : 12);
+
+/// Stall-burst threshold: this many buffering transitions
+/// inside [stallBurstWindow] also判死 the line even if each
+/// individual stall recovered (the old behaviour only showed a
+/// 换线路 hint and waited for the user).
+const stallBurstCount = 3;
+const stallBurstWindow = Duration(seconds: 60);
+
+/// Minimum spacing between automatic stall switches, so a
+/// network-wide blip cannot burn every line in seconds. Line
+/// claim-once in the recovery session is the hard bound; this
+/// is the pacing bound.
+const stallSwitchCooldown = Duration(seconds: 45);
+
+/// Decide a stall episode's action (v0.28.22). Pure for tests.
+///
+/// - Opening / not started / user-paused / seek grace: never.
+/// - Position advanced materially during the buffering episode:
+///   the stream is顺读 (slow but alive), never判死.
+/// - Continuous buffering past [stallBufferTimeout] OR a burst
+///   of [stallBurstCount] stalls in the window: switch line when
+///   a backup exists; with no backup, only the continuous case
+///   enters recovery (a burst that keeps recovering is a hint,
+///   not a failure — reconnecting would restart a working line).
+/// - Cooldown since the last automatic switch suppresses both.
+StallAction stallAction({
+  required bool opening,
+  required bool startedPlaying,
+  required bool userPaused,
+  required bool isLive,
+  required Duration continuousBuffering,
+  required Duration positionAdvance,
+  required int stallsInWindow,
+  required bool hasBackupLine,
+  required Duration? sinceLastAutoSwitch,
+  required Duration? sinceSeek,
+}) {
+  if (opening || !startedPlaying || userPaused) return StallAction.none;
+  if (sinceSeek != null && sinceSeek < const Duration(seconds: 3)) {
+    return StallAction.none;
+  }
+  if (positionAdvance > const Duration(seconds: 2)) {
+    return StallAction.none;
+  }
+  if (sinceLastAutoSwitch != null &&
+      sinceLastAutoSwitch < stallSwitchCooldown) {
+    return StallAction.none;
+  }
+  final timedOut = continuousBuffering >= stallBufferTimeout(isLive: isLive);
+  final burst = stallsInWindow >= stallBurstCount;
+  if (!timedOut && !burst) return StallAction.none;
+  if (hasBackupLine) return StallAction.switchLine;
+  return timedOut ? StallAction.recover : StallAction.none;
+}
+
 /// Local spider proxy stream (v0.28.6, 咕噜 Go-service shape):
 /// playerContent returns a 127.0.0.1/localhost URL served by a
 /// Go binary the spider started. Such streams must go straight
@@ -2141,6 +2214,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Timer? _hideTimer;
   final List<DateTime> _bufferStalls = [];
   bool _stallHintShown = false;
+
+  /// Stall判死 tracking (v0.28.22): when the current buffering
+  /// episode began + the position then (advance resets it —
+  /// 顺读 alive), the timeout timer armed for it, and when the
+  /// last automatic stall switch fired (cooldown).
+  DateTime? _bufferingSince;
+  Duration _bufferingStartPosition = Duration.zero;
+  Timer? _stallTimer;
+  DateTime? _lastAutoStallSwitchAt;
   bool _locked = false;
   bool _nightMode = false;
 
@@ -2357,6 +2439,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           // transition counting that would cap the count at 1 and
           // the hint could never fire; _noteStall prunes by age.
           final now = DateTime.now();
+          // Stall判死 episode tracking (v0.28.22): a buffering
+          // episode after first frame arms the timeout; recovery
+          // (buffering=false) disarms it. Opening-phase buffering
+          // is the start watchdog's job, not this one.
+          if (v && !was && _startedPlaying && !_opening) {
+            _armStallTimer();
+          } else if (!v && was) {
+            _disarmStallTimer();
+          }
           if (_errorText == null &&
               shouldCountStall(
                 wasBuffering: was,
@@ -2385,6 +2476,13 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           // past the open baseline is what proves a frame landed.
           if (v > _lastPositionValue + const Duration(milliseconds: 200)) {
             _lastPositionAdvanceAt = DateTime.now();
+          }
+          // 顺读判死 guard (v0.28.22): position advancing during
+          // a buffering episode means the line is slow but alive
+          // — restart the episode clock from here.
+          if (_bufferingSince != null &&
+              v > _bufferingStartPosition + const Duration(seconds: 2)) {
+            _armStallTimer();
           }
           _lastPositionValue = v;
           if (!_startedPlaying &&
@@ -2581,6 +2679,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _startedPlaying = true;
     _firstFrameAt = DateTime.now();
     _watchdog?.cancel();
+    if (_buffering) _armStallTimer();
     _appState.recordEntryPlaybackResult(entry.id, ok: true);
     // First frame is proof the site plays; write it back so
     // screening verdicts agree with reality (v0.28.3).
@@ -2899,7 +2998,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// and the per-show intro mark are preserved by reopening
   /// with resume. Live keeps its alternate handling only.
   /// Returns true when a rotation was started.
-  bool _rotateToNextLine() {
+  bool _rotateToNextLine({bool stallSwitch = false}) {
     if (entry.isLive || !mounted || _disposed) return false;
     final lines = groupEpisodeLines(entry.playableEpisodes);
     if (lines.length <= 1) return false;
@@ -2920,10 +3019,16 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _recovery.markLineTried(entry.id, target.lineIndex);
     if (!_recoveryNotes.contains('线路轮换')) _recoveryNotes.add('线路轮换');
     final fromName = lines[currentTab].name;
-    _noteRecoveryReason('线路轮换', '线路「$fromName」播放失败');
+    _noteRecoveryReason(
+      stallSwitch ? '卡顿自动换线' : '线路轮换',
+      stallSwitch ? '线路「$fromName」卡顿判死' : '线路「$fromName」播放失败',
+    );
     _showHint(
-      '线路「$fromName」播放失败，切换到「${target.lineName}」'
-      '（${target.lineIndex + 1}/${lines.length}）',
+      stallSwitch
+          ? '当前线路卡顿，自动切换到「${target.lineName}」'
+                '（${target.lineIndex + 1}/${lines.length}）'
+          : '线路「$fromName」播放失败，切换到「${target.lineName}」'
+                '（${target.lineIndex + 1}/${lines.length}）',
       duration: const Duration(seconds: 3),
     );
     final alternate = target.line.alternateIndex;
@@ -3123,6 +3228,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void _giveUpPlayback(String e) {
     _recovery.markExhausted();
     _watchdog?.cancel();
+    _disarmStallTimer();
     _clearPendingSkip();
     _cancelQueuedSkipSeek();
     PlaybackFallbackStats.recordFailure(FallbackStage.direct);
@@ -3418,16 +3524,115 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     );
   }
 
-  /// Repeated buffering => suggest switching lines (auto-degrade hint).
+  /// Whether an untried backup line exists for a stall switch:
+  /// VOD line tabs (claim-once aware) or a live alternate.
+  bool get _hasBackupLine {
+    if (entry.isLive) return _lineIndex + 1 < _lines.length;
+    final lines = groupEpisodeLines(entry.playableEpisodes);
+    if (lines.length <= 1) return false;
+    return nextUntriedLine(
+          lines: lines,
+          currentEpisodeIndex: _episodeIndex,
+          currentAlternateIndex: _lineIndex,
+          triedLineIndexes: _recovery.triedLineIndexesFor(entry.id),
+          currentUrl: episode.url,
+        ) !=
+        null;
+  }
+
+  /// Arm/restart the continuous-buffering判死 timer for the
+  /// current episode (v0.28.22).
+  void _armStallTimer() {
+    _bufferingSince = DateTime.now();
+    _bufferingStartPosition = _position;
+    _stallTimer?.cancel();
+    final seq = _openSeq;
+    _stallTimer = Timer(stallBufferTimeout(isLive: entry.isLive), () {
+      if (!mounted || _disposed || seq != _openSeq) return;
+      _maybeAutoStallSwitch(continuous: true);
+    });
+  }
+
+  void _disarmStallTimer() {
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _bufferingSince = null;
+  }
+
+  /// Evaluate [stallAction] for the current episode and act
+  /// (v0.28.22): switch to the backup line keeping position,
+  /// or — no backup + continuous timeout — enter the recovery
+  /// ladder. Returns true when it acted (hint suppressed).
+  bool _maybeAutoStallSwitch({required bool continuous}) {
+    if (!mounted || _disposed || !_isActivePlayer) return false;
+    if (_recovering || _errorText != null || _recovery.exhausted) {
+      return false;
+    }
+    final now = DateTime.now();
+    final action = stallAction(
+      opening: _opening,
+      startedPlaying: _startedPlaying,
+      userPaused: !_playing,
+      isLive: entry.isLive,
+      continuousBuffering: continuous && _bufferingSince != null
+          ? now.difference(_bufferingSince!)
+          : Duration.zero,
+      positionAdvance: _position - _bufferingStartPosition,
+      stallsInWindow: _bufferStalls.length,
+      hasBackupLine: _hasBackupLine,
+      sinceLastAutoSwitch: _lastAutoStallSwitchAt == null
+          ? null
+          : now.difference(_lastAutoStallSwitchAt!),
+      sinceSeek: _lastSeekAt == null ? null : now.difference(_lastSeekAt!),
+    );
+    switch (action) {
+      case StallAction.none:
+        return false;
+      case StallAction.switchLine:
+        _lastAutoStallSwitchAt = now;
+        _bufferStalls.clear();
+        _disarmStallTimer();
+        if (_rotateToNextLine(stallSwitch: true)) return true;
+        // Live alternate (VOD rotation above is a no-op live).
+        if (entry.isLive && _lineIndex + 1 < _lines.length) {
+          _noteRecoveryReason('卡顿自动换线', '直播线路卡顿判死');
+          final failed = _lineIndex + 1;
+          setState(() => _lineIndex++);
+          if (!_recoveryNotes.contains('备用线路')) {
+            _recoveryNotes.add('备用线路');
+          }
+          _showHint(
+            '当前线路卡顿，自动切换备用线路 ${_lineIndex + 1}/${_lines.length}'
+            '（原线路 $failed）',
+            duration: const Duration(seconds: 3),
+          );
+          _openCurrent(resume: true, keepLine: true);
+          return true;
+        }
+        return false;
+      case StallAction.recover:
+        _lastAutoStallSwitchAt = now;
+        _bufferStalls.clear();
+        _disarmStallTimer();
+        _handlePlaybackError(
+          'buffering timeout （缓冲超时 '
+          '${stallBufferTimeout(isLive: entry.isLive).inSeconds} 秒无进展）',
+        );
+        return true;
+    }
+  }
+
+  /// Repeated buffering: auto-switch lines when a backup exists
+  /// (v0.28.22, was hint-only); the hint remains for the
+  /// no-backup / cooldown case.
   void _noteStall() {
     final now = DateTime.now();
-    _bufferStalls.removeWhere(
-      (t) => now.difference(t) > const Duration(seconds: 60),
-    );
+    _bufferStalls.removeWhere((t) => now.difference(t) > stallBurstWindow);
     // Window drained: a future stall burst may hint again.
-    if (_bufferStalls.length < 3) _stallHintShown = false;
+    if (_bufferStalls.length < stallBurstCount) _stallHintShown = false;
     _bufferStalls.add(now);
-    if (_bufferStalls.length >= 3 &&
+    if (_maybeAutoStallSwitch(continuous: false)) return;
+    if (_bufferStalls.length >= stallBurstCount &&
         !_stallHintShown &&
         mounted &&
         !_disposed &&
@@ -3556,6 +3761,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     bool forceProxyRefresh = false,
   }) async {
     final seq = ++_openSeq;
+    _disarmStallTimer();
     _awaitingFirstFrame = false;
     _handledErrorFingerprints.clear();
     // A pending 片头/片尾 point belongs to the stream it was
@@ -3813,6 +4019,16 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // open — refresh/reconnect/line switch — via the proxy).
       unawaited(_probeExtensionlessLive(effectiveUrl, headers));
     }
+    // 起播预热 (v0.28.22): backup-line hosts get DNS warmed now
+    // so a stall/error switch does not pay lookup then. The
+    // current line's connection is built by the parallel proxy
+    // prepare below (or, direct, by the probe — a second warm
+    // request against a possibly one-time signed URL is not
+    // worth it). Local Go-service streams are never probed
+    // (v0.28.6).
+    if (!localProxyStream) {
+      HlsProxy.instance.warmDnsForUrls(_lines);
+    }
     if (!useProxy && !localProxyStream && effectiveUrl.startsWith('http')) {
       // ignore: unawaited_futures
       _probeUrl(effectiveUrl, headers).then((info) {
@@ -3839,15 +4055,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       network: _networkKind,
       episodeOverride: _qualityOverride,
     );
-    await _applyMpvSettings(
-      softwareDecode: softwareDecode,
-      viaProxy: useProxy || localProxyStream,
-    );
-    if (_disposed || seq != _openSeq || !_isActivePlayer) return;
-    var playable = await _resolvePlayableUrl(effectiveUrl);
-    // Local HLS proxy: concurrent segment prefetch over keep-alive
-    // connections; mpv then reads from localhost. Any failure falls
-    // back to the direct origin URL transparently.
+    // Local HLS proxy prepare starts NOW, in parallel with the
+    // mpv-settings round trips below (v0.28.22 起播预热）: playlist
+    // fetch + segment/block prefetch + connection build overlap
+    // instead of serialising after them. Concurrent segment
+    // prefetch over keep-alive connections; mpv then reads from
+    // localhost. Any failure falls back to the direct origin.
     final previousProxy = _proxyPlayback;
     _proxyPlayback = null;
     if (forceProxyRefresh && previousProxy != null) {
@@ -3856,15 +4069,34 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // releasing first forces a fresh playlist/session.
       HlsProxy.instance.release(previousProxy.sessionId);
     }
-    if (useProxy) {
-      _proxyPlayback = proxyAsHls
-          ? await HlsProxy.instance.prepare(
-              effectiveUrl,
-              headers: headers,
-              isLive: entry.isLive,
-              maxHeight: _effectiveQuality.maxHeight,
-            )
-          : await HlsProxy.instance.prepareFile(effectiveUrl, headers: headers);
+    final Future<ProxyPlayback?>? proxyFuture = !useProxy
+        ? null
+        : proxyAsHls
+        ? HlsProxy.instance.prepare(
+            effectiveUrl,
+            headers: headers,
+            isLive: entry.isLive,
+            maxHeight: _effectiveQuality.maxHeight,
+          )
+        : HlsProxy.instance.prepareFile(effectiveUrl, headers: headers);
+    await _applyMpvSettings(
+      softwareDecode: softwareDecode,
+      viaProxy: useProxy || localProxyStream,
+    );
+    if (_disposed || seq != _openSeq || !_isActivePlayer) {
+      // Superseded while settings applied: release the session
+      // the parallel prepare built instead of leaking it.
+      unawaited(
+        proxyFuture?.then(
+          (p) => HlsProxy.instance.release(p?.sessionId),
+          onError: (_) {},
+        ),
+      );
+      return;
+    }
+    var playable = await _resolvePlayableUrl(effectiveUrl);
+    if (proxyFuture != null) {
+      _proxyPlayback = await proxyFuture;
       if (_disposed || seq != _openSeq || !_isActivePlayer) {
         HlsProxy.instance.release(_proxyPlayback?.sessionId);
         _proxyPlayback = null;
@@ -5204,6 +5436,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _hideTimer?.cancel();
     _hintTimer?.cancel();
     _watchdog?.cancel();
+    _stallTimer?.cancel();
     _pendingSkipTimer?.cancel();
     _cancelQueuedSkipSeek();
     HlsProxy.instance.release(_proxyPlayback?.sessionId);

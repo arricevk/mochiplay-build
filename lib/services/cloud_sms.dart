@@ -93,10 +93,8 @@ extension CloudLoginInfo on CloudKind {
           '在官方页面用扫码/短信/密码登录，成功后自动返回。'
           '登录后可浏览收藏夹与历史记录、搜索视频并播放。',
     CloudKind.guangya =>
-      '光鸭云盘为实验性支持：短信登录需官方批准的 client_id 与设备签名，'
-          '无法在本应用内直连。点下方按钮打开光鸭官网登录页，'
-          '在官方页面用手机号 + 短信验证码登录，看到文件列表后点右上角「完成」；'
-          '若没能自动取得 token，可改用下方高级选项粘贴 token JSON。',
+      '光鸭官网首页是下载 App 页、没有网页短信登录。点下方按钮走官方设备码授权：'
+          '打开授权页完成登录确认后自动返回。',
     CloudKind.yihaopan ||
     CloudKind.panlian ||
     CloudKind.guazai ||
@@ -143,17 +141,29 @@ extension CloudLoginInfo on CloudKind {
       'https://webapi.115.com/',
       'https://passport.115.com/',
     ],
-    CloudKind.tianyi => const ['https://cloud.189.cn/', 'https://189.cn/'],
+    CloudKind.tianyi => const [
+      'https://189.cn/',
+      'https://cloud.189.cn/',
+      'https://m.cloud.189.cn/',
+      'https://open.e.189.cn/',
+    ],
     CloudKind.baidu => const [
       'https://pan.baidu.com/',
       'https://passport.baidu.com/',
       'https://baidu.com/',
     ],
     CloudKind.pan123 => const ['https://www.123pan.com/'],
+    // Parent domains first, specific hosts last: harvest merges
+    // last-wins, so the freshest host-only value must come last.
     CloudKind.mobile139 => const [
-      'https://yun.139.com/',
       'https://139.com/',
       'https://10086.cn/',
+      'https://mail.10086.cn/',
+      'https://caiyun.139.com/',
+      'https://personal-kd-njs.yun.139.com/',
+      'https://user-njs.yun.139.com/',
+      'https://yun.139.com/',
+      'https://yun.139.com/w/',
     ],
     CloudKind.xunlei => const [
       'https://pan.xunlei.com/',
@@ -198,7 +208,33 @@ extension CloudLoginInfo on CloudKind {
     CloudKind.pan115 => const ['UID', 'SEID'],
     CloudKind.baidu => const ['BDUSS'],
     CloudKind.bilibili => const ['SESSDATA'],
+    // 139: the authorization cookie is the credential itself
+    // (Basic pc:…). Without it the harvested cookie string is
+    // useless to the driver and to spider pan139 lines, so it is
+    // both the auto-return marker and a hard requirement in
+    // accountFromWebResult. Previously this was empty: no
+    // auto-return, and any pre-login cookie was accepted, then
+    // verification failed and nothing was saved.
+    CloudKind.mobile139 => const ['authorization'],
     _ => const [],
+  };
+
+  /// Markers the native WebView waits for before auto-returning.
+  /// Stricter than [successCookieMarkers] where a paired cookie is
+  /// set a beat later （夸克 __puus, 百度 STOKEN, 115 CID): returning
+  /// on the first segment alone harvested a half credential that
+  /// spiders then rejected as 未配置. Manual 「完成」 still returns
+  /// whatever exists and Dart only requires the minimum markers,
+  /// so a drive that never sets the paired segment is not blocked.
+  List<String> get autoReturnCookieMarkers => switch (this) {
+    CloudKind.quark => const ['__pus', '__puus'],
+    CloudKind.baidu => const ['BDUSS', 'STOKEN'],
+    CloudKind.pan115 => const ['UID', 'SEID', 'CID'],
+    // Tianyi: auto-return once the SSO cookie lands; manual 完成
+    // not hard-blocked (successCookieMarkers stays empty) in case
+    // the segment name drifts — driver login() verifies.
+    CloudKind.tianyi => const ['COOKIE_LOGIN_USER'],
+    _ => successCookieMarkers,
   };
 
   /// JS evaluated in the official page to extract a token that is not
@@ -236,6 +272,28 @@ extension CloudLoginInfo on CloudKind {
           "device_id:dev,client_id:cid,"
           "user_id:cred.user_id||cred.userid||''});"
           "}catch(e){return '';}})()",
+    CloudKind.mobile139 =>
+      // v0.28.22 full scan: document.cookie every segment + all
+      // storage keys/values, matching plain pc:/mobile:, Basic+plain
+      // and Basic+base64(cGM6...) shapes. Previously only storage
+      // keys named *authorization* were scanned and only plain pc:
+      // accepted, so a real login was judged missing authorization.
+      "(function(){try{function pick(t){if(!t)return '';"
+          "var m=/(?:Basic\\s+|Basic%20)?((?:pc|mobile):[^\\\"'\\s;]+)/.exec(t);"
+          "if(m)return 'Basic '+m[1];"
+          "var b=/(?:Basic\\s+|Basic%20)?(cGM6[A-Za-z0-9+/=_-]+|bW9iaWxl[A-Za-z0-9+/=_-]+)/.exec(t);"
+          "if(b){try{var d=atob(b[1].replace(/-/g,'+').replace(/_/g,'/'));"
+          "if(d.indexOf('pc:')===0||d.indexOf('mobile:')===0)return 'Basic '+d;}catch(e){}}"
+          "return '';}"
+          "var r=pick(document.cookie||'');if(r)return r;"
+          "try{r=pick(decodeURIComponent(document.cookie||''));if(r)return r;}catch(e){}"
+          "var stores=[localStorage,sessionStorage];"
+          "for(var s=0;s<stores.length;s++){var st=stores[s];"
+          "for(var i=0;i<st.length;i++){var k=st.key(i)||'';"
+          "var v=st.getItem(k)||'';if(v.length>65536)continue;"
+          "r=pick(k)||pick(v);if(r)return r;"
+          "try{r=pick(decodeURIComponent(v));if(r)return r;}catch(e){}}}"
+          "return '';}catch(e){return '';}})()",
     CloudKind.guangya =>
       // Guangya web storage shape is not publicly documented;
       // scan local+session storage (JSON values recursively) for
@@ -279,7 +337,7 @@ Future<CloudWebLoginResult?> openOfficialLoginPage(CloudKind kind) async {
       'url': kind.officialLoginUrl,
       'title': '${kind.label}登录',
       'cookieUrls': kind.cookieUrls,
-      'markers': kind.successCookieMarkers,
+      'markers': kind.autoReturnCookieMarkers,
       'jsExtract': kind.jsExtract,
     });
     if (r == null) return null;
@@ -353,6 +411,32 @@ CloudAccount accountFromWebResult(CloudKind kind, CloudWebLoginResult r) {
         );
       }
       return CloudAccount(kind: kind, credential: cookie);
+    case CloudKind.mobile139:
+      // Merge the JS-read authorization into the harvested cookie
+      // string (it may be path-scoped away from CookieManager),
+      // then require it: a 139 cookie without authorization is a
+      // pre-login/mail-SSO cookie that neither the driver nor
+      // spider pan139 can use, and saving it is what left the
+      // account looking logged-in in the page but 未登录 after.
+      final jsToken = mobile139Authorization(r.jsValue);
+      final merged = normalizeMobile139Credential(
+        jsToken.isEmpty || mobile139Authorization(r.cookie).isNotEmpty
+            ? r.cookie
+            : '${r.cookie}; authorization=Basic%20$jsToken',
+      );
+      if (merged.isEmpty) {
+        final names = r.cookie
+            .split(';')
+            .map((e) => e.split('=').first.trim())
+            .where((e) => e.isNotEmpty)
+            .join(',');
+        throw Exception(
+          '还没检测到登录成功（缺少 authorization），'
+          '请在官方页面完成短信登录，看到文件列表后再点「完成」。'
+          '诊断：已抓到 Cookie 段名 [$names]（只显示段名）',
+        );
+      }
+      return CloudAccount(kind: kind, credential: merged);
     case CloudKind.pan123:
       final token = r.jsValue.trim();
       if (token.isEmpty) {
@@ -562,5 +646,69 @@ class AliyunSmsLogin {
       }
     }
     return null;
+  }
+}
+
+/// Guangya device-code OAuth (v0.28.22): guangyapan.com root is a
+/// download-App marketing page with no web SMS login; the official
+/// route is device-code authorization (same flow MisaTV uses).
+class GuangyaDeviceLogin {
+  GuangyaDeviceLogin([http.Client? client]) : _client = client ?? http.Client();
+  final http.Client _client;
+  static const clientId = 'aMe-8VSlkrbQXpUR';
+  static const _headers = {
+    'Content-Type': 'application/json',
+    'Referer': 'https://www.guangyapan.com/',
+    'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+  };
+
+  Future<({String deviceCode, String userCode, String authUrl})>
+  requestCode() async {
+    final r = await _client
+        .post(
+          Uri.https('account.guangyapan.com', '/v1/auth/device/code'),
+          headers: _headers,
+          body: jsonEncode({'scope': 'user', 'client_id': clientId}),
+        )
+        .timeout(const Duration(seconds: 20));
+    final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+    if (j is! Map || (j['device_code'] ?? '').toString().isEmpty) {
+      throw Exception('光鸭授权码获取失败（HTTP ${r.statusCode}），请稍后重试');
+    }
+    final authUrl =
+        (j['verification_uri_complete'] ?? j['verification_uri'] ?? '')
+            .toString();
+    return (
+      deviceCode: j['device_code'].toString(),
+      userCode: (j['user_code'] ?? '').toString(),
+      authUrl: authUrl,
+    );
+  }
+
+  /// Polls token endpoint; returns credential JSON or '' if pending.
+  Future<String> pollToken(String deviceCode) async {
+    final r = await _client
+        .post(
+          Uri.https('account.guangyapan.com', '/v1/auth/token'),
+          headers: _headers,
+          body: jsonEncode({
+            'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
+            'device_code': deviceCode,
+            'client_id': clientId,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+    if (r.statusCode < 200 || r.statusCode >= 300) return '';
+    final j = jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true));
+    if (j is Map && (j['access_token'] ?? '').toString().isNotEmpty) {
+      return jsonEncode({
+        'access_token': j['access_token'].toString(),
+        'refresh_token': (j['refresh_token'] ?? '').toString(),
+        'client_id': clientId,
+      });
+    }
+    return '';
   }
 }

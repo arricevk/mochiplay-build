@@ -106,8 +106,10 @@ extension CloudKindInfo on CloudKind {
           '原画直链受百度限速策略影响。',
     CloudKind.pan123 => '输入 123 云盘账号与密码，应用直接调用其登录接口换取 token（只存本机）。',
     CloudKind.mobile139 =>
-      '实验性：在电脑浏览器登录 yun.139.com 后复制完整 Cookie 粘贴。'
-          '移动云盘接口变动频繁，可能失效。',
+      '推荐用上方官方登录页。手动粘贴时贴登录 yun.139.com 后的完整 '
+          'Cookie（必须含 authorization=Basic… 一段），或只贴 '
+          'authorization 的值（Basic 后面的 pc:… 部分也可以）。'
+          '只有 Os_SSo_Sid/RMKEY 等邮箱 Cookie 无法调用云盘接口。',
     CloudKind.xunlei =>
       '推荐用上方官方登录页。在电脑浏览器登录 pan.xunlei.com 后，'
           '按 F12 → 网络，复制任意 api-pan 请求的完整 Cookie 与 '
@@ -268,6 +270,60 @@ const _ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
+/// Quark desktop-client identity (MisaTV quark_native.dart).
+const quarkUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
+    'Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
+
+/// UC PC identity (MisaTV uc_native.dart).
+const ucUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/126.0.6478.61 Safari/537.36';
+
+/// Drop cookie segments whose name contains '\$' (historical
+/// merge bug left keys like '\$1__puus' that block rotation).
+String sanitizeCookieSegments(String cookie) => cookie
+    .split(';')
+    .map((seg) => seg.trim())
+    .where((seg) {
+      final eq = seg.indexOf('=');
+      return eq > 0 && !seg.substring(0, eq).contains(r'$');
+    })
+    .join('; ');
+
+/// Merge a Set-Cookie response header into a cookie string:
+/// same-name segments are replaced, new ones appended.
+String mergeSetCookieHeader(String base, String setCookieHeader) {
+  var out = sanitizeCookieSegments(base);
+  // Split combined header on commas that start a new cookie.
+  final lines = setCookieHeader.split(RegExp(r',(?=[^;,]+=)'));
+  for (final line in lines) {
+    final pair = line.split(';').first.trim();
+    final eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    final key = pair.substring(0, eq).trim();
+    final value = pair.substring(eq + 1).trim();
+    if (key.isEmpty || key.contains(r'$')) continue;
+    final parts = out
+        .split(';')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    var replaced = false;
+    for (var i = 0; i < parts.length; i++) {
+      final e = parts[i].indexOf('=');
+      if (e > 0 && parts[i].substring(0, e).trim() == key) {
+        parts[i] = '$key=$value';
+        replaced = true;
+      }
+    }
+    if (!replaced) parts.add('$key=$value');
+    out = parts.join('; ');
+  }
+  return out;
+}
+
 /// One driver instance per account. [login] verifies the credential
 /// and returns an updated account (fresh tokens cached in extra).
 abstract class CloudDriver {
@@ -293,13 +349,19 @@ abstract class CloudDriver {
 
   String get rootId => 'root';
 
+  /// Per-driver request identity. MisaTV drive/*_native.dart:
+  /// quark must present the desktop-client UA or /file/download
+  /// answers 23018 and /member 401 with the same cookie.
+  String get userAgent => _ua;
+  Map<String, String> get extraHeaders => const {};
+
   Future<http.Response> req(
     String method,
     Uri uri, {
     Map<String, String>? headers,
     Object? body,
   }) async {
-    final h = {'User-Agent': _ua, ...?headers};
+    final h = {'User-Agent': userAgent, ...extraHeaders, ...?headers};
     final r = switch (method) {
       'POST' =>
         await _client
@@ -308,6 +370,16 @@ abstract class CloudDriver {
       _ =>
         await _client.get(uri, headers: h).timeout(const Duration(seconds: 20)),
     };
+    // Absorb rotated session cookies (__puus etc.): MisaTV
+    // quark_session_io mergeSetCookies — without this the host
+    // keeps replaying the stale login-time segment.
+    final setCookie = r.headers['set-cookie'] ?? '';
+    if (setCookie.isNotEmpty && account.credential.contains('=')) {
+      final merged = mergeSetCookieHeader(account.credential, setCookie);
+      if (merged != account.credential) {
+        account = account.copyWith(credential: merged);
+      }
+    }
     return r;
   }
 
@@ -583,21 +655,40 @@ class QuarkDriver extends CloudDriver {
   static const _q = 'pr=ucpro&fr=pc';
 
   @override
+  String get userAgent => quarkUa;
+
+  @override
+  Map<String, String> get extraHeaders => const {
+    'Referer': 'https://pan.quark.cn/',
+    'Origin': 'https://pan.quark.cn',
+    'Accept': 'application/json, text/plain, */*',
+  };
+
+  @override
   String get rootId => '0';
 
   @override
   Future<CloudAccount> login() async {
+    // /member is the authoritative login probe (MisaTV
+    // quark_session_io.refreshQuarkSession): code 0 = logged in,
+    // 31001/401 = guest. It also rotates __puus via Set-Cookie,
+    // absorbed by req().
     final r = await req(
       'GET',
-      Uri.parse('$_base/config?$_q'),
+      Uri.parse(
+        '$_base/member?$_q&uc_param_str=&fetch_subscribe=true'
+        '&_ch=home&fetch_identity=true',
+      ),
       headers: cookieHeaders,
     );
     final j = jsonOf(r, '夸克网盘登录');
-    if (j['status'] != 200 && j['code'] != 0) {
-      throw Exception('夸克网盘登录失败：Cookie 无效或已过期');
+    if (j['code'] != 0) {
+      throw Exception('夸克网盘登录失败：Cookie 无效或已过期（code ${j['code']}）');
     }
     final data = j['data'];
-    final nick = data is Map ? data['nickname']?.toString() ?? '' : '';
+    final nick = data is Map
+        ? (data['nickname'] ?? data['nick_name'])?.toString() ?? ''
+        : '';
     account = account.copyWith(displayName: nick);
     return account;
   }
@@ -660,7 +751,11 @@ class QuarkDriver extends CloudDriver {
         ? (data.first as Map)['download_url']?.toString() ?? ''
         : '';
     if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
-    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+    return CloudStream(url, {
+      'User-Agent': quarkUa,
+      'Cookie': account.credential,
+      'Referer': 'https://pan.quark.cn/',
+    });
   }
 
   @override
@@ -720,7 +815,7 @@ class QuarkDriver extends CloudDriver {
         headers: {...cookieHeaders, 'Content-Type': 'application/json'},
         body: jsonEncode({
           'fids': [best.file.id],
-          'fids_token': [best.token],
+          'fid_token_list': [best.token],
           'pwd_id': shareId,
           'stoken': stoken,
         }),
@@ -790,6 +885,11 @@ class QuarkDriver extends CloudDriver {
 // ---------------------------------------------------------------- 115
 class Pan115Driver extends CloudDriver {
   Pan115Driver(super.account, [super.client]);
+
+  @override
+  Map<String, String> get extraHeaders => const {
+    'Referer': 'https://115.com/',
+  };
 
   @override
   String get rootId => '0';
@@ -1050,6 +1150,12 @@ class BaiduDriver extends CloudDriver {
   BaiduDriver(super.account, [super.client]);
 
   @override
+  Map<String, String> get extraHeaders => const {
+    'Referer': 'https://pan.baidu.com/',
+    'Accept': 'application/json, text/plain, */*',
+  };
+
+  @override
   String get rootId => '/';
 
   @override
@@ -1124,18 +1230,38 @@ class BaiduDriver extends CloudDriver {
     var cookie = account.credential;
     String sekey = '';
     if (code.isNotEmpty) {
+      // verify needs the t token from the share/init page; a
+      // fabricated t always answers errno 105 (MisaTV
+      // baidu_native._openBaiduShare).
+      var t = '';
+      try {
+        final ir = await req(
+          'GET',
+          Uri.parse('https://pan.baidu.com/share/init?surl=$surl'),
+          headers: cookieHeaders,
+        );
+        final html = String.fromCharCodes(ir.bodyBytes);
+        t =
+            RegExp(r'"t"\s*:\s*"?(\d+)"?').firstMatch(html)?.group(1) ??
+            RegExp(
+              r'locals\.set\(\x27servertime\x27,\s*(\d{13})',
+            ).firstMatch(html)?.group(1) ??
+            '';
+      } catch (_) {}
       final vr = await req(
         'POST',
         Uri.parse(
           'https://pan.baidu.com/share/verify?surl=$surl'
-          '&channel=chunlei&web=1&app_id=250528',
+          '${t.isEmpty ? '' : '&t=$t'}'
+          '&channel=chunlei&web=1&app_id=250528&bdstoken=null'
+          '&logid=&clienttype=0',
         ),
         headers: {
           ...cookieHeaders,
           'Content-Type': 'application/x-www-form-urlencoded',
-          'Referer': 'https://pan.baidu.com/s/$shareId',
+          'Referer': 'https://pan.baidu.com/share/init?surl=$surl',
         },
-        body: 'pwd=${Uri.encodeQueryComponent(code)}',
+        body: 'pwd=${Uri.encodeQueryComponent(code)}&vcode=&vcode_str=',
       );
       final vj = jsonOf(vr, '百度分享解析');
       if (vj['errno'] != 0) {
@@ -1194,7 +1320,7 @@ class BaiduDriver extends CloudDriver {
       'GET',
       Uri.parse(
         'https://pan.baidu.com/api/gettemplatevariable'
-        '?fields=["bdstoken"]',
+        '?clienttype=0&app_id=250528&web=1&fields=%5B%22bdstoken%22%5D',
       ),
       headers: headers,
     );
@@ -1369,7 +1495,8 @@ class Pan123Driver extends CloudDriver {
         final f = _file(e);
         if (f.isDirectory) {
           queue.add(f.id);
-        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+        } else if (f.isVideo &&
+            (best == null || f.size > best.file.size)) {
           best = (
             file: f,
             etag: e['Etag']?.toString() ?? '',
@@ -1419,25 +1546,262 @@ class Pan123Driver extends CloudDriver {
 }
 
 // ---------------------------------------------------------------- 移动
+/// 移动云盘 (yun.139.com) credential shape.
+///
+/// The web login's usable credential is the `authorization` cookie
+/// whose value is `Basic pc:<account>:<token>…` (often URL-encoded
+/// as `Basic%20pc%3A…` in the Cookie header). The drive API takes
+/// it as the `Authorization: Basic pc:…` request header; the old
+/// orchestration endpoints additionally accept it inside the Cookie
+/// header. Mail cookies (`Os_SSo_Sid` / `RMKEY` from mail.10086.cn)
+/// only bootstrap a fresh login — on their own they authorize
+/// nothing, and spider pan139 lines likewise read a bare cookie
+/// string that must carry the `authorization` segment (synced to
+/// `Wex_139_cookie` / `Wex_ydyun_cookie` by pan_config_sync).
+///
+/// v0.28.8: the driver previously verified a fresh official-page
+/// login only against the legacy `queryContentList` endpoint with a
+/// bare Cookie header and an empty account field. Accounts migrated
+/// to the new personal cloud fail that check, so `_verifyAndSave`
+/// threw and the just-completed login was never persisted — the
+/// account page showed 未登录 and spiders reported 请先在配置中心
+/// 登录移动云盘. Verification now uses the new personal-cloud list
+/// API with the Authorization header, and only an explicit auth
+/// rejection discards the credential (see [Mobile139Driver.login]).
+
+/// The `pc:<account>:…` token inside a 139 credential, '' when the
+/// credential carries no usable `authorization` segment. Accepts a
+/// full Cookie string, an `Authorization:`/`Cookie:` header line, a
+/// JSON object (`authorization` / `Authorization` / `cookie`), the
+/// `Basic pc:…` value, or the bare `pc:…` token (paste fallback).
+String mobile139Authorization(String credential) {
+  var text = credential.trim();
+  if (text.isEmpty) return '';
+  if (text.startsWith('{')) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is Map) {
+        for (final key in ['authorization', 'Authorization', 'cookie']) {
+          final v = decoded[key]?.toString().trim() ?? '';
+          if (v.isNotEmpty) {
+            final found = mobile139Authorization(v);
+            if (found.isNotEmpty) return found;
+          }
+        }
+        return '';
+      }
+    } catch (_) {
+      // Fall through to the text forms below.
+    }
+  }
+  // Header lines pasted from DevTools.
+  text = text
+      .split(RegExp(r'[\r\n]+'))
+      .map((line) {
+        final m = RegExp(
+          r'^(authorization|cookie)\s*:\s*',
+          caseSensitive: false,
+        ).firstMatch(line.trim());
+        return m == null ? line.trim() : line.trim().substring(m.end);
+      })
+      .where((line) => line.isNotEmpty)
+      .join('; ');
+  // Cookie segments: name match is case-insensitive, value may be
+  // URL-encoded (`Basic%20pc%3A…`).
+  for (final part in text.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.substring(0, eq).trim().toLowerCase() != 'authorization') {
+      continue;
+    }
+    final token = _mobile139Token(part.substring(eq + 1));
+    if (token.isNotEmpty) return token;
+  }
+  return _mobile139Token(text);
+}
+
+/// `Basic pc:…` / `pc:…` (possibly URL-encoded or quoted) -> `pc:…`.
+String _mobile139Token(String raw) {
+  var v = raw.trim();
+  while (v.length >= 2 &&
+      ((v.startsWith('"') && v.endsWith('"')) ||
+          (v.startsWith("'") && v.endsWith("'")))) {
+    v = v.substring(1, v.length - 1).trim();
+  }
+  try {
+    v = Uri.decodeComponent(v);
+  } catch (_) {
+    // Keep the raw value; the pc: check below still applies.
+  }
+  if (v.toLowerCase().startsWith('basic ')) v = v.substring(6).trim();
+  // v0.28.22: accept mobile: prefix and base64(pc:/mobile:...) form
+  // (request-header shape, starts cGM6/bW9iaWxl) — previously a real
+  // authorization in either shape was judged missing.
+  if ((v.startsWith('pc:') || v.startsWith('mobile:')) && v.length > 7) {
+    return v;
+  }
+  try {
+    final decoded = utf8.decode(base64Decode(base64.normalize(v)));
+    if ((decoded.startsWith('pc:') || decoded.startsWith('mobile:')) &&
+        decoded.length > 7) {
+      return decoded;
+    }
+  } catch (_) {}
+  return '';
+}
+
+/// Canonical stored credential: the harvested cookie string verbatim
+/// when it already carries an `authorization` segment (spiders parse
+/// that exact shape), otherwise the cookie string with the segment
+/// appended, or a lone `authorization=Basic%20…` segment for a bare
+/// pasted token. Returns '' when no authorization token is present.
+String normalizeMobile139Credential(String credential) {
+  final token = mobile139Authorization(credential);
+  if (token.isEmpty) return '';
+  final text = credential.trim();
+  final hasSegment = text.split(';').any((part) {
+    final eq = part.indexOf('=');
+    return eq > 0 &&
+        part.substring(0, eq).trim().toLowerCase() == 'authorization' &&
+        _mobile139Token(part.substring(eq + 1)).isNotEmpty;
+  });
+  if (hasSegment && text.contains('authorization=Basic%20$token')) return text;
+  // Only the space is encoded, matching the web page's own cookie
+  // shape (`authorization=Basic%20pc:<account>:…`) that spider
+  // pan139 parsers expect; encoding the colons risks a parser that
+  // splits on `pc:` verbatim.
+  final segment = 'authorization=Basic%20$token';
+  // A bare token / header line is not a cookie string worth keeping.
+  final looksLikeCookie = text.contains('=') && !text.contains('\n');
+  return looksLikeCookie ? '$text; $segment' : segment;
+}
+
+/// Account (phone) embedded in the `pc:<account>:…` token, '' when
+/// absent. Used for the legacy endpoints' commonAccountInfo, which
+/// the old code always sent empty.
+String mobile139AccountOf(String credential) {
+  final parts = mobile139Authorization(credential).split(':');
+  return parts.length >= 2 ? parts[1] : '';
+}
+
 class Mobile139Driver extends CloudDriver {
   Mobile139Driver(super.account, [super.client]);
 
+  /// New personal cloud root id (legacy root was `root`).
   @override
-  String get rootId => 'root';
+  String get rootId => '/';
+
+  String get _token => mobile139Authorization(account.credential);
 
   Map<String, String> get _h => {
-    ...cookieHeaders,
+    if (account.credential.contains('=')) 'Cookie': account.credential,
+    if (_token.isNotEmpty) 'Authorization': 'Basic $_token',
     'Content-Type': 'application/json;charset=UTF-8',
+    'Referer': 'https://yun.139.com/',
   };
 
+  /// Verifies and returns the account with the credential
+  /// normalized to a cookie string carrying `authorization`.
+  ///
+  /// Only an explicit auth rejection (HTTP 401/403 or a
+  /// 未登录/token失效 style payload) fails the login. Any other
+  /// verification failure — endpoint drift, unexpected shape, 5xx,
+  /// network — still saves the credential: the official page just
+  /// issued this token, and discarding it over a host-side check is
+  /// exactly how a completed login used to vanish (spiders can
+  /// still use the cookie; a truly dead token surfaces there and
+  /// the user re-logs-in). A credential with no `authorization`
+  /// segment at all is always rejected, with the reason named.
   @override
   Future<CloudAccount> login() async {
-    await list(rootId);
+    final normalized = normalizeMobile139Credential(account.credential);
+    if (normalized.isEmpty) {
+      throw Exception(
+        '移动云盘登录未完成：没有取得 authorization 凭据。'
+        '请在官方页面完成登录、看到文件列表后再点右上角「完成」；'
+        '手动粘贴时需含 authorization=Basic… 一段',
+      );
+    }
+    account = account.copyWith(credential: normalized);
+    try {
+      await _listPersonalNew(rootId);
+    } catch (e) {
+      if (_looksLikeAuthRejection(e)) {
+        throw Exception('移动云盘登录失效：authorization 已过期或无效，请重新登录');
+      }
+      // Inconclusive check: keep the freshly issued credential.
+    }
     return account;
+  }
+
+  bool _looksLikeAuthRejection(Object e) {
+    final s = e.toString().toLowerCase();
+    return s.contains('http 401') ||
+        s.contains('http 403') ||
+        s.contains('unauthorized') ||
+        s.contains('未登录') ||
+        s.contains('请登录') ||
+        s.contains('登录失效') ||
+        s.contains('token失效') ||
+        s.contains('token过期') ||
+        s.contains('invalid token');
+  }
+
+  /// New personal cloud (`personal_new`): POST hcy/file/list with
+  /// the Authorization header; root parentFileId is `/`.
+  Future<List<CloudFile>> _listPersonalNew(String parentId) async {
+    final files = <CloudFile>[];
+    var cursor = '';
+    for (var page = 0; page < 10; page++) {
+      final r = await req(
+        'POST',
+        Uri.parse('https://personal-kd-njs.yun.139.com/hcy/file/list'),
+        headers: _h,
+        body: jsonEncode({
+          'pageInfo': {'pageCursor': cursor, 'pageSize': 100},
+          'orderBy': 'updated_at',
+          'orderDirection': 'DESC',
+          'parentFileId': parentId == 'root' ? '/' : parentId,
+          'imageThumbnailStyleList': ['Small', 'Large'],
+        }),
+      );
+      final j = jsonOf(r, '移动云盘读取目录');
+      final code = j['code']?.toString() ?? '';
+      final data = j['data'];
+      if (data is! Map || data['items'] is! List) {
+        throw Exception('移动云盘接口返回异常（code=$code ${j['message'] ?? ''}）');
+      }
+      for (final e in (data['items'] as List).whereType<Map>()) {
+        files.add(
+          CloudFile(
+            id: (e['fileId'] ?? e['id'] ?? '').toString(),
+            name: (e['name'] ?? '').toString(),
+            isDirectory: e['type']?.toString() == 'folder',
+            size: int.tryParse(e['size']?.toString() ?? '') ?? 0,
+          ),
+        );
+      }
+      cursor = data['nextPageCursor']?.toString() ?? '';
+      if (cursor.isEmpty) break;
+    }
+    return files;
   }
 
   @override
   Future<List<CloudFile>> list(String parentId) async {
+    if (_token.isNotEmpty) {
+      try {
+        return await _listPersonalNew(parentId);
+      } catch (e) {
+        if (_looksLikeAuthRejection(e)) rethrow;
+        // Fall through to the legacy endpoint for accounts that
+        // have not migrated / family-cloud shaped sessions.
+      }
+    }
+    return _listLegacy(parentId == '/' ? 'root' : parentId);
+  }
+
+  Future<List<CloudFile>> _listLegacy(String parentId) async {
     final r = await req(
       'POST',
       Uri.parse(
@@ -1453,12 +1817,16 @@ class Mobile139Driver extends CloudDriver {
         'filterType': 0,
         'catalogSortType': 0,
         'contentType': 0,
+        'commonAccountInfo': {
+          'account': mobile139AccountOf(account.credential),
+          'accountType': 1,
+        },
       }),
     );
     final j = jsonOf(r, '移动云盘读取目录');
     final data = j['data'] as Map?;
     if (data == null) {
-      throw Exception('移动云盘接口返回异常（实验性支持），Cookie 可能已过期');
+      throw Exception('移动云盘登录失效：Cookie 可能已过期，请重新登录');
     }
     CloudFile f(Map e, bool dir) => CloudFile(
       id: (e['catalogID'] ?? e['contentID'] ?? '').toString(),
@@ -1487,6 +1855,30 @@ class Mobile139Driver extends CloudDriver {
 
   @override
   Future<CloudStream> streamUrl(CloudFile file) async {
+    if (_token.isNotEmpty) {
+      try {
+        final r = await req(
+          'POST',
+          Uri.parse(
+            'https://personal-kd-njs.yun.139.com/hcy/file/getDownloadUrl',
+          ),
+          headers: _h,
+          body: jsonEncode({'fileId': file.id}),
+        );
+        final j = jsonOf(r, '获取播放地址');
+        final data = j['data'];
+        final url = data is Map
+            ? (data['cdnUrl'] ?? data['downloadUrl'] ?? data['url'] ?? '')
+                  .toString()
+            : '';
+        if (url.isNotEmpty) {
+          return CloudStream(url, {'User-Agent': _ua});
+        }
+      } catch (e) {
+        if (_looksLikeAuthRejection(e)) rethrow;
+        // Fall through to the legacy download request.
+      }
+    }
     final r = await req(
       'POST',
       Uri.parse(
@@ -1496,7 +1888,10 @@ class Mobile139Driver extends CloudDriver {
       headers: _h,
       body: jsonEncode({
         'contentID': file.id,
-        'commonAccountInfo': {'account': '', 'accountType': 1},
+        'commonAccountInfo': {
+          'account': mobile139AccountOf(account.credential),
+          'accountType': 1,
+        },
       }),
     );
     final j = jsonOf(r, '获取播放地址');
@@ -2116,6 +2511,9 @@ class UcDriver extends CloudDriver {
   @override
   String get rootId => '0';
 
+  @override
+  String get userAgent => ucUa;
+
   Map<String, String> get _h => {
     ...cookieHeaders,
     'Referer': 'https://drive.uc.cn/',
@@ -2237,8 +2635,12 @@ class UcDriver extends CloudDriver {
         '${_xlStr(j['message']).isEmpty ? '' : '：${_xlStr(j['message'])}'}',
       );
     }
-    // No Referer: UC's dl-c CDN rejects site referers on some links.
-    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+    // MisaTV uc_native: direct stream needs Cookie + Referer + UA.
+    return CloudStream(url, {
+      'User-Agent': ucUa,
+      'Cookie': account.credential,
+      'Referer': 'https://drive.uc.cn/',
+    });
   }
 
   @override
@@ -2277,7 +2679,8 @@ class UcDriver extends CloudDriver {
         );
         if (f.isDirectory) {
           queue.add(f.id);
-        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+        } else if (f.isVideo &&
+            (best == null || f.size > best.file.size)) {
           best = (
             file: f,
             token: e['share_fid_token']?.toString() ?? '',
@@ -2295,7 +2698,7 @@ class UcDriver extends CloudDriver {
         'UC 分享解析',
         body: jsonEncode({
           'fids': [best.file.id],
-          'fids_token': [best.token],
+          'fid_token_list': [best.token],
           'pwd_id': shareId,
           'stoken': stoken,
         }),
@@ -2306,8 +2709,9 @@ class UcDriver extends CloudDriver {
           : '';
       if (url.isNotEmpty) {
         return CloudStream(url, {
-          'User-Agent': _ua,
+          'User-Agent': ucUa,
           'Cookie': account.credential,
+          'Referer': 'https://drive.uc.cn/',
         });
       }
     } catch (_) {

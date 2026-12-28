@@ -452,6 +452,8 @@ class PanConfigSync {
     'uc': ['__pus', '__puus'],
     'baidu': ['BDUSS', 'STOKEN'],
     'pan115': ['UID', 'SEID'],
+    'tianyi': ['COOKIE_LOGIN_USER', 'SSON'],
+    'mobile139': ['authorization', 'Authorization'],
   };
 
   /// “quark:len=1488[__pus:len=210,__puus:len=180] baidu:len=1220”
@@ -1143,8 +1145,15 @@ class PanConfigSync {
             '站点线路可能仍报未配置；若播放失败请到网盘页重新登录 115',
           );
         }
+      case 'tianyi':
+        if (!has('COOKIE_LOGIN_USER') && !has('SSON')) {
+          warnings.add(
+            '天翼 Cookie 缺少 COOKIE_LOGIN_USER 段，'
+            '站点线路可能仍报未登录；若播放失败请到网盘页重新登录天翼云盘',
+          );
+        }
       case 'mobile139':
-        if (!has('authorization')) {
+        if (!has('authorization') && !has('Authorization')) {
           warnings.add(
             '移动云盘 Cookie 缺少 authorization 段，'
             '站点线路可能仍报未登录；若播放失败请到网盘页重新登录移动云盘',

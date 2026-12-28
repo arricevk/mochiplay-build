@@ -125,7 +125,8 @@ class PerfProfile {
   /// proxy, summed over ALL sessions (v0.24; see table note).
   final int proxyCacheCapBytes;
 
-  /// 4 MiB file blocks prefetched ahead of the read position.
+  /// 8 MiB file blocks prefetched ahead of the read position
+  /// (v0.28.22 block size; count unchanged per tier).
   final int filePrefetchBlocks;
 
   /// Ceiling for mpv `demuxer-max-bytes` (back-cache = half).
@@ -307,6 +308,23 @@ class PerfProfile {
   /// copies). Oversized replies fail that site as 待测， never
   /// removed.
   int get screeningFetchMaxBytes => isSmooth ? 2 << 20 : 4 << 20;
+
+  /// Byte cap for subscription-config downloads (v0.28.22):
+  /// main config, warehouse sub-configs, nested lists and EPG.
+  /// Real TVBox configs / live lists / XMLTV can legitimately
+  /// run to many MB, so the cap is generous — it exists to stop
+  /// an unbounded body (broken/hostile origin, a video file
+  /// pasted as a config URL) from OOMing the parse, which then
+  /// copies the body again as text + JSON tree. Oversized
+  /// downloads abort mid-stream and fail that refresh with a
+  /// readable note; the previously stored config stays.
+  int get configFetchMaxBytes => isSmooth ? 16 << 20 : 32 << 20;
+
+  /// Byte cap for ordinary browsing site fetches (list/detail/
+  /// scrape/extras, v0.28.22). Screening already had its own
+  /// tighter cap; a single user-initiated browsing reply past
+  /// this is broken/hostile, never a real catalog page.
+  int get siteFetchMaxBytes => isSmooth ? 8 << 20 : 16 << 20;
 }
 
 /// Native memory snapshot (ActivityManager, channel `mochiplay/perf`

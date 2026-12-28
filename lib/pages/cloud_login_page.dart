@@ -226,7 +226,43 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
   /// success markers and the token-extraction script are unchanged
   /// from cloud_sms.dart; only the landing URL is the direct login
   /// page instead of the homepage.
+  Future<void> _openGuangyaDevice() async {
+    setState(() { _busy = true; _error = null; _notice = '正在获取光鸭授权码…'; });
+    try {
+      final svc = GuangyaDeviceLogin();
+      final code = await svc.requestCode();
+      if (!mounted) return;
+      setState(() => _notice =
+          '授权码 ${code.userCode}：请在打开的官方授权页完成登录确认，完成后点右上角「完成」。');
+      const channel = MethodChannel('mochiplay/cloud_login');
+      await channel.invokeMapMethod<String, dynamic>('openLoginPage', {
+        'url': code.authUrl,
+        'title': '光鸭官方授权',
+        'cookieUrls': kind.cookieUrls,
+        'markers': <String>[],
+        'jsExtract': '',
+      });
+      if (!mounted) return;
+      setState(() => _notice = '正在确认光鸭授权…');
+      for (var i = 0; i < 30; i++) {
+        final token = await svc.pollToken(code.deviceCode);
+        if (token.isNotEmpty) {
+          await _verifyAndSave(CloudAccount(kind: kind, credential: token));
+          return;
+        }
+        await Future<void>.delayed(const Duration(seconds: 2));
+        if (!mounted) return;
+      }
+      setState(() { _busy = false; _officialFailed = true;
+        _error = '还没确认到光鸭授权，请重试并在授权页完成登录确认'; });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() { _busy = false; _officialFailed = true; _error = _readable(e); });
+    }
+  }
+
   Future<void> _openOfficialPage() async {
+    if (kind == CloudKind.guangya) return _openGuangyaDevice();
     setState(() {
       _busy = true;
       _officialFailed = false;
@@ -243,7 +279,9 @@ class _CloudLoginPageState extends State<CloudLoginPage> {
           'url': officialCloudLoginUrl(kind),
           'title': '${kind.label}官网登录',
           'cookieUrls': kind.cookieUrls,
-          'markers': kind.successCookieMarkers,
+          // Auto-return waits for the full paired marker set
+          // （夸克 __pus+__puus 等）; manual 完成 is unaffected.
+          'markers': kind.autoReturnCookieMarkers,
           'jsExtract': kind.jsExtract,
         },
       );

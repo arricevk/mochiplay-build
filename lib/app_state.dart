@@ -228,12 +228,24 @@ class AppState extends ChangeNotifier {
   // on every keystroke.
   List<(MediaEntry, String)>? _searchIndex;
 
+  /// Last search result memo (v0.28.22): the search page rebuilds
+  /// on every aggregate-search progress tick, and re-scanning the
+  /// whole catalog index per rebuild janked exactly while site
+  /// results streamed in. Keyed by query + index identity, so a
+  /// data invalidation (new index list) misses naturally.
+  String? _searchMemoQuery;
+  List<(MediaEntry, String)>? _searchMemoIndex;
+  List<MediaEntry> _searchMemoResult = const [];
+
   List<MediaEntry> searchEntries(String query) {
     final q = query.trim().toLowerCase();
     if (q.isEmpty) return const [];
     final index = _searchIndex ??= [
       for (final e in allEntries) (e, '${e.title}\n${e.group}'.toLowerCase()),
     ];
+    if (_searchMemoQuery == q && identical(_searchMemoIndex, index)) {
+      return _searchMemoResult;
+    }
     final out = <MediaEntry>[];
     for (final (entry, haystack) in index) {
       if (haystack.contains(q)) {
@@ -241,7 +253,9 @@ class AppState extends ChangeNotifier {
         if (out.length >= 200) break;
       }
     }
-    return out;
+    _searchMemoQuery = q;
+    _searchMemoIndex = index;
+    return _searchMemoResult = out;
   }
 
   List<VodSite> get allSites =>
@@ -1256,12 +1270,54 @@ class AppState extends ChangeNotifier {
     siteFetch: screening ? _screeningSiteFetch : _siteFetch,
   );
 
+  /// Streamed, byte-capped request (v0.28.22): the body aborts
+  /// mid-download past [maxBytes] instead of buffering unbounded
+  /// (config/site/parse downloads all funnel through here now;
+  /// screening keeps its own tighter cap below). Error bodies
+  /// are only preview-collected ([errorBodyCapBytes]) — a 500
+  /// page never needs the full config budget. [timeout] bounds
+  /// the header wait and, separately, the body stream.
+  Future<
+    ({
+      int statusCode,
+      List<int> bodyBytes,
+      Map<String, String> headers,
+      Uri? finalUrl,
+    })
+  >
+  _sendCapped(
+    http.Request request, {
+    required int maxBytes,
+    required String label,
+    required Duration timeout,
+    int errorBodyCapBytes = 64 * 1024,
+  }) async {
+    final resp = await _client.send(request).timeout(timeout);
+    final isError = resp.statusCode < 200 || resp.statusCode >= 300;
+    final cap = isError && errorBodyCapBytes < maxBytes
+        ? errorBodyCapBytes
+        : maxBytes;
+    final bytes = await collectCappedBytes(
+      resp.stream,
+      maxBytes: cap,
+      timeout: timeout,
+      label: label,
+    );
+    return (
+      statusCode: resp.statusCode,
+      bodyBytes: bytes,
+      headers: resp.headers,
+      finalUrl: resp.request?.url,
+    );
+  }
+
   /// Byte-capped fetch for screening/validation (v0.25): streams
   /// the body and aborts past the tier cap instead of buffering
-  /// an unbounded reply per worker. Browsing/subscription/EPG
-  /// keep [_siteFetch] (configs can legitimately be large).
-  /// Oversized screening replies throw an inconclusive error:
-  /// the site lands as 待测， never removed.
+  /// an unbounded reply per worker. Oversized screening replies
+  /// throw an inconclusive error: the site lands as 待测， never
+  /// removed. Browsing/config fetches have their own (larger)
+  /// caps since v0.28.22 — see [PerfProfile.configFetchMaxBytes]
+  /// / [PerfProfile.siteFetchMaxBytes].
   Future<String> _screeningSiteFetch(
     Uri uri, {
     Map<String, String> headers = const {},
@@ -1290,18 +1346,27 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Browsing fetch, byte-capped (v0.28.22): [maxBytes] defaults
+  /// to the tier site cap; config-shaped callers （子仓配置/EPG)
+  /// pass the larger config cap + their own [label] so an
+  /// oversized abort reads correctly.
   Future<String> _siteFetch(
     Uri uri, {
     Map<String, String> headers = const {},
     String? body,
+    int? maxBytes,
+    String label = '站点返回',
   }) async {
-    final resp = body == null
-        ? await _client
-              .get(uri, headers: {..._fetchHeaders, ...headers})
-              .timeout(const Duration(seconds: 10))
-        : await _client
-              .post(uri, headers: {..._fetchHeaders, ...headers}, body: body)
-              .timeout(const Duration(seconds: 10));
+    final request = http.Request(body == null ? 'GET' : 'POST', uri)
+      ..headers.addAll({..._fetchHeaders, ...headers});
+    if (body != null) request.body = body;
+    final resp = await _sendCapped(
+      request,
+      maxBytes:
+          maxBytes ?? PerfProfileService.instance.current.siteFetchMaxBytes,
+      label: label,
+      timeout: const Duration(seconds: 10),
+    );
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw Exception('站点返回 HTTP ${resp.statusCode}，可换个站点试试');
     }
@@ -1631,9 +1696,19 @@ class AppState extends ChangeNotifier {
       );
     }
     final uri = Uri.parse('${parse.url}${Uri.encodeComponent(targetUrl)}');
-    final resp = await _client
-        .get(uri, headers: {..._fetchHeaders, ...parse.headers})
-        .timeout(const Duration(seconds: 8));
+    // A parses reply is a small JSON/text direct link; cap it
+    // hard (v0.28.22) instead of buffering whatever it sends.
+    final request = http.Request('GET', uri)
+      ..headers.addAll({..._fetchHeaders, ...parse.headers});
+    final resp = await _sendCapped(
+      request,
+      maxBytes: 2 * 1024 * 1024,
+      label: '解析接口返回',
+      timeout: const Duration(seconds: 8),
+      // Status is ignored below (some interfaces answer JSON
+      // with a 4xx), so collect the error body in full too.
+      errorBodyCapBytes: 2 * 1024 * 1024,
+    );
     final text = ContentDecoder.decode(
       resp.bodyBytes,
       contentType: resp.headers['content-type'],
@@ -2001,16 +2076,36 @@ class AppState extends ChangeNotifier {
     ...settings.networkHeaders,
   };
 
-  Future<http.Response> _getWithRetry(
+  /// Retrying capped GET (v0.28.22): network/timeout failures
+  /// retry per settings; an oversized body never does (same URL,
+  /// same body — retrying only re-downloads it).
+  Future<
+    ({
+      int statusCode,
+      List<int> bodyBytes,
+      Map<String, String> headers,
+      Uri? finalUrl,
+    })
+  >
+  _getWithRetry(
     Uri uri, {
     Map<String, String>? headers,
+    required int maxBytes,
+    required String label,
   }) async {
     Object? lastError;
     for (var attempt = 0; attempt <= settings.retries; attempt++) {
       try {
-        return await _client
-            .get(uri, headers: {..._fetchHeaders, ...?headers})
-            .timeout(Duration(seconds: settings.timeoutSeconds));
+        final request = http.Request('GET', uri)
+          ..headers.addAll({..._fetchHeaders, ...?headers});
+        return await _sendCapped(
+          request,
+          maxBytes: maxBytes,
+          label: label,
+          timeout: Duration(seconds: settings.timeoutSeconds),
+        );
+      } on OversizedBodyException {
+        rethrow;
       } catch (e) {
         lastError = e;
         if (attempt < settings.retries) {
@@ -2036,8 +2131,15 @@ class AppState extends ChangeNotifier {
       return (text: text, info: '内置示例');
     }
     final uri = Uri.parse(normalizeHostUrl(source.url.trim()));
-    final resp = await _getWithRetry(uri);
-    final finalUrl = resp.request?.url;
+    // Config download byte cap (v0.28.22): generous tier cap,
+    // abort mid-stream past it; the stored config stays intact
+    // because the refresh fails before parsing anything.
+    final resp = await _getWithRetry(
+      uri,
+      maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
+      label: '配置',
+    );
+    final finalUrl = resp.finalUrl;
     final info =
         'HTTP ${resp.statusCode}'
         '${finalUrl != null && finalUrl != uri ? '，重定向到 $finalUrl' : ''}'
@@ -2161,7 +2263,11 @@ class AppState extends ChangeNotifier {
       // lives-declared EPG (XMLTV) endpoints: fetch and merge.
       for (final epgUrl in parsed.epgUrls.take(3)) {
         try {
-          final text = await _siteFetch(Uri.parse(epgUrl));
+          final text = await _siteFetch(
+            Uri.parse(epgUrl),
+            maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
+            label: 'EPG',
+          );
           final programs = XmltvParser.parse(text);
           if (programs.isNotEmpty) epg = {...epg, ...programs};
         } catch (_) {
@@ -2172,9 +2278,9 @@ class AppState extends ChangeNotifier {
       // resurrecting its entries/sites (v0.28.11).
       if (!sources.any((s) => s.id == source.id)) {
         ErrorLog.breadcrumb(
-          'source-refresh',
-          '「${source.name}」已被删除，丢弃本次刷新结果',
-        );
+        'source-refresh',
+        '「${source.name}」已被删除，丢弃本次刷新结果',
+      );
         return;
       }
       CrashMarker.stage('source', source.id, 'save');
@@ -2328,7 +2434,11 @@ class AppState extends ChangeNotifier {
     ];
     for (final url in enabled.map((w) => w.url).take(24)) {
       try {
-        final text = await _siteFetch(Uri.parse(url));
+        final text = await _siteFetch(
+          Uri.parse(url),
+          maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
+          label: '子仓配置',
+        );
         final sub = text.length > 20000
             ? await compute(_parseInIsolate, (
                 text,
@@ -2347,6 +2457,10 @@ class AppState extends ChangeNotifier {
         epgUrls.addAll(sub.epgUrls);
         extras = extras.merge(sub.extras);
         ok++;
+      } on OversizedBodyException catch (e) {
+        // Oversized sub-config: note it (v0.28.22) instead of
+        // silently dropping the warehouse.
+        notes.add('子仓配置过大已跳过：$e');
       } catch (_) {
         // One dead warehouse never blocks the rest.
       }
@@ -2850,6 +2964,8 @@ class AppState extends ChangeNotifier {
     final resp = await _getWithRetry(
       Uri.parse(url.trim()),
       headers: {'Accept': 'text/html,*/*'},
+      maxBytes: 8 * 1024 * 1024,
+      label: '网页',
     );
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}，页面抓取失败');
@@ -2883,9 +2999,14 @@ class AppState extends ChangeNotifier {
     if (cached?.lastMod != null) {
       headers['If-Modified-Since'] = cached!.lastMod!;
     }
-    final resp = await _client
-        .get(Uri.parse(url), headers: headers)
-        .timeout(const Duration(seconds: 8));
+    final request = http.Request('GET', Uri.parse(url))
+      ..headers.addAll(headers);
+    final resp = await _sendCapped(
+      request,
+      maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
+      label: '嵌套列表',
+      timeout: const Duration(seconds: 8),
+    );
     if (resp.statusCode == 304 && cached != null) {
       _nestedCache[cacheKey] = (
         text: cached.text,

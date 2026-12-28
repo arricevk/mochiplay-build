@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../services/perf_profile.dart';
 import '../services/site_health.dart';
 import '../theme.dart';
 import '../widgets/entry_card.dart';
@@ -136,9 +137,8 @@ class _SearchPageState extends State<SearchPage> {
     } catch (e) {
       if (!mounted) return;
       Navigator.of(context).pop();
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('获取播放地址失败，可换个结果试试')));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('获取播放地址失败，可换个结果试试')));
     }
   }
 
@@ -185,60 +185,82 @@ class _SearchPageState extends State<SearchPage> {
               Expanded(
                 child: _query.trim().isEmpty
                     ? _historyView(context, state)
-                    : ListView(
+                    // Lazy builder (v0.28.22): up to ~440 tiles
+                    // (240 cross-site + 200 local) used to all
+                    // build — posters included — on the first
+                    // frame. Only viewport + cacheExtent tiles
+                    // exist now; scrolling builds the rest.
+                    : ListView.builder(
                         padding: const EdgeInsets.fromLTRB(16, 6, 16, 32),
-                        children: [
-                          if (_siteSearchNote.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: Row(
-                                children: [
-                                  if (_siteSearching)
-                                    const SizedBox(
-                                      width: 13,
-                                      height: 13,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                  const SizedBox(width: 7),
-                                  Expanded(child: Text(_siteSearchNote)),
-                                  if (_siteSearching)
-                                    TextButton(
-                                      onPressed: () => setState(() {
-                                        _searchGen++;
-                                        _siteSearching = false;
-                                        _siteSearchNote =
-                                            '跨站搜索已取消 · 已找到 ${_siteResults.length} 条';
-                                      }),
-                                      child: const Text('取消'),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          for (final e in _siteResults)
-                            Padding(
+                        scrollCacheExtent: ScrollCacheExtent.pixels(
+                          PerfProfileService.instance.current.listCacheExtent,
+                        ),
+                        itemCount:
+                            (_siteSearchNote.isNotEmpty ? 1 : 0) +
+                            _siteResults.length +
+                            results.length +
+                            (!_siteSearching &&
+                                    _siteResults.isEmpty &&
+                                    results.isEmpty
+                                ? 1
+                                : 0),
+                        itemBuilder: (context, index) {
+                          var i = index;
+                          if (_siteSearchNote.isNotEmpty) {
+                            if (i == 0) return _siteSearchHeader();
+                            i--;
+                          }
+                          if (i < _siteResults.length) {
+                            final e = _siteResults[i];
+                            return Padding(
                               padding: const EdgeInsets.only(bottom: 10),
                               child: ChannelTile(
                                 entry: e,
                                 onTap: () => _openSiteResult(e),
                               ),
-                            ),
-                          for (final e in results)
-                            Padding(
+                            );
+                          }
+                          i -= _siteResults.length;
+                          if (i < results.length) {
+                            return Padding(
                               padding: const EdgeInsets.only(bottom: 10),
-                              child: ChannelTile(entry: e),
-                            ),
-                          if (!_siteSearching &&
-                              _siteResults.isEmpty &&
-                              results.isEmpty)
-                            MochiEmpty(message: '没找到「$_query」相关的内容'),
-                        ],
+                              child: ChannelTile(entry: results[i]),
+                            );
+                          }
+                          return MochiEmpty(message: '没找到「$_query」相关的内容');
+                        },
                       ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _siteSearchHeader() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          if (_siteSearching)
+            const SizedBox(
+              width: 13,
+              height: 13,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          const SizedBox(width: 7),
+          Expanded(child: Text(_siteSearchNote)),
+          if (_siteSearching)
+            TextButton(
+              onPressed: () => setState(() {
+                _searchGen++;
+                _siteSearching = false;
+                _siteSearchNote = '跨站搜索已取消 · 已找到 ${_siteResults.length} 条';
+              }),
+              child: const Text('取消'),
+            ),
+        ],
       ),
     );
   }
