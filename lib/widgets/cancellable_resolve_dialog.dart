@@ -2,7 +2,10 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-/// Cancellable 获取播放地址 dialog (v0.28.29 ANR fix).
+import '../theme.dart';
+
+/// Cancellable 获取播放地址 dialog (v0.28.29 ANR fix; compact
+/// translucent black/red Netflix card, elapsed-seconds readout).
 ///
 /// The old dialog was `barrierDismissible: false` with no cancel
 /// affordance: while a spider detail call hung (native timeout
@@ -18,7 +21,10 @@ import 'package:material_ui/material_ui.dart';
 ///   dialog; the page underneath is never popped.
 /// - Cancelling returns null immediately; the underlying task
 ///   keeps running in the background (a native spider call cannot
-///   be aborted) but its result/error is discarded.
+///   be aborted) but its result/error is discarded by the caller.
+///   For detail resolves the late result still lands in
+///   AppState's detail cache, so re-tapping the same entry opens
+///   instantly instead of queueing a second spider call.
 /// - A task error is rethrown only when not cancelled.
 Future<T?> showCancellableResolveDialog<T>(
   BuildContext context, {
@@ -49,6 +55,7 @@ Future<T?> showCancellableResolveDialog<T>(
   final dialogFuture = showDialog<void>(
     context: context,
     barrierDismissible: false,
+    barrierColor: Colors.black.withValues(alpha: 0.45),
     builder: (ctx) {
       dialogContext = ctx;
       return PopScope(
@@ -57,16 +64,7 @@ Future<T?> showCancellableResolveDialog<T>(
           // Back key: cancel the wait, never pop the page below.
           if (!didPop) cancel();
         },
-        child: AlertDialog(
-          content: Row(
-            children: [
-              const CircularProgressIndicator(),
-              const SizedBox(width: 16),
-              Expanded(child: Text(label)),
-            ],
-          ),
-          actions: [TextButton(onPressed: cancel, child: const Text('取消'))],
-        ),
+        child: _ResolveCard(label: label, onCancel: cancel),
       );
     },
   );
@@ -102,4 +100,116 @@ Future<T?> showCancellableResolveDialog<T>(
   final record = outcome as ({Object? value, Object? error});
   if (record.error != null) throw record.error!;
   return record.value as T;
+}
+
+/// Small centred translucent black card, Netflix red spinner:
+/// title, 已等待秒数 (ticks once a second so a slow site reads as
+/// progressing, not frozen), and a small pill 取消 button.
+class _ResolveCard extends StatefulWidget {
+  const _ResolveCard({required this.label, required this.onCancel});
+
+  final String label;
+  final VoidCallback onCancel;
+
+  @override
+  State<_ResolveCard> createState() => _ResolveCardState();
+}
+
+class _ResolveCardState extends State<_ResolveCard> {
+  final Stopwatch _elapsed = Stopwatch()..start();
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    _elapsed.stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final seconds = _elapsed.elapsed.inSeconds;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 24),
+      child: Center(
+        child: Container(
+          width: 232,
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 16),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.82),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: MochiColors.netflixRed.withValues(alpha: 0.35),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.5),
+                blurRadius: 24,
+                offset: const Offset(0, 8),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 36,
+                height: 36,
+                child: CircularProgressIndicator(
+                  strokeWidth: 3.5,
+                  color: MochiColors.netflixRed,
+                  backgroundColor: Color(0x1FFFFFFF),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                widget.label,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                seconds >= 8 ? '已等待 $seconds 秒 · 站点较慢，可取消换站' : '已等待 $seconds 秒',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.65),
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextButton(
+                onPressed: widget.onCancel,
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.white.withValues(alpha: 0.85),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 6,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.25)),
+                  shape: const StadiumBorder(),
+                ),
+                child: const Text('取消', style: TextStyle(fontSize: 13)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

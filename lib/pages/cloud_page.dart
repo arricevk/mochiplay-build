@@ -5,6 +5,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../services/cloud_drives.dart';
 import '../services/cloud_sms.dart';
+import '../services/perf_profile.dart';
 import '../theme.dart';
 import '../widgets/glass.dart';
 import '../widgets/mochi_mascot.dart';
@@ -474,6 +475,11 @@ class _CloudBrowsePageState extends State<CloudBrowsePage> {
                       return const MochiEmpty(message: '这个目录是空的');
                     }
                     return ListView.separated(
+                      // Tier cacheExtent (was 250 default): drive
+                      // folders can hold thousands of files.
+                      scrollCacheExtent: ScrollCacheExtent.pixels(
+                        PerfProfileService.instance.current.listCacheExtent,
+                      ),
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
                       itemCount: files.length,
                       separatorBuilder: (_, _) => const SizedBox(height: 10),

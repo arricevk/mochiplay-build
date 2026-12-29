@@ -7,7 +7,7 @@ import 'package:http/http.dart' as http;
 /// platform channel), with a compile-time fallback for tests.
 class AppInfo {
   static const fallbackVersion = '0.28.29';
-  static const buildMarker = 'v0.28.30-panhost';
+  static const buildMarker = 'v0.28.31-resolveui';
   static const _channel = MethodChannel('mochiplay/app_info');
   static String? _cached;
 

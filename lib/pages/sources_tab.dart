@@ -3,8 +3,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
-import '../parsers/content_decoder.dart';
 import '../models.dart';
+import '../parsers/content_decoder.dart';
+import '../services/perf_profile.dart';
 import '../services/site_health.dart';
 import '../settings.dart' show ScreeningSpeed, ScreeningSpeedParams;
 import '../theme.dart';
@@ -77,6 +78,9 @@ class SourcesTab extends StatelessWidget {
               child: state.sources.isEmpty
                   ? const MochiEmpty(message: '还没有订阅源，点右下角添加一个吧')
                   : ListView.separated(
+                      scrollCacheExtent: ScrollCacheExtent.pixels(
+                        PerfProfileService.instance.current.listCacheExtent,
+                      ),
                       padding: const EdgeInsets.fromLTRB(12, 0, 12, 120),
                       itemCount: state.sources.length,
                       separatorBuilder: (_, _) => const SizedBox(height: 10),

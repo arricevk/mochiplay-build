@@ -26,6 +26,7 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 
 import 'pan123_self.dart';
+import 'user_source_http.dart' show sharedStrictClient;
 import 'pan139_self.dart';
 import 'xunlei_self.dart';
 
@@ -331,8 +332,12 @@ String mergeSetCookieHeader(String base, String setCookieHeader) {
 /// One driver instance per account. [login] verifies the credential
 /// and returns an updated account (fresh tokens cached in extra).
 abstract class CloudDriver {
+  // Default: the shared strict pool (网络/内存复查) — a fresh
+  // http.Client() per driver repaid DNS+TCP+TLS on every
+  // browse/resolve because each CloudDriver.of() built a new
+  // pool and nothing ever closed/reused it.
   CloudDriver(this.account, [http.Client? client])
-    : _client = client ?? http.Client();
+    : _client = client ?? sharedStrictClient;
 
   CloudAccount account;
   final http.Client _client;

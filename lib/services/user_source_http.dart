@@ -69,6 +69,29 @@ http.Client createUserSourceClient({
   ),
 );
 
+/// Raw [HttpClient] for **credential-carrying** requests (cloud
+/// drives, SMS login, WebDAV): certificate verification stays at
+/// the strict dart:io default (no badCertificateCallback), but the
+/// pool is tuned like the user-source one. The previous code made
+/// a fresh default `http.Client()` per CloudDriver / SMS-login
+/// object — and WebDAV `request.send()` made (and closed) one per
+/// PROPFIND — so every browse/resolve/search step repaid
+/// DNS+TCP+TLS, and the 15s default idleTimeout dropped pooled
+/// connections between taps anyway. idleTimeout 15s -> 90s (6x),
+/// connectionTimeout none -> 10s (fail a dead host instead of
+/// hanging to the caller's 20-30s wrapper), per-host sockets
+/// unbounded -> 8 (drive/WebDAV flows are near-sequential; 8 is
+/// already generous headroom).
+HttpClient createStrictHttpClient() => HttpClient()
+  ..idleTimeout = const Duration(seconds: 90)
+  ..maxConnectionsPerHost = 8
+  ..autoUncompress = true
+  ..connectionTimeout = const Duration(seconds: 10);
+
+/// The one shared strict client. Never close it: its pool is the
+/// point. Callers that need isolation (tests) inject their own.
+final http.Client sharedStrictClient = IOClient(createStrictHttpClient());
+
 /// Human-readable (Chinese) description of a user-source request
 /// failure, for the error panel. The raw exception is kept separately
 /// by callers (expandable 详情 / copy), never shown as the headline.

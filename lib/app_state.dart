@@ -1786,27 +1786,101 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Total budget for one detail fetch behind the 获取播放地址
-  /// dialog (v0.28.29): a hung spider detail used to spin the
-  /// non-cancellable dialog until the native call timeout (30s+)
-  /// and read as an ANR. The dialog is cancellable now, and the
-  /// underlying await also gives up at 25s so a discarded result
-  /// does not linger.
-  static const resolveSiteEntryTimeout = Duration(seconds: 25);
+  /// Foreground budget for one detail fetch behind the 获取播放
+  /// 地址 dialog: 15s (was 25s). The spider jar runs globally
+  /// serial (cap 1, crash protection); interactive calls already
+  /// jump the background queue and no new background call starts
+  /// while one waits, so the only queue wait left is the single
+  /// background call already running (capped at 10s). A detail
+  /// that has not answered in 15s is a slow/hung site, not a
+  /// queue problem — unblock the user instead of spinning.
+  /// Timing out (or cancelling the dialog) does NOT abort the
+  /// underlying fetch: it keeps running, joins via
+  /// [_detailInFlight] on re-tap, and its late result lands in
+  /// [_detailCache], so the retry the timeout message asks for
+  /// usually opens instantly rather than queueing a second
+  /// serial jar call behind the first.
+  static const resolveSiteEntryTimeout = Duration(seconds: 15);
+
+  /// Detail-result cache (same entry re-tap = instant open, no
+  /// spider queue at all). 10min TTL: detail lines are share
+  /// links / episode ids resolved fresh at play time, but some
+  /// sites embed expiring direct URLs, so do not keep them
+  /// longer. LRU-capped at 64 entries. Only results that
+  /// actually carry episodes are cached (an empty detail may be
+  /// a transient site/credential state), and 我的网盘 is never
+  /// cached — its listing belongs to the signed-in account and
+  /// must not outlive an account switch; host detail is local
+  /// and fast anyway.
+  static const detailCacheTtl = Duration(minutes: 10);
+  static const detailCacheMaxEntries = 64;
+  final Map<String, ({MediaEntry entry, DateTime at})> _detailCache = {};
+
+  /// In-flight detail fetches by cache key: duplicate taps (or a
+  /// re-tap after cancel/timeout while the first fetch still
+  /// runs) join the same future instead of enqueueing a second
+  /// serial spider detail + pan sync behind it.
+  final Map<String, Future<MediaEntry>> _detailInFlight = {};
+
+  static String _detailCacheKey(MediaEntry entry) =>
+      '${entry.siteKey}|${entry.remoteId.isNotEmpty ? entry.remoteId : (entry.url.isNotEmpty ? entry.url : entry.id)}';
 
   /// Open a site entry: fetch detail episodes if needed.
   Future<MediaEntry> resolveSiteEntry(MediaEntry entry) async {
     if (entry.episodes.isNotEmpty || entry.siteKey.isEmpty) return entry;
     final site = allSites.where((s) => s.key == entry.siteKey).firstOrNull;
     if (site == null) throw Exception('站点已不存在，请刷新订阅源');
-    return siteClient(site)
-        .detail(entry)
-        .timeout(
-          resolveSiteEntryTimeout,
-          onTimeout: () => throw Exception(
-            '获取播放地址超时（${resolveSiteEntryTimeout.inSeconds}秒），可换个站点重试',
-          ),
-        );
+    if (isMyPanSite(site)) {
+      return siteClient(site)
+          .detail(entry)
+          .timeout(
+            resolveSiteEntryTimeout,
+            onTimeout: () => throw Exception(
+              '获取播放地址超时（${resolveSiteEntryTimeout.inSeconds}秒），可稍后重试',
+            ),
+          );
+    }
+    final key = _detailCacheKey(entry);
+    final cached = _detailCache.remove(key);
+    if (cached != null) {
+      if (DateTime.now().difference(cached.at) < detailCacheTtl) {
+        _detailCache[key] = cached; // LRU touch
+        return cached.entry;
+      }
+      // Stale: fall through and refetch.
+    }
+    var fetch = _detailInFlight[key];
+    if (fetch == null) {
+      fetch = siteClient(site).detail(entry);
+      _detailInFlight[key] = fetch;
+      // Bookkeeping branch: caches even when every foreground
+      // waiter already cancelled/timed out, and consumes the
+      // error so a late failure is never unhandled.
+      fetch.then(
+        (full) {
+          if (identical(_detailInFlight[key], fetch)) {
+            _detailInFlight.remove(key);
+          }
+          if (full.episodes.isEmpty) return;
+          _detailCache.remove(key);
+          _detailCache[key] = (entry: full, at: DateTime.now());
+          while (_detailCache.length > detailCacheMaxEntries) {
+            _detailCache.remove(_detailCache.keys.first);
+          }
+        },
+        onError: (_) {
+          if (identical(_detailInFlight[key], fetch)) {
+            _detailInFlight.remove(key);
+          }
+        },
+      );
+    }
+    return fetch.timeout(
+      resolveSiteEntryTimeout,
+      onTimeout: () => throw Exception(
+        '获取播放地址超时（${resolveSiteEntryTimeout.inSeconds}秒），后台仍在解析，稍后再点同一条目或换个站点',
+      ),
+    );
   }
 
   bool get darkMode => settings.darkMode;
@@ -3125,6 +3199,11 @@ class AppState extends ChangeNotifier {
     final cached = _nestedCache[cacheKey];
     if (cached != null &&
         DateTime.now().difference(cached.at) < const Duration(hours: 6)) {
+      // LRU touch: eviction below drops oldest-first, so a list
+      // refreshed hourly must not look older than one fetched
+      // once and never reused.
+      _nestedCache.remove(cacheKey);
+      _nestedCache[cacheKey] = cached;
       return cached.text;
     }
     final headers = {..._fetchHeaders, ...entryHeaders};
@@ -3163,7 +3242,25 @@ class AppState extends ChangeNotifier {
       lastMod: resp.headers['last-modified'],
       at: DateTime.now(),
     );
-    while (_nestedCache.length > 32) {
+    // Resident-memory bound: expired entries without validators
+    // can never serve a 304 or a hit again — drop them instead
+    // of holding their text for the session. Then enforce the
+    // tier's count + total-char budgets (was count-only: 32
+    // entries x up to 32 MiB of text each).
+    final now = DateTime.now();
+    _nestedCache.removeWhere(
+      (k, e) =>
+          k != cacheKey &&
+          e.etag == null &&
+          e.lastMod == null &&
+          now.difference(e.at) >= const Duration(hours: 6),
+    );
+    final evict = nestedCacheEvictCount(
+      [for (final e in _nestedCache.values) e.text.length],
+      maxEntries: PerfProfile.nestedCacheMaxEntries,
+      maxChars: PerfProfileService.instance.current.nestedCacheMaxChars,
+    );
+    for (var i = 0; i < evict; i++) {
       _nestedCache.remove(_nestedCache.keys.first);
     }
     return text;

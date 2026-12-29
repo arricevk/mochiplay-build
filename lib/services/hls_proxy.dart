@@ -618,10 +618,10 @@ class HlsProxy {
       try {
         var current = uri;
         var hopHeaders = headers;
-        for (var hop = 0;; hop++) {
-          request = await _http.headUrl(current).timeout(
-            const Duration(seconds: 5),
-          );
+        for (var hop = 0; ; hop++) {
+          request = await _http
+              .headUrl(current)
+              .timeout(const Duration(seconds: 5));
           request.followRedirects = false;
           hopHeaders.forEach(request.headers.set);
           final response = await request.close().timeout(
@@ -635,15 +635,10 @@ class HlsProxy {
           );
           await _drainBounded(response, () => request);
           if (target == null) break;
-          hopHeaders = redirectHeaders(
-            hopHeaders,
-            from: current,
-            to: target,
-          );
+          hopHeaders = redirectHeaders(hopHeaders, from: current, to: target);
           current = target;
           // The redirect target origin is warm too.
-          _connectionWarmedAt[
-                  '${target.scheme}://${target.host}:${target.hasPort ? target.port : (target.scheme == 'https' ? 443 : 80)}'] =
+          _connectionWarmedAt['${target.scheme}://${target.host}:${target.hasPort ? target.port : (target.scheme == 'https' ? 443 : 80)}'] =
               DateTime.now();
         }
         _connectionWarmedAt[originKey] = DateTime.now();
@@ -1088,6 +1083,10 @@ class SegmentCache {
 
   bool contains(String key) => _map.containsKey(key);
 
+  /// Resident size of [key] without the LRU touch [get] does
+  /// (prefetch byte-budget accounting must not reorder eviction).
+  int sizeOf(String key) => _map[key]?.length ?? 0;
+
   /// Keys currently cached (for file-block containment checks).
   Iterable<String> get keys => _map.keys;
 
@@ -1408,6 +1407,62 @@ int prefetchStartLimit({
   return yielded < 2 ? 2 : yielded;
 }
 
+/// Byte-bounded prefetch window （网络/内存复查）: the count window
+/// (16, adaptive to 24) assumed small segments. With large
+/// segments the window's bytes exceed the cache cap — e.g.
+/// 8 MiB segments x window 16 = 128 MiB into a 96 MiB cache —
+/// so each new prefetch put LRU-evicts the *earliest* unplayed
+/// segment (the one mpv needs next; just-played segments were
+/// touched to MRU by the hit). mpv then misses, demand
+/// re-downloads it, the window re-queues the next evicted one,
+/// and the proxy thrashes: extra downloads + demand stalls on
+/// exactly the high-bitrate sources that can least afford them.
+///
+/// Bound the window so its estimated bytes fit 3/4 of the
+/// session cache cap (the remaining quarter holds just-played
+/// segments for seek-back + the demand segment). Typical
+/// 1-3 MiB segments: (96x3/4)/3 = 24, i.e. unchanged. 4 MiB:
+/// fast-pipe window 24 -> 18. 8 MiB: 16 -> 9. Smooth (32 MiB
+/// cap): 4 MiB segments 8 -> 6, 8 MiB -> 3. Concurrency is
+/// untouched — this only stops downloading segments that
+/// cannot stay resident until played. Unknown segment size
+/// (nothing downloaded yet) keeps the count window.
+int byteBoundedPrefetchWindow({
+  required int window,
+  required int cacheCapBytes,
+  required int estSegmentBytes,
+}) {
+  if (estSegmentBytes <= 0 || cacheCapBytes <= 0) return window;
+  final fits = (cacheCapBytes * 3 ~/ 4) ~/ estSegmentBytes;
+  if (fits >= window) return window;
+  return fits < 3 ? 3 : fits;
+}
+
+/// Whether one more prefetch may start without its estimated
+/// bytes pushing the ahead-of-playhead resident set past the
+/// cache cap (companion to [byteBoundedPrefetchWindow]: the
+/// queue may still hold far segments queued before the segment
+/// size was known, or retained behind a seek window).
+/// [aheadBytes] counts only cached segments after the playhead
+/// — just-played segments behind it are LRU fodder and must not
+/// block prefetch (counting total cache bytes deadlocks into
+/// demand-serial playback once the cache is full). One segment
+/// of headroom is reserved for the demand download mpv may be
+/// blocked on. Blocked prefetches are not dropped: the pump
+/// re-runs on every serve/completion, and the gate opens as
+/// the playhead consumes ahead segments.
+bool prefetchByteBudgetAllows({
+  required int aheadBytes,
+  required int prefetchInFlight,
+  required int estSegmentBytes,
+  required int cacheCapBytes,
+}) {
+  if (estSegmentBytes <= 0 || cacheCapBytes <= 0) return true;
+  final reserve = cacheCapBytes - estSegmentBytes;
+  final limit = reserve > estSegmentBytes ? reserve : estSegmentBytes;
+  return aheadBytes + (prefetchInFlight + 1) * estSegmentBytes <= limit;
+}
+
 /// Adaptive prefetch window/concurrency with hysteresis (v0.20).
 ///
 /// Target tiers follow measured aggregate bandwidth, but a tier
@@ -1590,8 +1645,46 @@ class _Session {
     baseConcurrency: _profile.prefetchConcurrency,
   );
 
-  int get _windowSize =>
-      _adaptation.window.clamp(1, _profile.prefetchMaxSegments);
+  /// Estimated segment size (bytes) from completed downloads;
+  /// 0 = unknown yet. Rises instantly to a larger segment,
+  /// decays slowly (VBR: one small segment must not reopen a
+  /// window the next large one will thrash).
+  int _estSegmentBytes = 0;
+
+  /// Index of the segment mpv most recently demanded (-1 =
+  /// none yet); ahead-of-playhead accounting starts after it.
+  int _playheadIndex = -1;
+
+  void _noteSegmentBytes(int bytes) {
+    if (bytes <= 0) return;
+    _estSegmentBytes = bytes > _estSegmentBytes
+        ? bytes
+        : (_estSegmentBytes * 0.8 + bytes * 0.2).round();
+  }
+
+  int get _windowSize => byteBoundedPrefetchWindow(
+    window: _adaptation.window.clamp(1, _profile.prefetchMaxSegments),
+    cacheCapBytes: cache.capBytes,
+    estSegmentBytes: _estSegmentBytes,
+  );
+
+  /// Cached bytes strictly after the playhead (bounded scan:
+  /// at most one max window past it — anything further was
+  /// queued under an older window and is gated by count, not
+  /// bytes, until the playhead approaches).
+  int _aheadCachedBytes() {
+    if (_estSegmentBytes <= 0) return 0;
+    var total = 0;
+    final start = _playheadIndex + 1;
+    final end = (start + _profile.prefetchMaxSegments).clamp(
+      0,
+      _lastSegments.length,
+    );
+    for (var i = start < 0 ? 0 : start; i < end; i++) {
+      total += cache.sizeOf(_lastSegments[i].toString());
+    }
+    return total;
+  }
 
   int get _concurrency =>
       _adaptation.concurrency.clamp(1, _profile.prefetchMaxConcurrency);
@@ -2037,6 +2130,7 @@ class _Session {
       positionSeconds: position.inMilliseconds / 1000,
       targetDuration: _targetDuration(_playlistText ?? ''),
     );
+    _playheadIndex = idx - 1;
     final window = _lastSegments.skip(idx).take(_windowSize).toList();
     final windowKeys = window.map((u) => u.toString()).toSet();
     _prefetchQueue.clear();
@@ -2193,6 +2287,7 @@ class _Session {
     final segs = _lastSegments;
     if (segs.isEmpty) return const [];
     final idx = segs.indexWhere((u) => u.toString() == current.toString());
+    if (idx >= 0) _playheadIndex = idx;
     if (idx < 0) {
       return isLive
           ? segs
@@ -2232,6 +2327,19 @@ class _Session {
       isLive: isLive,
     );
     while (_prefetchRunning < limit && _prefetchQueue.isNotEmpty && !closed) {
+      // Byte gate: queued far segments (queued before the
+      // segment size was known / retained behind a seek) must
+      // not download into a cache that will evict the next
+      // needed segment to hold them. Re-pumped on every
+      // serve/completion; opens as the playhead advances.
+      if (!prefetchByteBudgetAllows(
+        aheadBytes: _aheadCachedBytes(),
+        prefetchInFlight: _prefetchRunning,
+        estSegmentBytes: _estSegmentBytes,
+        cacheCapBytes: cache.capBytes,
+      )) {
+        break;
+      }
       final uri = _prefetchQueue.removeAt(0);
       // May have been fetched on-demand while queued; v0.7 re-downloaded
       // it anyway, wasting the pipe. Skip cached segments.
@@ -2413,6 +2521,7 @@ class _Session {
       }
       final body = builder.takeBytes();
       sw.stop();
+      _noteSegmentBytes(body.length);
       _noteDownload(
         body.length,
         sw.elapsedMilliseconds,

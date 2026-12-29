@@ -325,6 +325,43 @@ class PerfProfile {
   /// tighter cap; a single user-initiated browsing reply past
   /// this is broken/hostile, never a real catalog page.
   int get siteFetchMaxBytes => isSmooth ? 8 << 20 : 16 << 20;
+
+  /// Total resident chars for AppState's nested-list cache
+  /// （嵌套列表 6h TTL + ETag revalidation). It was count-capped
+  /// only (32 entries), each entry up to [configFetchMaxBytes]
+  /// of text — a theoretical ~1 GiB and a realistic tens of MiB
+  /// held for the whole session to save a re-download on a
+  /// refresh inside 6h. 12M chars standard / 6M smooth
+  /// (~12-24 / 6-12 MiB resident) still holds several whole
+  /// warehouse lists; past that the oldest are evicted and a
+  /// later refresh simply re-fetches (refresh path only, never
+  /// playback).
+  int get nestedCacheMaxChars => isSmooth ? 6 << 20 : 12 << 20;
+
+  /// Entry-count cap for the same cache (unchanged).
+  static const nestedCacheMaxEntries = 32;
+}
+
+/// How many oldest entries to evict from a cache whose entry
+/// sizes (chars, oldest first) are [entryCharsOldestFirst] so
+/// both the entry-count and total-char budgets hold. The newest
+/// entry is never evicted by the char budget alone (a single
+/// list bigger than the whole budget is kept — evicting it
+/// would just force a re-download of the list just fetched;
+/// the count cap still applies).
+int nestedCacheEvictCount(
+  List<int> entryCharsOldestFirst, {
+  required int maxEntries,
+  required int maxChars,
+}) {
+  var evict = 0;
+  var total = entryCharsOldestFirst.fold(0, (a, b) => a + b);
+  while (entryCharsOldestFirst.length - evict > maxEntries ||
+      (total > maxChars && entryCharsOldestFirst.length - evict > 1)) {
+    total -= entryCharsOldestFirst[evict];
+    evict++;
+  }
+  return evict;
 }
 
 /// Native memory snapshot (ActivityManager, channel `mochiplay/perf`

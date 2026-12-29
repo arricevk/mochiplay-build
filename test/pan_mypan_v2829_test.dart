@@ -253,8 +253,8 @@ void main() {
   });
 
   group('ANR v0.28.29', () {
-    test('resolveSiteEntry 总超时 25s', () {
-      expect(AppState.resolveSiteEntryTimeout, const Duration(seconds: 25));
+    test('resolveSiteEntry 总超时 15s', () {
+      expect(AppState.resolveSiteEntryTimeout, const Duration(seconds: 15));
     });
 
     test('ensureBeforeSpiderCallAsync isolate 落盘 + 节流', () async {

@@ -54,6 +54,23 @@ void main() {
       addTearDown(client.close);
       expect(client, isA<IOClient>());
     });
+
+    test('strict client pool tuning (credential requests)', () {
+      final client = createStrictHttpClient();
+      addTearDown(() => client.close(force: true));
+      // Was: fresh default http.Client() per CloudDriver/SMS
+      // object and per WebDAV PROPFIND (idle 15s, no connect
+      // timeout, unbounded per-host sockets, pool discarded).
+      expect(client.idleTimeout, const Duration(seconds: 90));
+      expect(client.connectionTimeout, const Duration(seconds: 10));
+      expect(client.maxConnectionsPerHost, 8);
+      expect(client.autoUncompress, isTrue);
+    });
+
+    test('shared strict client is one long-lived pool', () {
+      expect(identical(sharedStrictClient, sharedStrictClient), isTrue);
+      expect(sharedStrictClient, isA<IOClient>());
+    });
   });
 
   group('humanizeNetworkError', () {

@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
 
+import 'services/user_source_http.dart' show sharedStrictClient;
+
 /// A user-configured WebDAV server (also covers OpenList, which exposes
 /// a WebDAV endpoint).
 class WebDavServer {
@@ -105,10 +107,17 @@ class WebDavEntry {
 
 /// Minimal WebDAV client: PROPFIND browsing + recursive search.
 class WebDavClient {
-  WebDavClient(this.server, {this.extraHeaders = const {}});
+  WebDavClient(this.server, {this.extraHeaders = const {}, http.Client? client})
+    : _client = client ?? sharedStrictClient;
 
   final WebDavServer server;
   final Map<String, String> extraHeaders;
+
+  /// Shared strict pool (网络/内存复查): `request.send()` used to
+  /// create+close a fresh client per PROPFIND, so a recursive
+  /// search (up to 60 dirs, same host) paid up to 60 TLS
+  /// handshakes; now it pays one and reuses it (90s idle).
+  final http.Client _client;
 
   Map<String, String> get _headers => {
     ...extraHeaders,
@@ -127,7 +136,9 @@ class WebDavClient {
     final request = http.Request('PROPFIND', uri)
       ..headers.addAll(_headers)
       ..body = _propfindBody;
-    final streamed = await request.send().timeout(const Duration(seconds: 30));
+    final streamed = await _client
+        .send(request)
+        .timeout(const Duration(seconds: 30));
     final resp = await http.Response.fromStream(streamed);
     if (resp.statusCode == 401 || resp.statusCode == 403) {
       throw Exception('认证失败（HTTP ${resp.statusCode}），请检查账号密码');

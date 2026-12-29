@@ -246,6 +246,12 @@ class _HomeTabState extends State<HomeTab> {
           // v0.19: taller poster row, same 0.58 card aspect.
           height: 204,
           child: ListView.separated(
+            // Tier cacheExtent (was Flutter's 250 default): each
+            // off-screen card is a decoded poster, and home has
+            // one such row per source.
+            scrollCacheExtent: ScrollCacheExtent.pixels(
+              PerfProfileService.instance.current.listCacheExtent,
+            ),
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12),
             itemCount: items.length > 20 ? 20 : items.length,

@@ -42,6 +42,7 @@ void main() {
       expect(p.backgroundConcurrency, 4);
       expect(p.deepBackgroundConcurrency, 2);
       expect(p.maxConnectionsPerHost, 16);
+      expect(p.nestedCacheMaxChars, 12 << 20);
     });
 
     test('smooth parameter table unchanged (no low-end regression)', () {
@@ -63,6 +64,52 @@ void main() {
       expect(s.maxConnectionsPerHost, 8);
       // New in v0.19 (was Flutter's 250 default).
       expect(s.listCacheExtent, 120);
+      expect(s.nestedCacheMaxChars, 6 << 20);
+    });
+
+    test('nested cache eviction: count + total-char budgets', () {
+      // Under both budgets: keep all.
+      expect(
+        nestedCacheEvictCount(
+          [100, 200, 300],
+          maxEntries: 32,
+          maxChars: 12 << 20,
+        ),
+        0,
+      );
+      // Count cap (unchanged 32).
+      expect(
+        nestedCacheEvictCount(
+          List.filled(35, 10),
+          maxEntries: PerfProfile.nestedCacheMaxEntries,
+          maxChars: 12 << 20,
+        ),
+        3,
+      );
+      // Char budget: 4 x 4M chars into 12M -> evict oldest 1.
+      // (Was count-only: 32 entries x up to 32 MiB text each.)
+      expect(
+        nestedCacheEvictCount(
+          [4 << 20, 4 << 20, 4 << 20, 4 << 20],
+          maxEntries: 32,
+          maxChars: 12 << 20,
+        ),
+        1,
+      );
+      // A single oversized newest entry is kept (evicting it
+      // only forces re-downloading the list just fetched).
+      expect(
+        nestedCacheEvictCount([20 << 20], maxEntries: 32, maxChars: 12 << 20),
+        0,
+      );
+      expect(
+        nestedCacheEvictCount(
+          [20 << 20, 20 << 20],
+          maxEntries: 32,
+          maxChars: 12 << 20,
+        ),
+        1,
+      );
     });
 
     test('smooth shrinks every budget', () {

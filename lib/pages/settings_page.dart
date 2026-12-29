@@ -37,32 +37,38 @@ class SettingsPage extends StatelessWidget {
       body: MochiBackground(
         child: SafeArea(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 48),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 32),
             children: [
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back_rounded),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 36,
+                      height: 36,
+                    ),
+                    icon: const Icon(Icons.arrow_back_rounded, size: 22),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                   const Expanded(
                     child: Text(
                       '设置',
                       style: TextStyle(
-                        fontSize: 24,
+                        fontSize: 20,
                         fontWeight: FontWeight.w900,
                       ),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 5),
               _section(context, '外观', [
                 _label('主题风格（全 App）'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
+                  spacing: 8,
+                  runSpacing: 6,
                   children: [
                     for (final (style, title, sub) in [
                       (ThemeStyle.cute, 'Netflix经典', '纯黑底 · 红色强调'),
@@ -71,7 +77,7 @@ class SettingsPage extends StatelessWidget {
                       (ThemeStyle.spring, '影院黑', '近黑底 · 红色强调'),
                     ])
                       SizedBox(
-                        width: (MediaQuery.of(context).size.width - 62) / 2,
+                        width: (MediaQuery.of(context).size.width - 56) / 2,
                         child: _styleCard(
                           context,
                           title: title,
@@ -89,9 +95,9 @@ class SettingsPage extends StatelessWidget {
                   onChanged: (v) => update(s.copyWith(darkMode: v)),
                 ),
                 _label('主色调'),
-                const SizedBox(height: 10),
+                const SizedBox(height: 6),
                 Wrap(
-                  spacing: 12,
+                  spacing: 8,
                   children: [
                     for (var i = 0; i < AppSettings.accents.length; i++)
                       GestureDetector(
@@ -99,8 +105,8 @@ class SettingsPage extends StatelessWidget {
                         child: Column(
                           children: [
                             Container(
-                              width: 44,
-                              height: 44,
+                              width: 36,
+                              height: 36,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
                                 gradient: LinearGradient(
@@ -123,7 +129,7 @@ class SettingsPage extends StatelessWidget {
                                     )
                                   : null,
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 3),
                             Text(
                               AppSettings.accents[i].$1,
                               style: const TextStyle(fontSize: 11),
@@ -141,14 +147,7 @@ class SettingsPage extends StatelessWidget {
                   display: s.radiusScale.toStringAsFixed(1),
                   onChanged: (v) => update(s.copyWith(radiusScale: v)),
                 ),
-                _slider(
-                  label: '字体大小',
-                  value: s.fontScale,
-                  min: 0.85,
-                  max: 1.3,
-                  display: s.fontScale.toStringAsFixed(2),
-                  onChanged: (v) => update(s.copyWith(fontScale: v)),
-                ),
+                _fontScaleControl(context, s, update),
                 _slider(
                   label: '背景透明度（通透风）',
                   value: s.bgOpacity,
@@ -170,7 +169,7 @@ class SettingsPage extends StatelessWidget {
                   contentPadding: EdgeInsets.zero,
                   title: const Text(
                     '内容过滤模式',
-                    style: TextStyle(fontWeight: FontWeight.w800),
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
                   ),
                   subtitle: Text(
                     s.filterEnabled ? '已开启：隐藏含敏感词的标题与分组' : '已关闭：显示全部内容',
@@ -214,9 +213,9 @@ class SettingsPage extends StatelessWidget {
               ]),
               _section(context, '订阅与网络', [
                 _label('自动更新间隔'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   children: [
                     for (final (label, hours) in [
                       ('不自动', 0),
@@ -233,7 +232,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                   ],
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 _textSetting(
                   context,
                   title: '自定义 User-Agent',
@@ -284,7 +283,7 @@ class SettingsPage extends StatelessWidget {
               ]),
               _section(context, '播放', [
                 _label('播放器外观'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Row(
                   children: [
                     for (final (skin, title, sub) in [
@@ -302,15 +301,15 @@ class SettingsPage extends StatelessWidget {
                           onTap: () => update(s.copyWith(playerSkin: skin)),
                         ),
                       ),
-                      if (skin != PlayerSkin.spring) const SizedBox(width: 10),
+                      if (skin != PlayerSkin.spring) const SizedBox(width: 8),
                     ],
                   ],
                 ),
-                const SizedBox(height: 12),
-                _label('播放档位'),
                 const SizedBox(height: 8),
+                _label('播放档位'),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   children: [
                     ChoiceChip(
                       label: const Text('流畅优先（大缓冲·防卡顿）'),
@@ -326,11 +325,12 @@ class SettingsPage extends StatelessWidget {
                     ),
                   ],
                 ),
+                const SizedBox(height: 6),
                 _label('播放清晰度'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  spacing: 6,
+                  runSpacing: 6,
                   children: [
                     for (final q in PlaybackQuality.values)
                       ChoiceChip(
@@ -341,7 +341,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                   ],
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 3),
                 Text(
                   '多码率 HLS 按上限选档；单一码率源无法降低，播放页会显示实际分辨率。',
                   style: TextStyle(
@@ -359,7 +359,7 @@ class SettingsPage extends StatelessWidget {
                 ),
                 if (s.mobileDataSaver)
                   Wrap(
-                    spacing: 8,
+                    spacing: 6,
                     children: [
                       for (final q in const [
                         PlaybackQuality.p360,
@@ -373,11 +373,12 @@ class SettingsPage extends StatelessWidget {
                         ),
                     ],
                   ),
+                const SizedBox(height: 6),
                 _label('下载清晰度'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  spacing: 6,
+                  runSpacing: 6,
                   children: [
                     for (final q in DownloadQuality.values)
                       ChoiceChip(
@@ -388,10 +389,11 @@ class SettingsPage extends StatelessWidget {
                       ),
                   ],
                 ),
+                const SizedBox(height: 6),
                 _label('定时关闭'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   children: [
                     for (final m in [0, 15, 30, 60, 90])
                       ChoiceChip(
@@ -482,11 +484,11 @@ class SettingsPage extends StatelessWidget {
                   trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () => _showDiagnosticsDialog(context, state),
                 ),
-                const SizedBox(height: 12),
-                _label('解码方式'),
                 const SizedBox(height: 8),
+                _label('解码方式'),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   children: [
                     for (final (label, value) in [
                       ('硬解优先', 'auto'),
@@ -565,9 +567,9 @@ class SettingsPage extends StatelessWidget {
                       update(s.copyWith(subtitleOffsetMs: v.round())),
                 ),
                 _label('字幕颜色'),
-                const SizedBox(height: 10),
+                const SizedBox(height: 6),
                 Wrap(
-                  spacing: 12,
+                  spacing: 8,
                   children: [
                     for (final color in [
                       0xFFFFFFFF,
@@ -579,8 +581,8 @@ class SettingsPage extends StatelessWidget {
                       GestureDetector(
                         onTap: () => update(s.copyWith(subtitleColor: color)),
                         child: Container(
-                          width: 38,
-                          height: 38,
+                          width: 32,
+                          height: 32,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: Color(color),
@@ -598,9 +600,9 @@ class SettingsPage extends StatelessWidget {
               ]),
               _section(context, '流畅模式（低内存）', [
                 _label('流畅模式'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
+                  spacing: 6,
                   children: [
                     for (final (mode, label) in [
                       (SmoothMode.auto, '自动（低内存机型开启）'),
@@ -619,7 +621,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                   ],
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 FutureBuilder<DeviceMemoryInfo>(
                   future: PerfProfileService.instance.deviceInfo(),
                   builder: (_, snap) {
@@ -644,7 +646,7 @@ class SettingsPage extends StatelessWidget {
                     );
                   },
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 3),
                 Text(
                   '流畅模式为低内存机型降低图片/代理/mpv 缓存、海报解码尺寸、'
                   '预取与后台梳理并发；自动档仅在检测到低内存设备时开启，'
@@ -781,12 +783,12 @@ class SettingsPage extends StatelessWidget {
                     update(s.copyWith(spiderJsEnabled: v));
                   },
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 _label('源梳理速度（站点筛选）'),
-                const SizedBox(height: 8),
+                const SizedBox(height: 5),
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  spacing: 6,
+                  runSpacing: 6,
                   children: [
                     for (final speed in ScreeningSpeed.values)
                       ChoiceChip(
@@ -797,7 +799,7 @@ class SettingsPage extends StatelessWidget {
                       ),
                   ],
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 3),
                 Builder(
                   builder: (context) {
                     final plan = ScreeningSpeedPlan.forSpeed(s.screeningSpeed);
@@ -851,27 +853,77 @@ class SettingsPage extends StatelessWidget {
     );
   }
 
+  /// One dense theme for everything inside a section (tiles,
+  /// switches, chips, sliders) so the page packs more rows per
+  /// screen without shrinking each call site by hand. Dialogs are
+  /// opened with the page context, so they keep the normal theme.
   Widget _section(BuildContext context, String title, List<Widget> children) {
+    final theme = Theme.of(context);
+    final onSurface = theme.colorScheme.onSurface;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 18),
+      padding: const EdgeInsets.only(bottom: 10),
       child: GlassCard(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              title,
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+        child: Theme(
+          data: theme.copyWith(
+            visualDensity: VisualDensity.compact,
+            iconTheme: theme.iconTheme.copyWith(size: 20),
+            listTileTheme: theme.listTileTheme.copyWith(
+              dense: true,
+              minVerticalPadding: 2,
+              minLeadingWidth: 24,
+              horizontalTitleGap: 10,
+              contentPadding: EdgeInsets.zero,
+              titleTextStyle: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: onSurface,
+              ),
+              subtitleTextStyle: TextStyle(
+                fontSize: 12,
+                height: 1.3,
+                color: onSurface.withValues(alpha: 0.72),
+              ),
             ),
-            const SizedBox(height: 12),
-            ...children,
-          ],
+            chipTheme: theme.chipTheme.copyWith(
+              labelStyle: theme.chipTheme.labelStyle?.copyWith(fontSize: 12.5),
+              secondaryLabelStyle: theme.chipTheme.secondaryLabelStyle
+                  ?.copyWith(fontSize: 12.5),
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+            ),
+            sliderTheme: theme.sliderTheme.copyWith(
+              trackHeight: 3,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+            ),
+            switchTheme: theme.switchTheme.copyWith(
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...children,
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _label(String text) =>
-      Text(text, style: const TextStyle(fontWeight: FontWeight.w700));
+  Widget _label(String text) => Text(
+    text,
+    style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+  );
 
   Widget _styleCard(
     BuildContext context, {
@@ -882,6 +934,7 @@ class SettingsPage extends StatelessWidget {
   }) {
     return GlassCard(
       radius: 20,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -891,24 +944,29 @@ class SettingsPage extends StatelessWidget {
               Expanded(
                 child: Text(
                   title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     fontWeight: FontWeight.w900,
-                    fontSize: 16,
+                    fontSize: 14,
                   ),
                 ),
               ),
               if (selected)
                 const Icon(
                   Icons.check_circle_rounded,
+                  size: 18,
                   color: MochiColors.coral,
                 ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 2),
           Text(
             subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: 12,
+              fontSize: 11,
               color: Theme.of(context).colorScheme.onSurface
                   .withValues(alpha: 0.82),
             ),
@@ -928,7 +986,7 @@ class SettingsPage extends StatelessWidget {
     int? divisions,
   }) {
     return Padding(
-      padding: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.only(top: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -937,16 +995,110 @@ class SettingsPage extends StatelessWidget {
               Expanded(child: _label(label)),
               Text(
                 display,
-                style: const TextStyle(fontWeight: FontWeight.w800),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ],
           ),
-          Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            divisions: divisions,
-            onChanged: onChanged,
+          SizedBox(
+            height: 32,
+            child: Slider(
+              value: value.clamp(min, max),
+              min: min,
+              max: max,
+              divisions: divisions,
+              onChanged: onChanged,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Font size: named tiers for one-tap choice, a 5%-step slider
+  /// (85%–130%) for fine tuning, and a live preview line. The
+  /// value is the persisted [AppSettings.fontScale] that main
+  /// applies app-wide via textScaler; the preview multiplies it
+  /// explicitly with noScaling so it shows the absolute size.
+  Widget _fontScaleControl(
+    BuildContext context,
+    AppSettings s,
+    ValueChanged<AppSettings> update,
+  ) {
+    const tiers = [('小', 0.9), ('标准', 1.0), ('大', 1.15), ('特大', 1.3)];
+    final scale = s.fontScale.clamp(0.85, 1.3);
+    final pct = (scale * 100).round();
+    String? tierName;
+    for (final (name, value) in tiers) {
+      if ((value - scale).abs() < 0.001) tierName = name;
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(child: _label('字体大小')),
+              Text(
+                tierName == null ? '$pct%' : '$tierName · $pct%',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final (name, value) in tiers)
+                ChoiceChip(
+                  label: Text('$name ${(value * 100).round()}%'),
+                  selected: tierName == name,
+                  onSelected: (_) => update(s.copyWith(fontScale: value)),
+                ),
+            ],
+          ),
+          Row(
+            children: [
+              const Text('A', style: TextStyle(fontSize: 11)),
+              Expanded(
+                child: SizedBox(
+                  height: 32,
+                  child: Slider(
+                    value: scale,
+                    min: 0.85,
+                    max: 1.3,
+                    divisions: 9,
+                    label: '$pct%',
+                    onChanged: (v) => update(s.copyWith(fontScale: v)),
+                  ),
+                ),
+              ),
+              const Text(
+                'A',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+              ),
+            ],
+          ),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.onSurface
+                  .withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              '预览：流浪地球 · 科幻 · 4K HDR',
+              textScaler: TextScaler.noScaling,
+              style: TextStyle(fontSize: 15 * scale, height: 1.25),
+            ),
           ),
         ],
       ),

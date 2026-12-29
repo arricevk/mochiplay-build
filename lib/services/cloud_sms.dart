@@ -35,6 +35,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 import 'cloud_drives.dart';
+import 'user_source_http.dart' show sharedStrictClient;
 
 enum CloudLoginMode {
   /// In-app phone + SMS code form talking to the official endpoint.
@@ -521,7 +522,8 @@ bool cloudErrorLooksLikeExpiredLogin(Object e) {
 /// and Aliyun risk control may demand a slider (bx-umidtoken) — both
 /// surface as readable errors here; we never try to bypass the check.
 class AliyunSmsLogin {
-  AliyunSmsLogin([http.Client? client]) : _client = client ?? http.Client();
+  AliyunSmsLogin([http.Client? client])
+    : _client = client ?? sharedStrictClient;
 
   final http.Client _client;
 
@@ -692,7 +694,7 @@ class AliyunSmsLogin {
 /// one and its authUrl landed on the download-App page.
 class GuangyaSmsLogin {
   GuangyaSmsLogin([http.Client? client, String? deviceId])
-    : _client = client ?? http.Client(),
+    : _client = client ?? sharedStrictClient,
       deviceId = (deviceId != null && _isDeviceId(deviceId))
           ? deviceId.toLowerCase()
           : _randomDeviceId();

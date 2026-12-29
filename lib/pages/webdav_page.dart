@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../services/perf_profile.dart';
 import '../theme.dart';
 import '../webdav.dart';
 import '../widgets/entry_card.dart';
@@ -410,6 +411,9 @@ class _WebDavBrowsePageState extends State<WebDavBrowsePage> {
 
   Widget _entryList(List<WebDavEntry> entries, List<WebDavEntry> siblings) {
     return ListView.separated(
+      scrollCacheExtent: ScrollCacheExtent.pixels(
+        PerfProfileService.instance.current.listCacheExtent,
+      ),
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 40),
       itemCount: entries.length,
       separatorBuilder: (_, _) => const SizedBox(height: 10),

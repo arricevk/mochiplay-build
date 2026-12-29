@@ -76,6 +76,127 @@ void main() {
     });
   });
 
+  group('byte-bounded prefetch (large segments vs cache cap)', () {
+    const mib = 1024 * 1024;
+    test('typical segments keep the count window', () {
+      // 96 MiB cap, 3 MiB segments: (96*3/4)/3 = 24 >= window.
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 16,
+          cacheCapBytes: 96 * mib,
+          estSegmentBytes: 3 * mib,
+        ),
+        16,
+      );
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 24,
+          cacheCapBytes: 96 * mib,
+          estSegmentBytes: 2 * mib,
+        ),
+        24,
+      );
+      // Unknown size yet: count window stands.
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 16,
+          cacheCapBytes: 96 * mib,
+          estSegmentBytes: 0,
+        ),
+        16,
+      );
+    });
+
+    test('large segments shrink window to fit 3/4 of cap', () {
+      // Was: 16 x 8 MiB = 128 MiB into 96 MiB -> LRU evicted the
+      // next-needed segment, demand re-download thrash.
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 16,
+          cacheCapBytes: 96 * mib,
+          estSegmentBytes: 8 * mib,
+        ),
+        9,
+      );
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 24,
+          cacheCapBytes: 96 * mib,
+          estSegmentBytes: 4 * mib,
+        ),
+        18,
+      );
+      // Smooth 32 MiB cap.
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 8,
+          cacheCapBytes: 32 * mib,
+          estSegmentBytes: 4 * mib,
+        ),
+        6,
+      );
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 8,
+          cacheCapBytes: 32 * mib,
+          estSegmentBytes: 8 * mib,
+        ),
+        3,
+      );
+      // Floor of 3 even for huge segments / secondary cap.
+      expect(
+        byteBoundedPrefetchWindow(
+          window: 16,
+          cacheCapBytes: 24 * mib,
+          estSegmentBytes: 16 * mib,
+        ),
+        3,
+      );
+    });
+
+    test('byte gate reserves one segment for demand', () {
+      // Ahead 80 + 1 in flight + 1 new = 96 > 96-8 limit: block.
+      expect(
+        prefetchByteBudgetAllows(
+          aheadBytes: 80 * mib,
+          prefetchInFlight: 1,
+          estSegmentBytes: 8 * mib,
+          cacheCapBytes: 96 * mib,
+        ),
+        isFalse,
+      );
+      // Ahead 64 + 2x8 = 80 <= 88: allow.
+      expect(
+        prefetchByteBudgetAllows(
+          aheadBytes: 64 * mib,
+          prefetchInFlight: 1,
+          estSegmentBytes: 8 * mib,
+          cacheCapBytes: 96 * mib,
+        ),
+        isTrue,
+      );
+      // Unknown size / tiny cap never hard-blocks the first one.
+      expect(
+        prefetchByteBudgetAllows(
+          aheadBytes: 0,
+          prefetchInFlight: 0,
+          estSegmentBytes: 0,
+          cacheCapBytes: 96 * mib,
+        ),
+        isTrue,
+      );
+      expect(
+        prefetchByteBudgetAllows(
+          aheadBytes: 0,
+          prefetchInFlight: 0,
+          estSegmentBytes: 16 * mib,
+          cacheCapBytes: 8 * mib,
+        ),
+        isTrue,
+      );
+    });
+  });
+
   group('shouldRetrySegment', () {
     test('stall/socket/5xx/429 retry once; 4xx and own aborts do not', () {
       expect(shouldRetrySegment(attempt: 0), isTrue);
