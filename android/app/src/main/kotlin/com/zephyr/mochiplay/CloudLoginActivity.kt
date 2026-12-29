@@ -80,6 +80,18 @@ class CloudLoginActivity : Activity() {
     private var loginClickAttempts = 0
     private val handler = Handler(Looper.getMainLooper())
 
+    /** Auto-return stability gate (v0.28.8): the harvested
+     * cookie/js signature must repeat unchanged on a later poll
+     * before we finish. Login pages commonly set the marker cookie
+     * / token first and the paired segment (__puus, STOKEN, the
+     * 139 authorization companion cookies, refresh_token) a beat
+     * later; returning on first sight harvested a half credential
+     * that then failed verification or spider auth. Manual 完成
+     * bypasses the gate. The signature is only compared, never
+     * logged. */
+    private var lastAutoSignature: String? = null
+    private var lastAutoSeenAtMs = 0L
+
     private val poll = object : Runnable {
         override fun run() {
             if (finished || destroyed) return
@@ -395,6 +407,19 @@ class CloudLoginActivity : Activity() {
             cookie.split(";").any { it.trim().startsWith("$name=") && it.trim().length > name.length + 1 }
         }
 
+    /** True when [signature] was already seen >=1s ago unchanged,
+     * i.e. the page has stopped writing login cookies/tokens. */
+    private fun autoSignatureStable(signature: String): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val stable = signature == lastAutoSignature &&
+            now - lastAutoSeenAtMs >= 1000
+        if (signature != lastAutoSignature) {
+            lastAutoSignature = signature
+            lastAutoSeenAtMs = now
+        }
+        return stable
+    }
+
     /**
      * auto=true: finish only when a login marker/token is present.
      * auto=false (user tapped 完成): always return what we have and let
@@ -404,7 +429,11 @@ class CloudLoginActivity : Activity() {
         if (finished || destroyed || !::webView.isInitialized) return
         val cookie = harvestCookies()
         if (jsExtract.isEmpty()) {
-            if (!auto || hasMarkers(cookie)) finishOk(cookie, "")
+            if (!auto) {
+                finishOk(cookie, "")
+            } else if (hasMarkers(cookie) && autoSignatureStable(cookie)) {
+                finishOk(harvestCookies(), "")
+            }
             return
         }
         webView.evaluateJavascript(jsExtract) { value ->
@@ -415,8 +444,14 @@ class CloudLoginActivity : Activity() {
                 ?.replace("\\\"", "\"")
                 ?.replace("\\\\", "\\")
                 ?: ""
-            if (!auto || jsValue.isNotEmpty() || hasMarkers(cookie)) {
-                finishOk(harvestCookies(), if (jsValue == "null") "" else jsValue)
+            val cleanJs = if (jsValue == "null") "" else jsValue
+            if (!auto) {
+                finishOk(harvestCookies(), cleanJs)
+            } else if (cleanJs.isNotEmpty() || hasMarkers(cookie)) {
+                val freshCookie = harvestCookies()
+                if (autoSignatureStable(freshCookie + "\n" + cleanJs)) {
+                    finishOk(freshCookie, cleanJs)
+                }
             }
         }
     }
@@ -438,6 +473,11 @@ class CloudLoginActivity : Activity() {
         if (finished) return
         finished = true
         handler.removeCallbacks(poll)
+        // Persist whatever session cookies exist; cancelling must
+        // not silently drop a just-completed login's cookies from
+        // the WebView store (the next login attempt clears first,
+        // so this cannot resurrect a stale session as a fresh one).
+        CookieManager.getInstance().flush()
         setResult(RESULT_CANCELED)
         finish()
     }
@@ -453,6 +493,14 @@ class CloudLoginActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // Flush cookies to disk before backgrounding: session
+        // cookies (139 authorization included) otherwise live only
+        // in memory and die with the process if the user switches
+        // away mid-login (e.g. to read the SMS code).
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {
+        }
         // Stop the 1.5s login poll + page timers while backgrounded.
         handler.removeCallbacks(poll)
         if (!destroyed && ::webView.isInitialized) {

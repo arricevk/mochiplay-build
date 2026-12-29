@@ -206,9 +206,18 @@ object Prefers {
     fun getString(key: String): String = getString(key, "")
 
     @JvmStatic
-    fun getString(key: String, defaultValue: String): String =
-        prefs()?.getString(key, defaultValue)
-            ?: (memory[key] as? String) ?: defaultValue
+    fun getString(key: String, defaultValue: String): String {
+        // v0.28.8: a present-but-empty prefs value must not shadow
+        // the in-memory map. Pan sync writes memory via put()
+        // possibly before SpiderHostState.context exists (so the
+        // file write is skipped); once a context exists the old
+        // `prefs()?.getString(...) ?: memory` shape returned the
+        // empty default and the synced cookie looked unconfigured.
+        val fromPrefs = prefs()?.getString(key, null)
+        if (!fromPrefs.isNullOrEmpty()) return fromPrefs
+        return (memory[key] as? String)?.takeIf { it.isNotEmpty() }
+            ?: fromPrefs ?: defaultValue
+    }
 
     @JvmStatic
     fun getInt(key: String, defaultValue: Int): Int =

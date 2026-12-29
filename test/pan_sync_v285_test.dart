@@ -19,14 +19,15 @@ void main() {
       expect(map['Wex_baidu_cookie'], 'BDUSS=x');
     });
 
-    test('mergeExt fills JSON/empty ext, leaves URL ext verbatim', () {
+    test('mergeExt overwrites JSON ext, leaves empty/URL ext verbatim', () {
       PanConfigSync.setForTest({'quark': 'qc=1'});
-      final merged = jsonDecode(PanConfigSync.mergeExt('')) as Map;
-      expect(merged['quark'], 'qc=1');
+      // v0.28.10 MisaTV semantics: empty ext stays empty, current
+      // credential overwrites stale config values.
+      expect(PanConfigSync.mergeExt(''), '');
       final existing = jsonDecode(
-        PanConfigSync.mergeExt('{"quark":"keep","flag":["qq"]}'),
+        PanConfigSync.mergeExt('{"quark":"stale","flag":["qq"]}'),
       ) as Map;
-      expect(existing['quark'], 'keep');
+      expect(existing['quark'], 'qc=1');
       expect(existing['flag'], ['qq']);
       expect(
         PanConfigSync.mergeExt('https://example.com/ext.json'),
