@@ -1,0 +1,122 @@
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mochiplay/models.dart';
+import 'package:mochiplay/services/pan_share.dart';
+
+String enc(Object? v) => base64Encode(utf8.encode(jsonEncode(v)));
+
+void main() {
+  group('Base64-JSON pan id (v0.28.33)', () {
+    test('a=pan139 + b shareId/fileId/pwd recognised', () {
+      final id = enc({
+        'a': 'pan139',
+        'b': {
+          'shareId': 'linkAbc123',
+          'fileId': 'coFile9',
+          'pwd': 'ab12',
+          'fileName': 'movie2.mkv',
+        },
+      });
+      final info = PanShare.detect(id)!;
+      expect(info.driveId, 'mobile139');
+      expect(info.shareId, 'linkAbc123');
+      expect(info.code, 'ab12');
+      expect(info.fileId, 'coFile9');
+      expect(info.fileName, 'movie2.mkv');
+      expect(info.url, contains('shareweb'));
+    });
+
+    test('b carries share URL', () {
+      final shareUrl =
+          'https://yun.'
+          '139.com/shareweb/#/w/i/linkXyz9';
+      final info = PanShare.detect(
+        enc({
+          'a': 'pan139',
+          'b': {'shareUrl': shareUrl},
+        }),
+      )!;
+      expect(info.driveId, 'mobile139');
+      expect(info.shareId, 'linkXyz9');
+    });
+
+    test('b as bare string share id with glued code', () {
+      final info = PanShare.detect(
+        enc({'a': 'pan139', 'b': 'linkBare77|cd34'}),
+      )!;
+      expect(info.shareId, 'linkBare77');
+      expect(info.code, 'cd34');
+    });
+
+    test('drive token only names login condition', () async {
+      final info = PanShare.detect(enc({'a': 'pan139', 'b': {}}))!;
+      expect(info.driveId, 'mobile139');
+      expect(info.shareId, isEmpty);
+      final r = await PanShare.resolve(info, accounts: const []);
+      expect(r.status, PanResolveStatus.needLogin);
+      expect(r.message, contains('播放条件'));
+      expect(r.message, contains('配置中心'));
+    });
+
+    test('other drive tokens', () {
+      expect(
+        PanShare.detect(
+          enc({
+            'a': 'panquark',
+            'b': {'shareId': 'q1abc'},
+          }),
+        )!.driveId,
+        'quark',
+      );
+      expect(
+        PanShare.detect(
+          enc({
+            'a': 'panuc',
+            'b': {'shareId': 'u1abc'},
+          }),
+        )!.driveId,
+        'uc',
+      );
+      expect(PanShare.driveIdForFlag('pan139'), 'mobile139');
+      expect(PanShare.driveIdForFlag('panuc'), 'uc');
+    });
+
+    test('non-pan base64 JSON stays unrecognised', () {
+      expect(
+        PanShare.detect(
+          enc({
+            'a': 'movie',
+            'b': {'id': '12345'},
+          }),
+        ),
+        isNull,
+      );
+      expect(PanShare.detect('not-base64!!'), isNull);
+    });
+
+    test('markEpisode stamps pan markers incl fileId', () {
+      final id = enc({
+        'a': 'pan139',
+        'b': {'shareId': 'linkMark1', 'fileId': 'coMark2'},
+      });
+      final ep = PanShare.markEpisode(
+        Episode(name: 'dl', url: id, needsResolve: true),
+      );
+      expect(ep.panDriveId, 'mobile139');
+      expect(ep.panShareId, 'linkMark1');
+      expect(ep.panFileId, 'coMark2');
+      expect(ep.url, id);
+      expect(PanShare.fromEpisode(ep)!.fileId, 'coMark2');
+    });
+
+    test('unsupported message explains missing condition', () async {
+      final r = await PanShare.resolveEpisode(
+        const Episode(name: 'x', url: 'opaque-id-123'),
+        accounts: const [],
+      );
+      expect(r.status, PanResolveStatus.unsupported);
+      expect(r.message, contains('网盘标记'));
+    });
+  });
+}

@@ -1,6 +1,8 @@
 /// Cloud-drive share lines (v0.20): recognition + resolve skeleton.
 library;
 
+import 'dart:convert';
+
 import 'package:http/http.dart' as http;
 
 import '../models.dart';
@@ -17,6 +19,8 @@ class PanShareInfo {
     this.code = '',
     required this.url,
     this.flag = '',
+    this.fileId = '',
+    this.fileName = '',
   });
 
   final String driveId;
@@ -33,6 +37,12 @@ class PanShareInfo {
 
   /// Original line flag when known.
   final String flag;
+
+  /// File id/name inside the share when the line carried one
+  /// (v0.28.33 Base64-JSON pan ids); host resolution prefers that
+  /// file over the largest video in the share.
+  final String fileId;
+  final String fileName;
 
   CloudKind? get kind {
     for (final k in CloudKind.values) {
@@ -157,6 +167,11 @@ class PanShare {
   static String? driveIdForFlag(String flag) {
     final f = flag.trim().toLowerCase();
     if (f.isEmpty) return null;
+    // Spider pan tokens (v0.28.33): pan139 / panquark / panuc …
+    // appear as flags and inside Base64-JSON episode ids; the
+    // bounded-uc regex below misses panuc, so match tokens first.
+    final token = driveIdForToken(f);
+    if (token != null) return token;
     if (f.contains('夸克') || f.contains('quark')) return 'quark';
     if (f.contains('光鸭') || f.contains('guangya')) return 'guangya';
     if (f.contains('uc网盘') || RegExp(r'(^|[^a-z])uc([^a-z]|$)').hasMatch(f)) {
@@ -179,6 +194,28 @@ class PanShare {
       return 'mobile139';
     }
     return null;
+  }
+
+  /// Drive named by a spider pan token such as pan139 / panquark /
+  /// panuc / pan115 / pan123 / pan189, or a bare drive slug.
+  /// Only short token-shaped values match, so a file name that
+  /// merely contains 139 is never mistaken for a drive marker.
+  static String? driveIdForToken(String raw) {
+    final t = raw.trim().toLowerCase().replaceAll(RegExp(r'[-_\s]'), '');
+    if (t.isEmpty || t.length > 16) return null;
+    return switch (t) {
+      'pan139' || 'mobile139' || '139' || 'caiyun' || 'yidong' => 'mobile139',
+      'panquark' || 'quark' => 'quark',
+      'panuc' || 'uc' => 'uc',
+      'panali' || 'aliyun' || 'alipan' || 'ali' => 'aliyun',
+      'panbaidu' || 'baidu' => 'baidu',
+      'pan115' || '115' => 'pan115',
+      'pan123' || '123' => 'pan123',
+      'panxunlei' || 'xunlei' || 'thunder' => 'xunlei',
+      'pan189' || 'tianyi' || '189' => 'tianyi',
+      'panguangya' || 'guangya' => 'guangya',
+      _ => null,
+    };
   }
 
   static final _codeTextRe = RegExp(
@@ -235,6 +272,16 @@ class PanShare {
       }
     }
 
+    // Base64-JSON / plain-JSON pan id (v0.28.33): Wex-class
+    // spiders encode the episode id as
+    // base64({"a":"pan139","b":{"shareId":…,"fileId":…}}) — the
+    // 逸动4K 跨界人物2 line. It carries no share URL and is far
+    // longer than a bare share id, so it used to fall through to
+    // "不是网盘分享线路" after the spider demanded 配置中心 login,
+    // and the host 139 self-parse never took over.
+    final encoded = _fromEncodedId(text, flag: flag, codeHint: codeHint);
+    if (encoded != null) return encoded;
+
     // A non-pan absolute URL is an ordinary line even when the flag
     // happens to mention a drive name.
     if (text.contains('://') || text.startsWith('//')) return null;
@@ -242,6 +289,183 @@ class PanShare {
     final driveId = driveIdForFlag(flag);
     if (driveId == null) return null;
     return _fromBareId(text, driveId, flag: flag, codeHint: codeHint);
+  }
+
+  /// Decode a Base64-JSON (or plain-JSON) pan episode id.
+  ///
+  /// Shape family: `{"a":"pan139","b":{…}}` where `a` names the
+  /// drive and `b` carries the share payload — a share URL, or
+  /// shareId/linkId + pwd + fileId/coId + file name under varying
+  /// key spellings. Extraction is deliberately generic (recursive
+  /// key scan) because the exact `b` spelling differs per shell;
+  /// a drive token with no share payload still returns an info
+  /// with empty shareId so the failure can name the missing
+  /// playback condition instead of "not a pan line".
+  static PanShareInfo? _fromEncodedId(
+    String text, {
+    required String flag,
+    required String codeHint,
+  }) {
+    Object? decoded;
+    final trimmed = text.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        decoded = jsonDecode(trimmed);
+      } catch (_) {
+        return null;
+      }
+    } else {
+      if (trimmed.length < 16 ||
+          !RegExp(r'^[A-Za-z0-9+/=_-]+$').hasMatch(trimmed)) {
+        return null;
+      }
+      try {
+        var normalized = trimmed.replaceAll('-', '+').replaceAll('_', '/');
+        while (normalized.length % 4 != 0) {
+          normalized += '=';
+        }
+        final plain = utf8.decode(base64Decode(normalized)).trim();
+        if (!plain.startsWith('{') && !plain.startsWith('[')) return null;
+        decoded = jsonDecode(plain);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // Flatten every (key, scalar) pair, depth-first.
+    final pairs = <(String, String)>[];
+    void walk(Object? node, String key) {
+      if (node is Map) {
+        node.forEach((k, v) => walk(v, k.toString()));
+      } else if (node is List) {
+        for (final e in node) {
+          walk(e, key);
+        }
+      } else if (node is String || node is num) {
+        final v = node.toString().trim();
+        if (v.isNotEmpty) pairs.add((key.toLowerCase(), v));
+      }
+    }
+
+    walk(decoded, '');
+    if (pairs.isEmpty) return null;
+
+    String pick(List<String> keys) {
+      for (final k in keys) {
+        for (final (key, v) in pairs) {
+          if (key == k) return v;
+        }
+      }
+      return '';
+    }
+
+    // Drive: explicit marker keys first, then any token value,
+    // then the line flag.
+    String? driveId;
+    for (final k in [
+      'a',
+      'type',
+      'drive',
+      'pan',
+      'flag',
+      'from',
+      'source',
+      'kind',
+    ]) {
+      driveId = driveIdForToken(pick([k]));
+      if (driveId != null) break;
+    }
+    if (driveId == null) {
+      for (final (_, v) in pairs) {
+        driveId = driveIdForToken(v);
+        if (driveId != null) break;
+      }
+    }
+    driveId ??= driveIdForFlag(flag);
+    if (driveId == null) return null;
+
+    var code = pick([
+      'pwd',
+      'passcode',
+      'password',
+      'passwd',
+      'extractcode',
+      'accesscode',
+      'code2',
+    ]);
+    if (code.isEmpty) code = codeHint;
+    final fileId = pick([
+      'fileid',
+      'file_id',
+      'coid',
+      'co_id',
+      'contentid',
+      'content_id',
+      'fid',
+    ]);
+    final fileName = pick(['filename', 'file_name', 'name', 'title']);
+
+    // A share URL anywhere in the payload wins: it carries the
+    // canonical share id (+ code) in a form drivers already take.
+    for (final (_, v) in pairs) {
+      final m = _panUrlRe.firstMatch(v);
+      if (m == null) continue;
+      final info = _fromUrlText(m.group(0)!, flag: flag);
+      if (info != null && info.shareId.isNotEmpty) {
+        return PanShareInfo(
+          driveId: info.driveId,
+          shareId: info.shareId,
+          code: info.code.isNotEmpty ? info.code : code,
+          url: info.url,
+          flag: flag,
+          fileId: fileId,
+          fileName: fileName,
+        );
+      }
+    }
+
+    var shareId = pick([
+      'shareid',
+      'share_id',
+      'linkid',
+      'link_id',
+      'surl',
+      'sharecode',
+      'share_code',
+      'sharekey',
+      'share_key',
+    ]);
+    if (shareId.isEmpty) {
+      // `b` as a bare string payload: share id, optionally glued
+      // with its code as id|code / id#code.
+      final b = pick(['b', 'data', 'share', 'link']);
+      final glued = RegExp(
+        r'^([A-Za-z0-9][A-Za-z0-9_-]{3,79})[|#]([A-Za-z0-9]{3,8})$',
+      ).firstMatch(b);
+      if (glued != null) {
+        shareId = glued.group(1)!;
+        if (code.isEmpty) code = glued.group(2)!;
+      } else if (_bareIdRe.hasMatch(b) && driveIdForToken(b) == null) {
+        shareId = b;
+      }
+    }
+    // A lone `id` that is not the file id is the share id.
+    if (shareId.isEmpty) {
+      final id = pick(['id']);
+      if (id.isNotEmpty && id != fileId && driveIdForToken(id) == null) {
+        shareId = id;
+      }
+    }
+    if (shareId.contains('://')) shareId = '';
+    return PanShareInfo(
+      driveId: driveId,
+      shareId: shareId,
+      code: code,
+      url: canonicalUrl(driveId, shareId, code),
+      flag: flag,
+      fileId: fileId,
+      fileName: fileName,
+    );
   }
 
   static PanShareInfo? _fromUrlText(String urlText, {required String flag}) {
@@ -434,6 +658,10 @@ class PanShare {
                 episode.panCode,
               ),
         flag: episode.flag,
+        fileId: episode.panFileId.isNotEmpty
+            ? episode.panFileId
+            : (detected?.fileId ?? ''),
+        fileName: detected?.fileName ?? '',
       );
     }
     return detect(episode.url, flag: episode.flag);
@@ -469,6 +697,7 @@ class PanShare {
       panDriveId: info.driveId,
       panShareId: info.shareId,
       panCode: info.code.isNotEmpty ? info.code : episode.panCode,
+      panFileId: info.fileId.isNotEmpty ? info.fileId : episode.panFileId,
     );
   }
 
@@ -502,8 +731,9 @@ class PanShare {
         status: PanResolveStatus.needLogin,
         info: info,
         message:
-            '这是$label线路，需要先登录$label后才能解析播放$codeNote：'
-            '请到网盘页登录$label后重试（登录一次即可，凭据会自动同步给站点）',
+            '这是$label线路，播放条件是先登录$label$codeNote：'
+            '请到网盘页登录$label后重试，宿主会用你的登录凭据自解析，'
+            '不需要去站点配置中心再登一次',
       );
     }
     if (info.shareId.isEmpty) {
@@ -511,14 +741,20 @@ class PanShare {
         status: PanResolveStatus.failed,
         info: info,
         message:
-            '$label分享链接缺少分享 ID，宿主无法直接解析$codeNote：'
-            '这类剧集 id 不透明的线路应由站点 spider 自行解析，'
-            '请确认已在网盘页登录$label后重试，或换一条线路',
+            '这条线路只标记了$label、没带分享链接/分享 ID，'
+            '播放条件缺分享地址，宿主无从自解析$codeNote：'
+            '站点 spider 又要求配置中心登录时这条线播不了，'
+            '请换一条带分享链接的线路或换个站点',
       );
     }
     final driver = CloudDriver.of(account, client);
     try {
-      final stream = await driver.resolveShare(info.shareId, info.code);
+      final stream = await driver.resolveShare(
+        info.shareId,
+        info.code,
+        fileId: info.fileId,
+        fileName: info.fileName,
+      );
       return PanResolveResult(
         status: PanResolveStatus.ready,
         info: info,
@@ -551,7 +787,10 @@ class PanShare {
     if (info == null) {
       return const PanResolveResult(
         status: PanResolveStatus.unsupported,
-        message: '这条线路不是网盘分享线路',
+        message:
+            '这条线路没有可识别的网盘分享链接或网盘标记'
+            '（如 pan139），宿主无法接管解析，只能靠站点 spider；'
+            'spider 报错时请换线路或换站点',
       );
     }
     return resolve(info, accounts: accounts, client: client);

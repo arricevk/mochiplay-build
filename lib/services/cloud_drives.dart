@@ -377,7 +377,12 @@ abstract class CloudDriver {
   /// download URL), the host-side equivalent of what catvod pan
   /// spiders do inside playerContent. Drivers without a wired
   /// share flow throw a readable unsupported error.
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     throw Exception('${account.kind.label}分享解析尚未接通');
   }
 
@@ -779,7 +784,12 @@ class AliyunDriver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     await _ensure();
     // Share token (anonymous endpoint, code may be empty).
     final tr = await req(
@@ -984,7 +994,12 @@ class QuarkDriver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     // Share token.
     final tr = await req(
       'POST',
@@ -1203,7 +1218,12 @@ class Pan115Driver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     // Anonymous snap listing; folders recurse by cid.
     CloudFile? best;
     final queue = <String>['0'];
@@ -1437,7 +1457,12 @@ class TianyiDriver extends CloudDriver {
   /// (/web/share?code=<code> or /t/<code>); [code] is the
   /// extraction/access code.
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     final shareCode = shareId.trim();
     final accessCode = code.trim();
     final noCache = DateTime.now().millisecondsSinceEpoch;
@@ -1645,7 +1670,12 @@ class BaiduDriver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     // surl in /s/1xxxx form; verify wants it without the leading 1.
     final surl = shareId.startsWith('1') ? shareId.substring(1) : shareId;
     var cookie = account.credential;
@@ -2152,7 +2182,12 @@ class Pan123Driver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     ({CloudFile file, String etag, String s3keyFlag})? best;
     final queue = <String>['0'];
     var visited = 0;
@@ -2860,13 +2895,19 @@ class Mobile139Driver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     final account139 = mobile139AccountOf(account.credential);
     if (_token.isEmpty || account139.isEmpty) {
       throw Exception('移动云盘未登录或 authorization 已失效，请到网盘页重新登录移动云盘');
     }
     await _maybeRefresh();
     Pan139ShareEntry? best;
+    var bestMatched = false;
     final queue = <String>['root'];
     var visited = 0;
     while (queue.isNotEmpty && visited < 20) {
@@ -2898,9 +2939,33 @@ class Mobile139Driver extends CloudDriver {
             isDirectory: false,
             size: e.size,
           );
-          if (f.isVideo && (best == null || e.size > best.size)) best = e;
+          // v0.28.33: a Base64-JSON pan139 id names the exact
+          // file (fileId/fileName); prefer it over the largest
+          // video, which in a multi-episode share is the wrong
+          // episode. Exact id beats name, name beats size.
+          final exact = fileId.isNotEmpty && e.id == fileId;
+          final named =
+              fileName.isNotEmpty &&
+              (e.name == fileName || e.name.contains(fileName));
+          if (exact) {
+            best = e;
+            bestMatched = true;
+          } else if (named && !bestMatched) {
+            best = e;
+            bestMatched = true;
+          } else if (f.isVideo &&
+              !bestMatched &&
+              (best == null || e.size > best.size)) {
+            best = e;
+          }
         }
       }
+    }
+    if (best == null && fileId.isNotEmpty) {
+      // Named file not in the listing pages walked (deep folder /
+      // listing shape drift): ask for its download link directly
+      // by coId instead of giving up.
+      best = Pan139ShareEntry(id: fileId, name: fileName, isDirectory: false);
     }
     if (best == null) {
       throw Exception('移动云盘分享里没有可播放的视频文件（或提取码错误）');
@@ -3741,7 +3806,12 @@ class XunleiDriver extends CloudDriver {
   /// the chosen file into the user's drive, take its link, then
   /// batch-delete the temporary copy (signed link survives).
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     await _ensure();
     XlShareEntry? best;
     var passCodeToken = '';
@@ -4053,7 +4123,12 @@ class UcDriver extends CloudDriver {
   }
 
   @override
-  Future<CloudStream> resolveShare(String shareId, String code) async {
+  Future<CloudStream> resolveShare(
+    String shareId,
+    String code, {
+    String fileId = '',
+    String fileName = '',
+  }) async {
     final tj = await _call(
       'POST',
       '/share/sharepage/token?$_q',

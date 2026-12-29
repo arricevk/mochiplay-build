@@ -41,6 +41,7 @@ class Episode {
     this.panDriveId = '',
     this.panShareId = '',
     this.panCode = '',
+    this.panFileId = '',
   });
   final String name;
   final String url;
@@ -77,6 +78,11 @@ class Episode {
   /// 提取码/访问码 when the link or surrounding text carried one.
   final String panCode;
 
+  /// File id inside the share when the line carried one (v0.28.33:
+  /// Base64-JSON pan ids like {"a":"pan139","b":{...fileId}}), so
+  /// host resolution picks that file instead of the largest video.
+  final String panFileId;
+
   bool get isPanShare => panDriveId.isNotEmpty;
 
   List<String> get lines => [url, ...alternates.where((u) => u != url)];
@@ -91,6 +97,7 @@ class Episode {
     String? panDriveId,
     String? panShareId,
     String? panCode,
+    String? panFileId,
   }) => Episode(
     name: name ?? this.name,
     url: url ?? this.url,
@@ -101,6 +108,7 @@ class Episode {
     panDriveId: panDriveId ?? this.panDriveId,
     panShareId: panShareId ?? this.panShareId,
     panCode: panCode ?? this.panCode,
+    panFileId: panFileId ?? this.panFileId,
   );
 
   Map<String, dynamic> toJson() => {
@@ -113,6 +121,7 @@ class Episode {
     if (panDriveId.isNotEmpty) 'panDriveId': panDriveId,
     if (panShareId.isNotEmpty) 'panShareId': panShareId,
     if (panCode.isNotEmpty) 'panCode': panCode,
+    if (panFileId.isNotEmpty) 'panFileId': panFileId,
   };
   factory Episode.fromJson(Map<String, dynamic> j) => Episode(
     name: _str(j, 'name', '播放'),
@@ -127,6 +136,7 @@ class Episode {
     panDriveId: _str(j, 'panDriveId'),
     panShareId: _str(j, 'panShareId'),
     panCode: _str(j, 'panCode'),
+    panFileId: _str(j, 'panFileId'),
   );
 }
 
