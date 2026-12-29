@@ -120,7 +120,7 @@ void main() {
     });
 
     test('no direct link / bad payload / fallback truncation', () {
-      expect(humanizeNetworkError(Exception('解析接口没有返回直链')), '没有返回直链');
+      expect(humanizeNetworkError(Exception('解析接口没有返回直链')), contains('没有返回直链'));
       expect(
         humanizeNetworkError(const FormatException('bad json')),
         contains('看不懂'),

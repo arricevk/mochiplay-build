@@ -714,7 +714,12 @@ class PanConfigSync {
   /// auth-retry (rewriteSyncFile) and manual resync clear the
   /// stamp, so a real change still re-asserts immediately, and
   /// native still re-asserts prefs from the sync file per call.
-  static const ensureThrottle = Duration(seconds: 30);
+  // v0.28.35: 30s was still a full six-channel rewrite every
+  // few serial background calls (pan-channels in every log
+  // segment). Signature-unchanged credentials now re-assert at
+  // most every 5 minutes; any login/logout/rotation clears the
+  // stamp via update(), and native re-asserts prefs per call.
+  static const ensureThrottle = Duration(minutes: 5);
   static DateTime? _lastEnsureAt;
   static String? _lastEnsureSignature;
 

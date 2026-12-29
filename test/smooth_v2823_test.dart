@@ -26,7 +26,7 @@ void main() {
     if (appDir.existsSync()) await appDir.delete(recursive: true);
   });
 
-  test('ensure throttles repeat full syncs within 30s', () {
+  test('ensure throttles repeat full syncs within 5min (v0.28.35)', () {
     final t0 = DateTime(2026, 12, 28, 23);
     final first = PanConfigSync.ensureBeforeSpiderCall(now: t0);
     expect(first, isNotNull);
@@ -40,7 +40,7 @@ void main() {
     );
     expect(cookie.readAsStringSync(), 'corrupted');
     PanConfigSync.ensureBeforeSpiderCall(
-      now: t0.add(const Duration(seconds: 31)),
+      now: t0.add(const Duration(seconds: 301)),
     );
     expect(cookie.readAsStringSync(), contains('__pus=A'));
   });

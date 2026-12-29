@@ -149,7 +149,11 @@ String humanizeNetworkError(Object error) {
     };
   }
   if (lower.contains('没有返回直链') || lower.contains('未返回')) {
-    return '没有返回直链';
+    // v0.28.35: keep the interface code/message tail — collapsing
+    // to a bare 「没有返回直链」 hid which 139 call failed and why.
+    var msg = raw.replaceFirst('Exception: ', '').trim();
+    if (msg.length > 160) msg = '${msg.substring(0, 160)}…';
+    return msg.isEmpty ? '没有返回直链' : msg;
   }
   if (lower.contains('formatexception') || lower.contains('json')) {
     return '返回内容看不懂（不是有效的解析结果）';

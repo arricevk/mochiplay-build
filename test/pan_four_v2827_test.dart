@@ -184,7 +184,8 @@ void main() {
         throwsA(
           predicate(
             (e) =>
-                e.toString().contains('分享解析失败') &&
+                e.toString().contains('分享列目录失败') &&
+                e.toString().contains('code=') &&
                 !e.toString().contains('尚未接通'),
           ),
         ),

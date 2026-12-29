@@ -54,6 +54,8 @@ class CodeExecGuard {
     this.maxQueued = 32,
     this.acquireTimeout = const Duration(seconds: 12),
     this.interactiveAcquireTimeout = const Duration(seconds: 45),
+    this.interactivePause = Duration.zero,
+    this.maxBackgroundQueued,
   });
 
   /// Human label for error messages, e.g. `spider jar`.
@@ -67,8 +69,23 @@ class CodeExecGuard {
   /// the user sees the normal loading state, not 「正忙」.
   final Duration interactiveAcquireTimeout;
 
+  /// v0.28.35: after an interactive call finishes, background
+  /// work stays paused this long. A tap usually leads to another
+  /// tap (detail -> play -> switch line); restarting a serial
+  /// Guard preload chain in between was the ANR suspect in the
+  /// 12:45 log (background home/category calls + pan-channels
+  /// full rewrites while 获取播放地址 was up).
+  final Duration interactivePause;
+
+  /// Cap on queued background waiters (null = [maxQueued]).
+  /// Excess background work is dropped, never queued stale.
+  final int? maxBackgroundQueued;
+
   int _running = 0;
   int _runningBackground = 0;
+  int _runningInteractive = 0;
+  DateTime? _lastInteractiveEnd;
+  Timer? _pauseTimer;
   final List<_Waiter> _waiters = [];
 
   /// Keys (jar identities) with an execution in flight (v0.28.11).
@@ -118,10 +135,17 @@ class CodeExecGuard {
     if (_running >= maxConcurrent) return false;
     if (key != null && _runningKeys.contains(key)) return false;
     if (!background) return true;
-    // Background yields: never start while a user call waits,
-    // and during screening hold at most the tightened cap so
-    // the reserved slot stays free for the user.
-    if (_interactiveWaiting) return false;
+    // Background yields: never start while a user call waits
+    // or runs, nor during the post-interaction pause, and
+    // during screening hold at most the tightened cap so the
+    // reserved slot stays free for the user.
+    if (_interactiveWaiting || _runningInteractive > 0) return false;
+    final lastEnd = _lastInteractiveEnd;
+    if (interactivePause > Duration.zero &&
+        lastEnd != null &&
+        DateTime.now().difference(lastEnd) < interactivePause) {
+      return false;
+    }
     return _runningBackground < _backgroundCap &&
         _running < _backgroundCap;
   }
@@ -129,7 +153,11 @@ class CodeExecGuard {
   void _grant(_Waiter w) {
     w.granted = true;
     _running++;
-    if (w.background) _runningBackground++;
+    if (w.background) {
+      _runningBackground++;
+    } else {
+      _runningInteractive++;
+    }
     if (w.key != null) _runningKeys.add(w.key!);
     w.completer.complete();
   }
@@ -194,11 +222,17 @@ class CodeExecGuard {
   Future<void> _acquire(bool background, String? key, [int? epoch]) async {
     if (_waiters.isEmpty && _canStart(background, key)) {
       _running++;
-      if (background) _runningBackground++;
+      if (background) {
+        _runningBackground++;
+      } else {
+        _runningInteractive++;
+      }
       if (key != null) _runningKeys.add(key);
       return;
     }
-    if (background && _waiters.length >= maxQueued) {
+    if (background &&
+        _waiters.where((w) => w.background).length >=
+            (maxBackgroundQueued ?? maxQueued)) {
       throw Exception('$label 排队过多，请稍后再试（已限制并发以防闪退）');
     }
     final waiter = _Waiter(background: background, key: key, epoch: epoch);
@@ -226,7 +260,17 @@ class CodeExecGuard {
 
   void _release(bool background, [String? key]) {
     if (_running > 0) _running--;
-    if (background && _runningBackground > 0) _runningBackground--;
+    if (background) {
+      if (_runningBackground > 0) _runningBackground--;
+    } else {
+      if (_runningInteractive > 0) _runningInteractive--;
+      _lastInteractiveEnd = DateTime.now();
+      if (interactivePause > Duration.zero &&
+          _waiters.any((w) => w.background)) {
+        _pauseTimer?.cancel();
+        _pauseTimer = Timer(interactivePause, _pump);
+      }
+    }
     if (key != null) _runningKeys.remove(key);
     _pump();
   }
@@ -260,6 +304,12 @@ abstract final class CodeExecGuards {
     // v0.28.23: queued background work gives up after 6s instead
     // of piling stale site probes ahead of the user.
     acquireTimeout: Duration(seconds: 6),
+    // v0.28.35: background Guard preload/screening pauses while
+    // the user interacts and for 4s after; at most 8 background
+    // calls queue (the rest drop as stale instead of forming a
+    // serial home/category chain behind 获取播放地址).
+    interactivePause: Duration(seconds: 4),
+    maxBackgroundQueued: 8,
   );
   static final drpy = CodeExecGuard(label: 'drpy JS');
 

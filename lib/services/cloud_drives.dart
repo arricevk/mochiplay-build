@@ -25,6 +25,7 @@ import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
+import 'error_log.dart';
 import 'pan123_self.dart';
 import 'user_source_http.dart' show sharedStrictClient;
 import 'pan139_self.dart';
@@ -2874,25 +2875,131 @@ class Mobile139Driver extends CloudDriver {
   /// Guest lists the share; the logged-in account fetches the
   /// original-quality link via dlFromOutLinkV3, preview URL as
   /// fallback. No spider credential involved.
+  ///
+  /// v0.28.35 （逸动 pan139 已提取分享却没返回直链）: the old
+  /// chain sent only the OpenList base64 Authorization form,
+  /// let a dlFromOutLinkV3 exception skip the presentURL
+  /// fallback entirely, and the friendly-error mapper then
+  /// collapsed everything to 「没有返回直链」 with no code.
+  /// Now: shareId normalised from URL/fragment/glued forms,
+  /// both Authorization forms (+ guest for listing) tried,
+  /// download and content-info both attempted with their
+  /// code/message collected, and the final error carries
+  /// shareId length + every interface code/message.
+  static String normalizeShareId(String raw) {
+    var v = raw.trim();
+    if (v.isEmpty) return '';
+    // Glued id|code / id#code: keep the id half.
+    final glued = RegExp(r'^([A-Za-z0-9][A-Za-z0-9_-]{3,79})[|#]').firstMatch(v);
+    if (glued != null && !v.contains('://')) return glued.group(1)!;
+    if (v.contains('139.com') || v.contains('://') || v.contains('#/')) {
+      final uri = Uri.tryParse(v.contains('://') ? v : 'https://$v');
+      if (uri != null) {
+        for (final key in ['linkID', 'linkId', 'shareId', 'share_id', 'surl']) {
+          final q = uri.queryParameters[key]?.trim() ?? '';
+          if (q.isNotEmpty) return q;
+        }
+        final frag = uri.fragment.split('?').first;
+        final segs = [
+          for (final x in [...uri.pathSegments, ...frag.split('/')])
+            if (x.trim().isNotEmpty) x.trim(),
+        ];
+        for (var i = 0; i + 1 < segs.length; i++) {
+          if (segs[i] == 'i' || segs[i] == 's' || segs[i] == 'w') {
+            final cand = segs[i + 1];
+            if (cand.length >= 4 && !cand.contains('.')) return cand;
+          }
+        }
+        for (final seg in segs.reversed) {
+          if (seg.length >= 4 &&
+              !seg.contains('.') &&
+              !const {'shareweb', 'share', 'web', 'list'}.contains(seg)) {
+            return seg;
+          }
+        }
+      }
+    }
+    // Bare id: strip any trailing query/fragment noise.
+    return v.split(RegExp(r'[?#\s]')).first;
+  }
+
   Future<Map<String, dynamic>> _shareCall(
     String path,
-    Map<String, Object?> bodyMap,
-  ) async {
-    final r = await req(
-      'POST',
-      Uri.parse('$pan139ShareBaseUrl$path'),
-      headers: pan139ShareHeaders(credential: _token),
-      body: pan139ShareEncryptBody(bodyMap),
-    );
-    final text = utf8.decode(r.bodyBytes, allowMalformed: true).trim();
-    if (r.statusCode >= 400) {
-      throw Exception('移动云盘分享解析失败：HTTP ${r.statusCode}');
+    Map<String, Object?> bodyMap, {
+    required String what,
+    bool guestOk = false,
+  }) async {
+    final errors = <String>[];
+    // Cached/working form first, then the other; guest last
+    // for listing (share list is guest-readable, and a form
+    // the share host rejects must not mask a readable share).
+    final attempts = <(String, Map<String, String>)>[
+      for (final form in _forms)
+        (
+          form.name,
+          pan139ShareHeaders(credential: _token, form: form),
+        ),
+      if (guestOk) ('guest', pan139ShareHeaders()),
+    ];
+    for (final (formName, headers) in attempts) {
+      try {
+        final r = await req(
+          'POST',
+          Uri.parse('$pan139ShareBaseUrl$path'),
+          headers: headers,
+          body: pan139ShareEncryptBody(bodyMap),
+        );
+        final text = utf8.decode(r.bodyBytes, allowMalformed: true).trim();
+        if (r.statusCode >= 400) {
+          errors.add('$formName: HTTP ${r.statusCode}');
+          continue;
+        }
+        if (text.isEmpty) {
+          errors.add('$formName: 空响应');
+          continue;
+        }
+        final String plain;
+        try {
+          plain = pan139ShareDecryptBody(text);
+        } catch (e) {
+          errors.add('$formName: 响应解密失败（len=${text.length}）');
+          continue;
+        }
+        final decoded = jsonDecode(plain);
+        if (decoded is! Map) {
+          errors.add('$formName: 返回格式异常');
+          continue;
+        }
+        final j = decoded.cast<String, dynamic>();
+        // A business rejection under one form may succeed
+        // under the other; only return early on success or
+        // when this is the last attempt.
+        final success = j['success'] == true ||
+            (j['code']?.toString() ?? '') == '0' ||
+            (j['code']?.toString() ?? '').isEmpty;
+        if (success || formName == attempts.last.$1) {
+          if (success && formName != 'guest') {
+            _cacheForm(
+              formName == Pan139AuthorizationForm.plainPc.name
+                  ? Pan139AuthorizationForm.plainPc
+                  : Pan139AuthorizationForm.openListBase64,
+            );
+          }
+          return j;
+        }
+        errors.add(
+          '$formName: code=${j['code']} ${j['message'] ?? ''}'.trim(),
+        );
+      } catch (e) {
+        errors.add('$formName: $e');
+      }
     }
-    final plain = pan139ShareDecryptBody(text);
-    final decoded = jsonDecode(plain);
-    if (decoded is! Map) throw Exception('移动云盘分享解析失败：返回格式异常');
-    return decoded.cast<String, dynamic>();
+    throw Exception('移动云盘$what失败：${errors.join('；')}');
   }
+
+  static String _shareErr(String what, String code, String message) =>
+      '$what code=${code.isEmpty ? '?' : code}'
+      '${message.isEmpty ? '' : ' $message'}';
 
   @override
   Future<CloudStream> resolveShare(
@@ -2906,9 +3013,23 @@ class Mobile139Driver extends CloudDriver {
       throw Exception('移动云盘未登录或 authorization 已失效，请到网盘页重新登录移动云盘');
     }
     await _maybeRefresh();
+    final linkId = normalizeShareId(shareId);
+    if (linkId.isEmpty) {
+      throw Exception(
+        '移动云盘分享解析失败：分享 ID 为空（原始长度 ${shareId.length}），'
+        '线路没带可用的分享地址',
+      );
+    }
+    ErrorLog.breadcrumb(
+      'pan139-share',
+      'resolve shareIdLen=${linkId.length} codeLen=${code.length} '
+          'fileIdLen=${fileId.length} fileNameLen=${fileName.length}',
+    );
     Pan139ShareEntry? best;
     var bestMatched = false;
+    var entryCount = 0;
     final queue = <String>['root'];
+    final seenParents = <String>{'root'};
     var visited = 0;
     while (queue.isNotEmpty && visited < 20) {
       final parent = queue.removeAt(0);
@@ -2917,21 +3038,24 @@ class Mobile139Driver extends CloudDriver {
         pan139ShareListPath,
         pan139ShareListBody(
           account: account139,
-          linkId: shareId,
+          linkId: linkId,
           passwd: code,
           pCaID: parent,
         ),
+        what: '分享列目录',
+        guestOk: true,
       );
       final list = pan139ParseShareList(j);
+      entryCount += list.entries.length;
       if (!list.success && list.entries.isEmpty) {
         throw Exception(
-          '移动云盘分享解析失败${list.message.isEmpty ? '' : '：${list.message}'}'
-          '（提取码错误或分享已失效）',
+          '移动云盘分享列目录失败：${_shareErr('getOutLinkInfoV6', list.code, list.message)}'
+          '（shareIdLen=${linkId.length}，提取码错误或分享已失效）',
         );
       }
       for (final e in list.entries) {
         if (e.isDirectory) {
-          queue.add(e.id);
+          if (e.id.isNotEmpty && seenParents.add(e.id)) queue.add(e.id);
         } else {
           final f = CloudFile(
             id: e.id,
@@ -2939,10 +3063,6 @@ class Mobile139Driver extends CloudDriver {
             isDirectory: false,
             size: e.size,
           );
-          // v0.28.33: a Base64-JSON pan139 id names the exact
-          // file (fileId/fileName); prefer it over the largest
-          // video, which in a multi-episode share is the wrong
-          // episode. Exact id beats name, name beats size.
           final exact = fileId.isNotEmpty && e.id == fileId;
           final named =
               fileName.isNotEmpty &&
@@ -2960,55 +3080,78 @@ class Mobile139Driver extends CloudDriver {
           }
         }
       }
+      if (bestMatched) break;
     }
     if (best == null && fileId.isNotEmpty) {
-      // Named file not in the listing pages walked (deep folder /
-      // listing shape drift): ask for its download link directly
-      // by coId instead of giving up.
       best = Pan139ShareEntry(id: fileId, name: fileName, isDirectory: false);
     }
     if (best == null) {
-      throw Exception('移动云盘分享里没有可播放的视频文件（或提取码错误）');
-    }
-    final chosen = best;
-    if (chosen.downloadUrl.isNotEmpty) {
-      return CloudStream(chosen.downloadUrl, {'User-Agent': _ua});
-    }
-    final dj = await _shareCall(
-      pan139ShareDownloadPath,
-      pan139ShareDownloadBody(
-        account: account139,
-        linkId: shareId,
-        passwd: code,
-        coIds: [chosen.id],
-      ),
-    );
-    final download = pan139ParseShareDownload(dj);
-    if (download.bestUrl.isNotEmpty) {
-      return CloudStream(download.bestUrl, {'User-Agent': _ua});
-    }
-    // Preview-link fallback (presentURL) when the original link
-    // is withheld.
-    final cj = await _shareCall(
-      pan139ShareContentInfoPath,
-      pan139ShareContentInfoBody(
-        account: account139,
-        linkId: shareId,
-        passwd: code,
-        contentId: chosen.id,
-      ),
-    );
-    final info = pan139ParseShareContentInfo(cj);
-    final url = info.cdnDownloadUrl.isNotEmpty
-        ? info.cdnDownloadUrl
-        : info.presentUrl;
-    if (url.isEmpty) {
       throw Exception(
-        '移动云盘分享解析失败：未返回直链'
-        '${download.message.isEmpty ? '' : '（${download.message}）'}',
+        '移动云盘分享里没有可播放的视频文件'
+        '（shareIdLen=${linkId.length}，已遍历 $visited 个目录、'
+        '条目 $entryCount 个，或提取码错误）',
       );
     }
-    return CloudStream(url, {'User-Agent': _ua});
+    final chosen = best;
+    const streamHeaders = {
+      'User-Agent': pan139ShareUserAgent,
+      'Referer': 'https://yun.139.com/',
+    };
+    if (chosen.downloadUrl.isNotEmpty) {
+      return CloudStream(chosen.downloadUrl, streamHeaders);
+    }
+    // Both link interfaces attempted; neither may skip the
+    // other by throwing (v0.28.35).
+    final errors = <String>[];
+    try {
+      final dj = await _shareCall(
+        pan139ShareDownloadPath,
+        pan139ShareDownloadBody(
+          account: account139,
+          linkId: linkId,
+          passwd: code,
+          coIds: [chosen.id],
+        ),
+        what: '分享取直链',
+      );
+      final download = pan139ParseShareDownload(dj);
+      if (download.bestUrl.isNotEmpty) {
+        return CloudStream(download.bestUrl, streamHeaders);
+      }
+      errors.add(_shareErr('dlFromOutLinkV3', download.code, download.message));
+    } catch (e) {
+      errors.add('dlFromOutLinkV3 $e');
+    }
+    if (chosen.presentUrl.isNotEmpty) {
+      return CloudStream(chosen.presentUrl, streamHeaders);
+    }
+    try {
+      final cj = await _shareCall(
+        pan139ShareContentInfoPath,
+        pan139ShareContentInfoBody(
+          account: account139,
+          linkId: linkId,
+          passwd: code,
+          contentId: chosen.id,
+        ),
+        what: '分享预览链',
+        guestOk: true,
+      );
+      final info = pan139ParseShareContentInfo(cj);
+      final url = info.cdnDownloadUrl.isNotEmpty
+          ? info.cdnDownloadUrl
+          : info.presentUrl;
+      if (url.isNotEmpty) return CloudStream(url, streamHeaders);
+      errors.add(
+        _shareErr('getContentInfoFromOutLink', info.code, info.message),
+      );
+    } catch (e) {
+      errors.add('getContentInfoFromOutLink $e');
+    }
+    throw Exception(
+      '移动云盘分享解析未返回直链（shareIdLen=${linkId.length}，'
+      'coIdLen=${chosen.id.length}）：${errors.join('；')}',
+    );
   }
 }
 
