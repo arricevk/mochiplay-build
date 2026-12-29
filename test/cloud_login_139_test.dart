@@ -119,6 +119,19 @@ void main() {
         Map<String, String>? seenHeaders;
         Map<String, dynamic>? seenBody;
         final client = MockClient((req) async {
+          // v0.28.30: route policy first, then signed personal list.
+          if (req.url.path.contains('qryRoutePolicy')) {
+            return _json({
+              'data': {
+                'routePolicyList': [
+                  {
+                    'modName': 'personal',
+                    'httpsUrl': 'https://personal-kd-njs.yun.139.com/hcy',
+                  },
+                ],
+              },
+            });
+          }
           seenHeaders = req.headers;
           seenBody = jsonDecode(req.body) as Map<String, dynamic>;
           expect(req.url.host, 'personal-kd-njs.yun.139.com');
@@ -140,7 +153,9 @@ void main() {
         );
         final account = await driver.login();
         expect(account.credential, _cookie);
-        expect(seenHeaders?['Authorization'], 'Basic $_token');
+        expect(seenHeaders?['Authorization'],
+            'Basic ${base64Encode(utf8.encode(_token))}');
+        expect(seenHeaders?['Mcloud-Sign'], isNotEmpty);
         expect(seenBody?['parentFileId'], '/');
 
         final files = await driver.list(driver.rootId);

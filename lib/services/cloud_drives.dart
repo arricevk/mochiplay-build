@@ -25,6 +25,10 @@ import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
+import 'pan123_self.dart';
+import 'pan139_self.dart';
+import 'xunlei_self.dart';
+
 enum CloudKind {
   aliyun,
   quark,
@@ -1870,34 +1874,48 @@ class Pan123Driver extends CloudDriver {
     await login();
   }
 
-  CloudFile _file(Map e) => CloudFile(
-    id: e['FileId'].toString(),
-    name: e['FileName'].toString(),
-    isDirectory: e['Type'] == 1,
-    size: (e['Size'] as num?)?.toInt() ?? 0,
-  );
+  CloudFile _file(Map e) {
+    final entry = Pan123Entry.fromJson(e);
+    return CloudFile(
+      id: '${entry.fileId}',
+      name: entry.name,
+      isDirectory: entry.isDirectory,
+      size: entry.size,
+      // etag/s3keyFlag must round-trip into download_info
+      // (v0.28.30); pickCode carries them through episode URLs.
+      pickCode: entry.encodePick(),
+    );
+  }
 
   @override
   Future<List<CloudFile>> list(String parentId) async {
     final files = <CloudFile>[];
     for (var page = 1; page <= 10; page++) {
+      final uri = Uri.parse('https://yun.123pan.com/b/api/file/list/new')
+          .replace(
+            queryParameters: pan123PersonalListQuery(
+              parentFileId: parentId,
+              page: page,
+            ),
+          );
       final j = await _api(
         '读取目录',
-        () => req(
-          'GET',
-          _signed(
-            'https://yun.123pan.com/b/api/file/list/new?driveId=0&limit=100'
-            '&next=0&orderBy=file_id&orderDirection=desc'
-            '&parentFileId=$parentId&trashed=false&Page=$page'
-            '&OnlyLookAbnormalFile=0&event=homeListFile&operateType=4'
-            '&inDirectSpace=false',
-          ),
-          headers: _h,
+        () => req('GET', pan123SignedUri(uri), headers: _h),
+      );
+      final parsed = pan123ParsePage(j);
+      files.addAll(
+        parsed.entries.map(
+          (e) => _file({
+            'FileId': e.fileId,
+            'FileName': e.name,
+            'Size': e.size,
+            'Type': e.type,
+            'Etag': e.etag,
+            'S3KeyFlag': e.s3keyFlag,
+          }),
         ),
       );
-      final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
-      files.addAll(list.whereType<Map>().map(_file));
-      if (list.length < 100) break;
+      if (!parsed.hasMore) break;
     }
     return files;
   }
@@ -1954,15 +1972,17 @@ class Pan123Driver extends CloudDriver {
         'POST',
         _signed('https://yun.123pan.com/b/api/file/download_info'),
         headers: _h,
-        body: jsonEncode({
-          'driveId': 0,
-          'fileId': int.tryParse(file.id) ?? file.id,
-          'type': 0,
-          'fileName': file.name,
-          'etag': '',
-          's3keyFlag': '',
-          'size': file.size,
-        }),
+        body: jsonEncode(
+          pan123DownloadInfoBody(
+            Pan123Entry.decodePick(file.pickCode) ??
+                Pan123Entry(
+                  fileId: int.tryParse(file.id) ?? 0,
+                  name: file.name,
+                  size: file.size,
+                  type: 0,
+                ),
+          ),
+        ),
       ),
     );
     var url = _directUrl(j);
@@ -1983,36 +2003,43 @@ class Pan123Driver extends CloudDriver {
     while (queue.isNotEmpty && visited < 20) {
       final parent = queue.removeAt(0);
       visited++;
-      // Parameter set aligned with the web share page (v0.28.27):
-      // event/operateType/inDirectSpace included, SharePwd always
-      // sent (empty when the share has no extraction code).
-      final j = await _api(
-        '123 分享解析',
-        () => req(
-          'GET',
-          _signed(
-            'https://yun.123pan.com/b/api/share/get?limit=100&next=1'
-            '&orderBy=file_id&orderDirection=desc'
-            '&shareKey=${Uri.encodeQueryComponent(shareId)}'
-            '&ParentFileId=$parent&Page=1'
-            '&SharePwd=${Uri.encodeQueryComponent(code)}'
-            '&event=homeListFile&operateType=1&inDirectSpace=false',
-          ),
-          headers: _h,
-        ),
-      );
-      final list = (j['data'] as Map?)?['InfoList'] as List? ?? const [];
-      for (final e in list.whereType<Map>()) {
-        final f = _file(e);
-        if (f.isDirectory) {
-          queue.add(f.id);
-        } else if (f.isVideo && (best == null || f.size > best.file.size)) {
-          best = (
-            file: f,
-            etag: e['Etag']?.toString() ?? '',
-            s3keyFlag: e['S3KeyFlag']?.toString() ?? '',
-          );
+      // OpenList share shape (v0.28.30): parentFileId lowercase-p,
+      // next stays 0, Page increments until Next == -1.
+      for (var page = 1; page <= 10; page++) {
+        final uri = Uri.parse('https://yun.123pan.com/b/api/share/get').replace(
+          queryParameters: {
+            ...pan123ShareListQuery(
+              shareKey: shareId,
+              sharePwd: code,
+              parentFileId: parent,
+              page: page,
+            ),
+            'event': 'homeListFile',
+            'operateType': '1',
+            'inDirectSpace': 'false',
+          },
+        );
+        final j = await _api(
+          '123 分享解析',
+          () => req('GET', pan123SignedUri(uri), headers: _h),
+        );
+        final parsed = pan123ParsePage(j);
+        for (final e in parsed.entries) {
+          final f = _file({
+            'FileId': e.fileId,
+            'FileName': e.name,
+            'Size': e.size,
+            'Type': e.type,
+            'Etag': e.etag,
+            'S3KeyFlag': e.s3keyFlag,
+          });
+          if (f.isDirectory) {
+            queue.add(f.id);
+          } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+            best = (file: f, etag: e.etag, s3keyFlag: e.s3keyFlag);
+          }
         }
+        if (!parsed.hasMore) break;
       }
     }
     if (best == null) {
@@ -2250,25 +2277,142 @@ class Mobile139Driver extends CloudDriver {
 
   String get _token => mobile139Authorization(account.credential);
 
-  Map<String, String> get _h => {
-    if (account.credential.contains('=')) 'Cookie': account.credential,
-    if (_token.isNotEmpty) 'Authorization': 'Basic $_token',
-    'Content-Type': 'application/json;charset=UTF-8',
-    'Referer': 'https://yun.139.com/',
-  };
+  bool _looksLikeAuthRejection(Object e) {
+    final s = e.toString().toLowerCase();
+    return s.contains('http 401') ||
+        s.contains('http 403') ||
+        s.contains('unauthorized') ||
+        s.contains('未登录') ||
+        s.contains('请登录') ||
+        s.contains('登录失效') ||
+        s.contains('token失效') ||
+        s.contains('token过期') ||
+        s.contains('invalid token');
+  }
 
-  /// Verifies and returns the account with the credential
-  /// normalized to a cookie string carrying `authorization`.
-  ///
-  /// Only an explicit auth rejection (HTTP 401/403 or a
-  /// 未登录/token失效 style payload) fails the login. Any other
-  /// verification failure — endpoint drift, unexpected shape, 5xx,
-  /// network — still saves the credential: the official page just
-  /// issued this token, and discarding it over a host-side check is
-  /// exactly how a completed login used to vanish (spiders can
-  /// still use the cookie; a truly dead token surfaces there and
-  /// the user re-logs-in). A credential with no `authorization`
-  /// segment at all is always rejected, with the reason named.
+  /// Authorization header form that last worked, cached in extra
+  /// (OpenList sends base64(pc:...); the web cookie carries plain
+  /// pc:... — try the cached form first, then the other).
+  List<Pan139AuthorizationForm> get _forms {
+    final cached = account.extra['authForm'];
+    final all = [
+      Pan139AuthorizationForm.openListBase64,
+      Pan139AuthorizationForm.plainPc,
+    ];
+    if (cached == 'plainPc') return all.reversed.toList();
+    return all;
+  }
+
+  void _cacheForm(Pan139AuthorizationForm form) {
+    if (account.extra['authForm'] != form.name) {
+      account = account.copyWith(
+        extra: {...account.extra, 'authForm': form.name},
+      );
+    }
+  }
+
+  /// Refresh the Authorization before it dies (v0.28.30,
+  /// OpenList refreshToken): remaining <=15d exchanges for a new
+  /// token and rewrites the stored credential, so one official
+  /// login stays alive. Best-effort: failure keeps the old token.
+  Future<void> _maybeRefresh() async {
+    final auth = pan139ParseAuthorization(_token);
+    if (auth == null) return;
+    if (pan139RefreshDecision(auth) != Pan139RefreshDecision.refresh) {
+      return;
+    }
+    try {
+      final r = await req(
+        'POST',
+        Uri.parse(pan139RefreshUrl),
+        headers: pan139RefreshHeaders,
+        body: pan139RefreshRequestBody(auth),
+      );
+      final renewed = pan139ApplyRefresh(
+        auth,
+        pan139ParseRefreshResponse(utf8.decode(r.bodyBytes)),
+      );
+      if (renewed != null) {
+        account = account.copyWith(
+          credential: normalizeMobile139Credential(renewed.rawPc),
+        );
+      }
+    } catch (_) {
+      // Keep the existing token; the call below judges it.
+    }
+  }
+
+  /// Personal-cloud host from route policy (cached in extra),
+  /// falling back to the known kd-njs host.
+  Future<String> _personalHost() async {
+    final cached = account.extra['routeHost'] ?? '';
+    if (cached.isNotEmpty) return cached;
+    var host = 'https://personal-kd-njs.yun.139.com/hcy';
+    try {
+      final body = jsonEncode(
+        pan139RouteRequestBody(mobile139AccountOf(account.credential)),
+      );
+      final r = await req(
+        'POST',
+        Uri.parse(pan139RouteUrl),
+        headers: pan139LegacyHeaders(credential: _token, bodyJson: body),
+        body: body,
+      );
+      final hosts = pan139ParseRouteHosts(
+        jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true)),
+      );
+      if (hosts.hasPersonal) host = hosts.personal;
+    } catch (_) {
+      // Fallback host below.
+    }
+    account = account.copyWith(extra: {...account.extra, 'routeHost': host});
+    return host;
+  }
+
+  /// One signed personal-cloud call (calSign + channel headers,
+  /// v0.28.30). Auth rejection retries the other Authorization
+  /// form once before giving up.
+  Future<Map<String, dynamic>> _personalCall(
+    String path,
+    Map<String, Object?> bodyMap,
+    String what,
+  ) async {
+    await _maybeRefresh();
+    final host = await _personalHost();
+    final body = jsonEncode(bodyMap);
+    Object? lastError;
+    for (final form in _forms) {
+      try {
+        final r = await req(
+          'POST',
+          Uri.parse('$host$path'),
+          headers: {
+            ...pan139PersonalHeaders(
+              credential: _token,
+              bodyJson: body,
+              form: form,
+            ),
+            if (account.credential.contains('=')) 'Cookie': account.credential,
+          },
+          body: body,
+        );
+        final j = jsonOf(r, what);
+        final code = j['code']?.toString() ?? '';
+        if (code.isNotEmpty && code != '0' && j['success'] != true) {
+          throw Exception(
+            '$what失败（code $code）：${j['message'] ?? '移动云盘接口返回异常'}',
+          );
+        }
+        _cacheForm(form);
+        return j;
+      } catch (e) {
+        lastError = e;
+        if (!_looksLikeAuthRejection(e)) rethrow;
+      }
+    }
+    throw lastError ?? Exception('$what失败：移动云盘登录失效，请重新登录');
+  }
+
   @override
   Future<CloudAccount> login() async {
     final normalized = normalizeMobile139Credential(account.credential);
@@ -2276,7 +2420,7 @@ class Mobile139Driver extends CloudDriver {
       throw Exception(
         '移动云盘登录未完成：没有取得 authorization 凭据。'
         '请在官方页面完成登录、看到文件列表后再点右上角「完成」；'
-        '手动粘贴时需含 authorization=Basic… 一段',
+        '手动粘贴时需含 authorization 段',
       );
     }
     account = account.copyWith(credential: normalized);
@@ -2291,42 +2435,21 @@ class Mobile139Driver extends CloudDriver {
     return account;
   }
 
-  bool _looksLikeAuthRejection(Object e) {
-    final s = e.toString().toLowerCase();
-    return s.contains('http 401') ||
-        s.contains('http 403') ||
-        s.contains('unauthorized') ||
-        s.contains('未登录') ||
-        s.contains('请登录') ||
-        s.contains('登录失效') ||
-        s.contains('token失效') ||
-        s.contains('token过期') ||
-        s.contains('invalid token');
-  }
-
-  /// New personal cloud (`personal_new`): POST hcy/file/list with
-  /// the Authorization header; root parentFileId is `/`.
   Future<List<CloudFile>> _listPersonalNew(String parentId) async {
     final files = <CloudFile>[];
     var cursor = '';
     for (var page = 0; page < 10; page++) {
-      final r = await req(
-        'POST',
-        Uri.parse('https://personal-kd-njs.yun.139.com/hcy/file/list'),
-        headers: _h,
-        body: jsonEncode({
-          'pageInfo': {'pageCursor': cursor, 'pageSize': 100},
-          'orderBy': 'updated_at',
-          'orderDirection': 'DESC',
-          'parentFileId': parentId == 'root' ? '/' : parentId,
-          'imageThumbnailStyleList': ['Small', 'Large'],
-        }),
+      final j = await _personalCall(
+        pan139PersonalListPath,
+        pan139PersonalListBody(
+          parentFileId: parentId == 'root' ? '/' : parentId,
+          pageCursor: cursor,
+        ),
+        '移动云盘读取目录',
       );
-      final j = jsonOf(r, '移动云盘读取目录');
-      final code = j['code']?.toString() ?? '';
       final data = j['data'];
       if (data is! Map || data['items'] is! List) {
-        throw Exception('移动云盘接口返回异常（code=$code ${j['message'] ?? ''}）');
+        throw Exception('移动云盘接口返回异常（code=${j['code']} ${j['message'] ?? ''}）');
       }
       for (final e in (data['items'] as List).whereType<Map>()) {
         files.add(
@@ -2351,34 +2474,37 @@ class Mobile139Driver extends CloudDriver {
         return await _listPersonalNew(parentId);
       } catch (e) {
         if (_looksLikeAuthRejection(e)) rethrow;
-        // Fall through to the legacy endpoint for accounts that
-        // have not migrated / family-cloud shaped sessions.
       }
     }
     return _listLegacy(parentId == '/' ? 'root' : parentId);
   }
 
   Future<List<CloudFile>> _listLegacy(String parentId) async {
+    final bodyMap = {
+      'catalogID': parentId,
+      'contentSortType': 0,
+      'startNumber': 1,
+      'endNumber': 200,
+      'filterType': 0,
+      'catalogSortType': 0,
+      'contentType': 0,
+      'commonAccountInfo': {
+        'account': mobile139AccountOf(account.credential),
+        'accountType': 1,
+      },
+    };
+    final body = jsonEncode(bodyMap);
     final r = await req(
       'POST',
       Uri.parse(
         'https://yun.139.com/orchestration/personalCloud/catalog/v1.0/'
         'queryContentList',
       ),
-      headers: _h,
-      body: jsonEncode({
-        'catalogID': parentId,
-        'contentSortType': 0,
-        'startNumber': 1,
-        'endNumber': 200,
-        'filterType': 0,
-        'catalogSortType': 0,
-        'contentType': 0,
-        'commonAccountInfo': {
-          'account': mobile139AccountOf(account.credential),
-          'accountType': 1,
-        },
-      }),
+      headers: {
+        ...pan139LegacyHeaders(credential: _token, bodyJson: body),
+        if (account.credential.contains('=')) 'Cookie': account.credential,
+      },
+      body: body,
     );
     final j = jsonOf(r, '移动云盘读取目录');
     final data = j['data'] as Map?;
@@ -2414,42 +2540,36 @@ class Mobile139Driver extends CloudDriver {
   Future<CloudStream> streamUrl(CloudFile file) async {
     if (_token.isNotEmpty) {
       try {
-        final r = await req(
-          'POST',
-          Uri.parse(
-            'https://personal-kd-njs.yun.139.com/hcy/file/getDownloadUrl',
-          ),
-          headers: _h,
-          body: jsonEncode({'fileId': file.id}),
+        final j = await _personalCall(
+          pan139PersonalDownloadPath,
+          pan139PersonalDownloadBody(file.id),
+          '获取播放地址',
         );
-        final j = jsonOf(r, '获取播放地址');
-        final data = j['data'];
-        final url = data is Map
-            ? (data['cdnUrl'] ?? data['downloadUrl'] ?? data['url'] ?? '')
-                  .toString()
-            : '';
-        if (url.isNotEmpty) {
-          return CloudStream(url, {'User-Agent': _ua});
-        }
+        final url = pan139ParsePersonalDownloadUrl(j);
+        if (url.isNotEmpty) return CloudStream(url, {'User-Agent': _ua});
       } catch (e) {
         if (_looksLikeAuthRejection(e)) rethrow;
-        // Fall through to the legacy download request.
       }
     }
+    final bodyMap = {
+      'contentID': file.id,
+      'commonAccountInfo': {
+        'account': mobile139AccountOf(account.credential),
+        'accountType': 1,
+      },
+    };
+    final body = jsonEncode(bodyMap);
     final r = await req(
       'POST',
       Uri.parse(
         'https://yun.139.com/orchestration/personalCloud/uploadAndDownload/'
         'v1.0/downloadRequest',
       ),
-      headers: _h,
-      body: jsonEncode({
-        'contentID': file.id,
-        'commonAccountInfo': {
-          'account': mobile139AccountOf(account.credential),
-          'accountType': 1,
-        },
-      }),
+      headers: {
+        ...pan139LegacyHeaders(credential: _token, bodyJson: body),
+        if (account.credential.contains('=')) 'Cookie': account.credential,
+      },
+      body: body,
     );
     final j = jsonOf(r, '获取播放地址');
     final url = ((j['data'] as Map?)?['downloadURL'] ?? '').toString();
@@ -2457,25 +2577,115 @@ class Mobile139Driver extends CloudDriver {
     return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
   }
 
-  /// Host share resolution (v0.28.27): the shareweb outlink API
-  /// (getOutLinkInfoV6) takes an AES-encrypted payload whose
-  /// signing shape is not wired host-side yet, so this fails
-  /// with the explicit reason instead of the generic
-  /// 尚未接通 skeleton. The credential itself is synced to
-  /// spiders as the single Basic segment, so site pan139 lines
-  /// resolve inside the spider; a bare share link can be
-  /// transferred in the official page and played from 网盘.
+  /// Host share resolution (v0.28.30): AES-envelope outlink API.
+  /// Guest lists the share; the logged-in account fetches the
+  /// original-quality link via dlFromOutLinkV3, preview URL as
+  /// fallback. No spider credential involved.
+  Future<Map<String, dynamic>> _shareCall(
+    String path,
+    Map<String, Object?> bodyMap,
+  ) async {
+    final r = await req(
+      'POST',
+      Uri.parse('$pan139ShareBaseUrl$path'),
+      headers: pan139ShareHeaders(credential: _token),
+      body: pan139ShareEncryptBody(bodyMap),
+    );
+    final text = utf8.decode(r.bodyBytes, allowMalformed: true).trim();
+    if (r.statusCode >= 400) {
+      throw Exception('移动云盘分享解析失败：HTTP ${r.statusCode}');
+    }
+    final plain = pan139ShareDecryptBody(text);
+    final decoded = jsonDecode(plain);
+    if (decoded is! Map) throw Exception('移动云盘分享解析失败：返回格式异常');
+    return decoded.cast<String, dynamic>();
+  }
+
   @override
   Future<CloudStream> resolveShare(String shareId, String code) async {
-    if (mobile139Authorization(account.credential).isEmpty) {
+    final account139 = mobile139AccountOf(account.credential);
+    if (_token.isEmpty || account139.isEmpty) {
       throw Exception('移动云盘未登录或 authorization 已失效，请到网盘页重新登录移动云盘');
     }
-    throw Exception(
-      '移动云盘分享链接宿主暂无法直接解析（shareweb 接口需 AES 签名）：'
-      '站点移动云盘线路会用已同步的登录凭据在站点内解析；'
-      '裸分享链接请先打开转存到自己的移动云盘，再到网盘页播放'
-      '${code.isEmpty ? '' : '（提取码 $code）'}',
+    await _maybeRefresh();
+    Pan139ShareEntry? best;
+    final queue = <String>['root'];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final parent = queue.removeAt(0);
+      visited++;
+      final j = await _shareCall(
+        pan139ShareListPath,
+        pan139ShareListBody(
+          account: account139,
+          linkId: shareId,
+          passwd: code,
+          pCaID: parent,
+        ),
+      );
+      final list = pan139ParseShareList(j);
+      if (!list.success && list.entries.isEmpty) {
+        throw Exception(
+          '移动云盘分享解析失败${list.message.isEmpty ? '' : '：${list.message}'}'
+          '（提取码错误或分享已失效）',
+        );
+      }
+      for (final e in list.entries) {
+        if (e.isDirectory) {
+          queue.add(e.id);
+        } else {
+          final f = CloudFile(
+            id: e.id,
+            name: e.name,
+            isDirectory: false,
+            size: e.size,
+          );
+          if (f.isVideo && (best == null || e.size > best.size)) best = e;
+        }
+      }
+    }
+    if (best == null) {
+      throw Exception('移动云盘分享里没有可播放的视频文件（或提取码错误）');
+    }
+    final chosen = best;
+    if (chosen.downloadUrl.isNotEmpty) {
+      return CloudStream(chosen.downloadUrl, {'User-Agent': _ua});
+    }
+    final dj = await _shareCall(
+      pan139ShareDownloadPath,
+      pan139ShareDownloadBody(
+        account: account139,
+        linkId: shareId,
+        passwd: code,
+        coIds: [chosen.id],
+      ),
     );
+    final download = pan139ParseShareDownload(dj);
+    if (download.bestUrl.isNotEmpty) {
+      return CloudStream(download.bestUrl, {'User-Agent': _ua});
+    }
+    // Preview-link fallback (presentURL) when the original link
+    // is withheld.
+    final cj = await _shareCall(
+      pan139ShareContentInfoPath,
+      pan139ShareContentInfoBody(
+        account: account139,
+        linkId: shareId,
+        passwd: code,
+        contentId: chosen.id,
+      ),
+    );
+    final info = pan139ParseShareContentInfo(cj);
+    final url = info.cdnDownloadUrl.isNotEmpty
+        ? info.cdnDownloadUrl
+        : info.presentUrl;
+    if (url.isEmpty) {
+      throw Exception(
+        '移动云盘分享解析失败：未返回直链'
+        '${download.message.isEmpty ? '' : '（${download.message}）'}',
+      );
+    }
+    return CloudStream(url, {'User-Agent': _ua});
   }
 }
 
@@ -2902,37 +3112,120 @@ class XunleiDriver extends CloudDriver {
     );
   }
 
+  /// Client channel matching the captured credential (v0.28.30):
+  /// captcha_sign must be minted with the same client_id/version/
+  /// algorithms as the token, or the server answers
+  /// client_id not match. Unknown client_id defaults to web
+  /// (official-page login is the host's capture path).
+  XlClientProfile get _profile =>
+      xlProfileForClientId(_credential.clientId) ?? xlWebProfile;
+
   Map<String, String> get _headers => {
-    'Authorization': 'Bearer ${_credential.accessToken}',
-    if (_credential.captchaToken.isNotEmpty)
-      'x-captcha-token': _credential.captchaToken,
-    'x-device-id': _credential.deviceId,
-    if (_credential.clientId.isNotEmpty) 'x-client-id': _credential.clientId,
+    ...xlPanHeaders(
+      profile: _profile,
+      deviceId: _credential.deviceId,
+      accessToken: _credential.accessToken,
+      captchaToken: _credential.captchaToken,
+    ),
     if (_credential.cookie.isNotEmpty) 'Cookie': _credential.cookie,
-    'Referer': 'https://pan.xunlei.com/',
-    'Origin': 'https://pan.xunlei.com',
-    'Content-Type': 'application/json',
   };
 
-  Future<Map<String, dynamic>> _getJson(Uri uri, String what) async {
-    var r = await req('GET', uri, headers: _headers);
-    if (r.statusCode == 401 && _credential.canRefresh) {
-      await _refresh();
-      r = await req('GET', uri, headers: _headers);
+  Map<String, String> get _guestHeaders =>
+      xlPanHeaders(profile: _profile, deviceId: _credential.deviceId);
+
+  Future<Map<String, dynamic>> _callJson(
+    String method,
+    Uri uri,
+    String what, {
+    Map<String, String>? headers,
+    Object? body,
+    bool guest = false,
+  }) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final r = await req(
+        method,
+        uri,
+        headers: headers ?? (guest ? _guestHeaders : _headers),
+        body: body,
+      );
+      Map<String, dynamic> j;
+      try {
+        final decoded = jsonDecode(
+          utf8.decode(r.bodyBytes, allowMalformed: true),
+        );
+        j = decoded is Map ? decoded.cast<String, dynamic>() : {};
+      } catch (_) {
+        throw Exception('$what失败：迅雷返回格式异常（HTTP ${r.statusCode}）');
+      }
+      final info = xlClassifyError(j, httpStatus: r.statusCode);
+      if (info.action == XlErrorAction.none) return j;
+      // Error-code driven recovery (v0.28.30, OpenList split):
+      // captcha expired -> mint a fresh captcha_token by signing;
+      // access expired -> refresh_token rotation. Each once.
+      if (info.action == XlErrorAction.refreshCaptcha && attempt < 2) {
+        await _refreshCaptcha(method, uri);
+        continue;
+      }
+      if (info.action == XlErrorAction.refreshAccessToken &&
+          attempt < 2 &&
+          _credential.canRefresh) {
+        await _refresh();
+        continue;
+      }
+      throw Exception(
+        info.messageZh.isNotEmpty
+            ? '$what失败：${info.messageZh}'
+            : xunleiErrorMessage(j, r.statusCode, what),
+      );
     }
-    Map<String, dynamic> j;
+    throw Exception('$what失败：迅雷登录已失效，请重新登录');
+  }
+
+  Future<Map<String, dynamic>> _getJson(Uri uri, String what) =>
+      _callJson('GET', uri, what);
+
+  /// Mint a fresh captcha_token (v0.28.30): captcha/init with a
+  /// locally signed captcha_sign for this action. A verify url in
+  /// the answer means human verification — surface it readably
+  /// instead of retrying into a ban.
+  Future<void> _refreshCaptcha(String method, Uri uri) async {
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final r = await req(
+      'POST',
+      Uri.parse(xlCaptchaInitUrl),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-device-id': _credential.deviceId,
+        'x-client-id': _profile.clientId,
+        'x-client-version': _profile.clientVersion,
+      },
+      body: jsonEncode(
+        xlCaptchaInitBody(
+          profile: _profile,
+          action: xlCaptchaAction(method, uri.toString()),
+          deviceId: _credential.deviceId,
+          timestampMs: ts,
+          captchaToken: _credential.captchaToken,
+          userId: _credential.userId,
+        ),
+      ),
+    );
+    Map<String, dynamic> j = {};
     try {
       final decoded = jsonDecode(
         utf8.decode(r.bodyBytes, allowMalformed: true),
       );
-      j = decoded is Map ? decoded.cast<String, dynamic>() : {};
-    } catch (_) {
-      throw Exception('$what失败：迅雷返回格式异常（HTTP ${r.statusCode}）');
+      if (decoded is Map) j = decoded.cast<String, dynamic>();
+    } catch (_) {}
+    final result = xlParseCaptchaInit(j);
+    if (result.needsHumanVerify) {
+      throw Exception('迅雷要求完成人机验证，请重新用官方登录页登录迅雷后再试');
     }
-    if (r.statusCode >= 400 || xunleiNeedsCaptcha(j)) {
-      throw Exception(xunleiErrorMessage(j, r.statusCode, what));
+    if (!result.ok) {
+      throw Exception('迅雷验证码令牌刷新失败，请重新登录迅雷');
     }
-    return j;
+    _cred = _credential.copyWith(captchaToken: result.token);
+    _persist();
   }
 
   Future<void> _refresh() async {
@@ -2945,11 +3238,13 @@ class XunleiDriver extends CloudDriver {
           'x-captcha-token': _credential.captchaToken,
         'x-device-id': _credential.deviceId,
       },
-      body: jsonEncode({
-        'client_id': _credential.clientId,
-        'grant_type': 'refresh_token',
-        'refresh_token': _credential.refreshToken,
-      }),
+      body: jsonEncode(
+        xlRefreshTokenBody(
+          profile: _profile,
+          refreshToken: _credential.refreshToken,
+          clientId: _credential.clientId,
+        ),
+      ),
     );
     Map<String, dynamic> j = {};
     try {
@@ -3114,6 +3409,147 @@ class XunleiDriver extends CloudDriver {
       'Referer': 'https://pan.xunlei.com/',
     });
   }
+
+  /// Host share resolution (v0.28.30): guest-list the share,
+  /// prefer an entry's own direct link, else restore (transfer)
+  /// the chosen file into the user's drive, take its link, then
+  /// batch-delete the temporary copy (signed link survives).
+  @override
+  Future<CloudStream> resolveShare(String shareId, String code) async {
+    await _ensure();
+    XlShareEntry? best;
+    var passCodeToken = '';
+    final queue = <(String, List<String>)>[('', const [])];
+    var visited = 0;
+    while (queue.isNotEmpty && visited < 20) {
+      final (parentId, ancestors) = queue.removeAt(0);
+      visited++;
+      var pageToken = '';
+      for (var page = 0; page < 10; page++) {
+        final uri = parentId.isEmpty
+            ? Uri.parse(xlShareUrl).replace(
+                queryParameters: xlShareQuery(
+                  shareId: shareId,
+                  passCode: code,
+                  pageToken: pageToken,
+                ),
+              )
+            : Uri.parse(xlShareDetailUrl).replace(
+                queryParameters: xlShareDetailQuery(
+                  shareId: shareId,
+                  parentId: parentId,
+                  passCodeToken: passCodeToken,
+                  pageToken: pageToken,
+                ),
+              );
+        // Guest headers for listing: a stale Bearer makes the
+        // share endpoint answer unauthenticated.
+        final j = await _callJson('GET', uri, '迅雷分享解析', guest: true);
+        final parsed = xlParseSharePage(j);
+        if (parsed.passCodeToken.isNotEmpty) {
+          passCodeToken = parsed.passCodeToken;
+        }
+        if (parsed.isPassCodeProblem && parsed.entries.isEmpty) {
+          throw Exception(
+            parsed.status == XlShareStatus.passCodeError
+                ? '迅雷分享提取码错误'
+                : '迅雷分享需要提取码',
+          );
+        }
+        for (final e in parsed.entries) {
+          if (e.isDirectory) {
+            queue.add((e.id, [...ancestors, e.id]));
+          } else {
+            final f = CloudFile(
+              id: e.id,
+              name: e.name,
+              isDirectory: false,
+              size: e.size,
+            );
+            if (f.isVideo && (best == null || e.size > best.size)) {
+              best = e;
+              _shareAncestors = ancestors;
+            }
+          }
+        }
+        pageToken = parsed.nextPageToken;
+        if (pageToken.isEmpty) break;
+      }
+    }
+    if (best == null) {
+      throw Exception('迅雷分享里没有可播放的视频文件（或提取码错误）');
+    }
+    final chosen = best;
+    if (chosen.directUrl.isNotEmpty) {
+      return CloudStream(chosen.directUrl, {
+        'User-Agent': _ua,
+        'Referer': 'https://pan.xunlei.com/',
+      });
+    }
+    // Transfer into own drive, then link + cleanup.
+    final rj = await _callJson(
+      'POST',
+      Uri.parse(xlShareRestoreUrl),
+      '迅雷分享转存',
+      body: jsonEncode(
+        xlRestoreBody(
+          shareId: shareId,
+          passCodeToken: passCodeToken,
+          fileIds: [chosen.id],
+          ancestorIds: _shareAncestors,
+        ),
+      ),
+    );
+    var restored = xlParseRestore(rj);
+    var restoredId = restored.restoredIdFor(chosen.id);
+    if (restoredId.isEmpty && restored.taskId.isNotEmpty) {
+      for (var i = 0; i < 20 && restoredId.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        final tj = await _callJson('GET', xlTaskUri(restored.taskId), '迅雷分享转存');
+        final task = xlParseTask(tj);
+        if (task.isFailed) {
+          throw Exception(
+            '迅雷分享转存失败${task.message.isEmpty ? '' : '：${task.message}'}',
+          );
+        }
+        restoredId =
+            task.traceFileIds[chosen.id] ??
+            (task.restoredIds.isNotEmpty
+                ? task.restoredIds.first
+                : task.fileId);
+        if (task.isDone && restoredId.isEmpty) break;
+      }
+    }
+    if (restoredId.isEmpty) {
+      throw Exception('迅雷分享转存未返回文件（空间不足或分享已失效），请稍后重试');
+    }
+    try {
+      final dj = await _callJson(
+        'GET',
+        xlFileDetailUri(restoredId, playUsage: true),
+        '获取播放地址',
+      );
+      final url = xlParseFileLink(dj);
+      if (url.isEmpty) throw Exception('获取播放地址失败：迅雷未返回直链');
+      return CloudStream(url, {
+        'User-Agent': _ua,
+        'Referer': 'https://pan.xunlei.com/',
+      });
+    } finally {
+      // Temporary transfer cleanup; failure only leaves a copy
+      // in the user's drive, never blocks playback.
+      try {
+        await _callJson(
+          'POST',
+          Uri.parse(xlBatchDeleteUrl),
+          '清理转存文件',
+          body: jsonEncode(xlBatchDeleteBody([restoredId])),
+        );
+      } catch (_) {}
+    }
+  }
+
+  List<String> _shareAncestors = const [];
 }
 
 // ---------------------------------------------------------------- UC

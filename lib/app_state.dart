@@ -22,6 +22,7 @@ import 'services/crash_marker.dart';
 import 'services/hls_proxy.dart';
 import 'services/maccms.dart';
 import 'services/pan_config_sync.dart';
+import 'services/pan_host_client.dart';
 import 'services/pan_share.dart';
 import 'services/perf_profile.dart';
 import 'services/playback_fallback.dart';
@@ -1382,6 +1383,32 @@ class AppState extends ChangeNotifier {
   /// CodeExecGuards + the spider result cap instead.
   SiteClient siteClient(VodSite site, {bool screening = false}) {
     _syncDrpyGate();
+    SiteClient wrap(SiteClient client) {
+      // 我的网盘 (v0.28.30): 123/迅雷/移动 lines are host
+      // self-parsed (spider credential sync never satisfied the
+      // Wex MyPan shell); other lines delegate to the spider.
+      // Screening keeps the plain spider client so health probes
+      // measure the site, not the user's drives.
+      if (!screening && isMyPanSite(site)) {
+        return MyPanHostClient(
+          site,
+          client,
+          accounts: () => cloudAccounts,
+          onAccountUpdated: (account) async {
+            try {
+              await saveCloudAccount(account);
+            } catch (e) {
+              ErrorLog.breadcrumb(
+                'pan-host',
+                '宿主自解析凭据回写失败 ${account.kind.name}：$e',
+              );
+            }
+          },
+        );
+      }
+      return client;
+    }
+
     if (site.kind == SiteKind.jar) {
       if (!siteSupported(site)) {
         throw Exception(
@@ -1390,7 +1417,7 @@ class AppState extends ChangeNotifier {
               : 'Spider jar 支持已在设置关闭（开启后可用）',
         );
       }
-      return _SlotProxyClient(site, SpiderJarClient(site));
+      return _SlotProxyClient(site, wrap(SpiderJarClient(site)));
     }
     final inner =
         (site.kind == SiteKind.maccmsJson || site.kind == SiteKind.maccmsXml)
@@ -1399,7 +1426,7 @@ class AppState extends ChangeNotifier {
             site,
             fetch: screening ? _screeningSiteFetch : _siteFetch,
           );
-    return _SlotProxyClient(site, inner);
+    return _SlotProxyClient(site, wrap(inner));
   }
 
   /// Host pan-share resolution as a chain stage (v0.28.5):

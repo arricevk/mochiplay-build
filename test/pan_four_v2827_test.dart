@@ -171,7 +171,7 @@ void main() {
       expect(PanConfigSync.authDriveId('移动云盘未登录'), 'mobile139');
     });
 
-    test('宿主 resolveShare 明确 AES 错误而非泛化未接通', () async {
+    test('宿主 resolveShare 走 AES 信封（v0.28.30 已接通）', () async {
       final driver = Mobile139Driver(
         const CloudAccount(
           kind: CloudKind.mobile139,
@@ -184,8 +184,7 @@ void main() {
         throwsA(
           predicate(
             (e) =>
-                e.toString().contains('AES') &&
-                e.toString().contains('转存') &&
+                e.toString().contains('分享解析失败') &&
                 !e.toString().contains('尚未接通'),
           ),
         ),
@@ -416,7 +415,7 @@ void main() {
       final q = shareGet!.queryParameters;
       expect(q['shareKey'], 'share1');
       expect(q['SharePwd'], 'ab12');
-      expect(q['ParentFileId'], '0');
+      expect(q['parentFileId'], '0'); // v0.28.30 lowercase-p
       expect(q['event'], 'homeListFile');
       expect(q['operateType'], '1');
       expect(q['inDirectSpace'], 'false');

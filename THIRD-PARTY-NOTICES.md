@@ -27,6 +27,9 @@ MIT。本清单记录的借鉴限于互操作接口事实与行为结论，代�
 | OpenListTeam/OpenList `drivers/123/util.go`（AGPL-3.0） | 123 接口事实：yun/login 域名、signPath 签名 query（CRC32+字母表映射 CST 时间）、platform/app-version 头、/b/api/user/info 验证、邮箱/手机号两种 sign_in 字段 | `lib/services/cloud_drives.dart` Pan123Driver / pan123SignedUri | 接口对齐、自行实现（v0.28.28） |
 | OpenListTeam/OpenList `drivers/guangyapan/driver.go`、`util.go`（AGPL-3.0） | 光鸭接口事实：captcha/init→verification→verification/verify→signin 两步短信字段、X-Device-* 头与 X-Device-Sign `wdi10.<device_id>`、+86 空格手机号格式、api Did/Dt 头 | `lib/services/cloud_sms.dart` GuangyaSmsLogin、`lib/services/cloud_drives.dart` GuangyaDriver | 接口对齐、自行实现（v0.28.28） |
 | OpenListTeam/OpenList `drivers/189pc`（AGPL-3.0） | 仅对照确认天翼 SessionKey 概念；listFiles 的 SessionKey 头 + 文件页 Referer 为网页端接口事实 | `lib/services/cloud_drives.dart` TianyiDriver | 接口对齐（v0.28.28） |
+| OpenListTeam/OpenList `drivers/139/util.go`、`types.go`、`driver.go`（AGPL-3.0，main 分支 2026-12-29 核对） | 移动139 接口事实：calSign 签名形态、mcloud 渠道头常量（7.14.0/1000101/10701 等）、qryRoutePolicy 路由、authTokenRefresh XML 刷新（clienttype 656、15 天阈值）、分享三接口（getOutLinkInfoV6/getContentInfoFromOutLink/dlFromOutLinkV3）字段与 AES-CBC 信封（键排序 JSON、IV 前置 base64、分享密钥常量） | `lib/services/pan139_self.dart` | 接口对齐、自行实现（v0.28.30） |
+| OpenListTeam/OpenList `drivers/123`、`drivers/123_share`（AGPL-3.0） | 123 条目字段（Etag/S3KeyFlag 回传）、data.Next 分页、share/get parentFileId 参数与 share/download/info 字段 | `lib/services/pan123_self.dart`、Pan123Driver | 接口对齐、自行实现（v0.28.30） |
+| OpenListTeam/OpenList `drivers/thunder`（AGPL-3.0）；CYQawa/YunX（AGPL-3.0） | 迅雷安卓/网页双通道 client 参数与 algorithms 盐、captcha_sign/init 字段、错误码分流（9 刷 captcha、4122 等刷 access）、分享 share/detail/restore 三接口与转存清理形态 | `lib/services/xunlei_self.dart`、XunleiDriver | 接口对齐、自行实现（v0.28.30） |
 
 OpenList 为 AGPL-3.0；上表借鉴同样限于互操作接口事实（域名、路径、
 字段名、请求头、签名算法参数），代码为自行实现，未复制上游代码。
