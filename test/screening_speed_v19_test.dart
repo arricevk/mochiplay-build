@@ -39,15 +39,15 @@ void main() {
   group('v0.19 speed tier params', () {
     test('plan table: fast 12/8 (v0.27 peak trim), balanced 8/4, eco 3/2', () {
       final fast = ScreeningSpeedPlan.forSpeed(ScreeningSpeed.fast);
-      expect(fast.quickConcurrency, 12);
+      expect(fast.quickConcurrency, 24);
       expect(fast.deepConcurrency, 8);
-      expect(fast.firstRequestTimeout, const Duration(seconds: 5));
+      expect(fast.firstRequestTimeout, const Duration(seconds: 3));
       expect(fast.deepTimeout, const Duration(seconds: 12));
       final balanced = ScreeningSpeedPlan.forSpeed(ScreeningSpeed.balanced);
-      expect(balanced.quickConcurrency, 8);
+      expect(balanced.quickConcurrency, 16);
       expect(balanced.deepConcurrency, 4);
       final eco = ScreeningSpeedPlan.forSpeed(ScreeningSpeed.eco);
-      expect(eco.quickConcurrency, 3);
+      expect(eco.quickConcurrency, 8);
       expect(eco.deepConcurrency, 2);
       expect(eco.deepTimeout, const Duration(seconds: 20));
     });
@@ -77,7 +77,7 @@ void main() {
 
     test('clamp widened to 16 for the fast quick phase', () {
       expect(clampScreeningConcurrency(16), 16);
-      expect(clampScreeningConcurrency(99), 16);
+      expect(clampScreeningConcurrency(99), 32);
       expect(clampScreeningConcurrency(0), 1);
     });
   });
@@ -86,21 +86,21 @@ void main() {
     test('default fast, mirrors synced for legacy readers', () {
       const s = AppSettings();
       expect(s.screeningSpeed, ScreeningSpeed.fast);
-      expect(s.screeningConcurrency, 16);
-      expect(s.screeningTimeoutSeconds, 12);
+      expect(s.screeningConcurrency, 24);
+      expect(s.screeningTimeoutSeconds, 6);
     });
 
     test('copyWith tier change re-syncs mirrors', () {
       final eco = const AppSettings().copyWith(
         screeningSpeed: ScreeningSpeed.eco,
       );
-      expect(eco.screeningConcurrency, 3);
-      expect(eco.screeningTimeoutSeconds, 20);
+      expect(eco.screeningConcurrency, 8);
+      expect(eco.screeningTimeoutSeconds, 12);
       final balanced = eco.copyWith(screeningSpeed: ScreeningSpeed.balanced);
-      expect(balanced.screeningConcurrency, 8);
-      expect(balanced.screeningTimeoutSeconds, 15);
+      expect(balanced.screeningConcurrency, 16);
+      expect(balanced.screeningTimeoutSeconds, 8);
       // Unrelated copyWith keeps mirrors.
-      expect(balanced.copyWith(darkMode: true).screeningConcurrency, 8);
+      expect(balanced.copyWith(darkMode: true).screeningConcurrency, 16);
     });
 
     test('legacy concurrency maps onto a tier', () {
@@ -116,7 +116,7 @@ void main() {
       expect(speedOf({'screeningConcurrency': 8}), ScreeningSpeed.balanced);
       expect(speedOf({'screeningConcurrency': 16}), ScreeningSpeed.fast);
       final migrated = AppSettings.fromJson({'screeningConcurrency': 6});
-      expect(migrated.screeningConcurrency, 16);
+      expect(migrated.screeningConcurrency, 24);
     });
 
     test('explicit tier wins over stale mirrors; round-trip', () {
@@ -126,11 +126,11 @@ void main() {
         'screeningTimeoutSeconds': 12,
       });
       expect(s.screeningSpeed, ScreeningSpeed.eco);
-      expect(s.screeningConcurrency, 3);
-      expect(s.screeningTimeoutSeconds, 20);
+      expect(s.screeningConcurrency, 8);
+      expect(s.screeningTimeoutSeconds, 12);
       final back = AppSettings.fromJson(s.toJson());
       expect(back.screeningSpeed, ScreeningSpeed.eco);
-      expect(back.screeningConcurrency, 3);
+      expect(back.screeningConcurrency, 8);
     });
 
     test('legacy custom timeout preserved through migration', () {
@@ -318,7 +318,7 @@ void main() {
         force: true,
         plan: ScreeningSpeedPlan.forSpeed(ScreeningSpeed.fast),
       );
-      expect(peak, 12);
+      expect(peak, 24);
       service.dispose();
     });
 

@@ -150,7 +150,27 @@ void main() {
         healthOf: (s) => health[s.key] ?? SiteHealth.unknown,
         now: now,
       );
-      expect(picks.map((s) => s.key), ['fast', 'slow', 'u1']);
+      // v0.28.12: verified sites exist, pending not gambled on
+      expect(picks.map((s) => s.key), ['fast', 'slow']);
+    });
+
+    test('non-content pseudo-sites never auto-switch targets', () {
+      final sites = [
+        site('cur', 'Current'),
+        site('cfg', '🐮配置|中心🐮', type: 3, api: 'csp_WexconfigGuard'),
+        site('date', '🐮【更新日期:20261224】🐮', type: 3, api: 'csp_XGuard'),
+        site('real', '💗花卷|4K💗', type: 3, api: 'csp_YGuard'),
+      ];
+      expect(isNonContentSite(sites[1]), isTrue);
+      expect(isNonContentSite(sites[2]), isTrue);
+      expect(isNonContentSite(sites[3]), isFalse);
+      final picks = fallbackCandidates(
+        sites,
+        excludeKeys: {'cur'},
+        healthOf: (_) => SiteHealth.unknown,
+        now: now,
+      );
+      expect(picks.map((s) => s.key), ['real']);
     });
 
     test('no verified data: list order, capped', () {
@@ -633,7 +653,7 @@ void main() {
       expect(result.effectiveLevel, SiteHealthLevel.playable);
     });
 
-    test('quick depth samples detail, direct line counts playable, never probes (v0.28.5)', () async {
+    test('quick depth home-only: hasContent, never probes (v0.28.40)', () async {
       var probes = 0;
       final client = FakeSiteClient(
         items: [
@@ -647,7 +667,7 @@ void main() {
           return const StreamProbeResult.alive();
         },
       ).validate(site('s1', 'S'), depth: SiteCheckDepth.quick);
-      expect(result.effectiveLevel, SiteHealthLevel.playable);
+      expect(result.effectiveLevel, SiteHealthLevel.hasContent);
       expect(probes, 0);
     });
 
@@ -874,7 +894,7 @@ void main() {
         now: now,
         limit: 4,
       );
-      expect(picks.map((s) => s.key), ['playable', 'content', 'pending']);
+      expect(picks.map((s) => s.key), ['playable', 'content']);
     });
 
     test('onlyPlayable keeps playable, not hasContent', () {

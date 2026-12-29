@@ -48,7 +48,7 @@ extension ScreeningSpeedParams on ScreeningSpeed {
   };
 
   String get description => switch (this) {
-    ScreeningSpeed.fast => '先快速筛出有资源的站，再后台验播；大源推荐',
+    ScreeningSpeed.fast => '只测首页、增量缓存，大源推荐',
     ScreeningSpeed.balanced => '速度与耗电折中',
     ScreeningSpeed.eco => '并发最低、最省电，大源会慢一些',
   };
@@ -57,18 +57,18 @@ extension ScreeningSpeedParams on ScreeningSpeed {
   /// into [AppSettings.screeningConcurrency] so existing callers
   /// that read the legacy field get the tier value.
   int get quickConcurrency => switch (this) {
-    ScreeningSpeed.fast => 16,
-    ScreeningSpeed.balanced => 8,
-    ScreeningSpeed.eco => 3,
+    ScreeningSpeed.fast => 24,
+    ScreeningSpeed.balanced => 16,
+    ScreeningSpeed.eco => 8,
   };
 
   /// Per-site deep-chain budget in seconds. Mirrored into
   /// [AppSettings.screeningTimeoutSeconds]; the validator derives
   /// its short first-request cap from this total (fast 12s → ~5s).
   int get perSiteTimeoutSeconds => switch (this) {
-    ScreeningSpeed.fast => 12,
-    ScreeningSpeed.balanced => 15,
-    ScreeningSpeed.eco => 20,
+    ScreeningSpeed.fast => 6,
+    ScreeningSpeed.balanced => 8,
+    ScreeningSpeed.eco => 12,
   };
 
   /// Legacy migration (pre-v0.19 settings carried only a raw
@@ -196,8 +196,8 @@ class AppSettings {
     this.downloadQuality = DownloadQuality.follow,
     this.smoothMode = SmoothMode.auto,
     this.screeningSpeed = ScreeningSpeed.fast,
-    this.screeningConcurrency = 16,
-    this.screeningTimeoutSeconds = 12,
+    this.screeningConcurrency = 24,
+    this.screeningTimeoutSeconds = 6,
     this.aggregateByTitle = false,
     this.hideNoPosterOrDead = false,
     this.skipMarksByShow = const {},

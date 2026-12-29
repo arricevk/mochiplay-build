@@ -9,7 +9,6 @@ import '../models.dart';
 import '../settings.dart' show ScreeningSpeed;
 import 'maccms.dart';
 import 'pan_config_sync.dart';
-import 'pan_share.dart';
 
 /// Site health (v0.15, content-level upgrade): background probing
 /// for VOD sites so the picker surfaces sites that actually play.
@@ -145,6 +144,13 @@ bool isNonContentSite(VodSite site) {
   ];
   return markers.any(name.contains);
 }
+
+/// Known native-crash suspects (v0.28.40): device log SIGSEGV
+/// (status=11) inside AiNewGuanYing homeVideoContent during a
+/// background chain. Automatic paths (fallback, screening,
+/// pending retest) never execute it; a manual pick still can.
+bool isKnownCrashSuspectSite(VodSite site) =>
+    site.api.toLowerCase().contains('ainewguanying');
 
 class SiteHealth {
   const SiteHealth({
@@ -573,7 +579,7 @@ Future<List<int>> collectCappedBytes(
 /// effective value far below this on low-RAM devices
 /// (PerfProfile.effectiveScreeningConcurrency, applied by
 /// AppState before the value reaches checkAll).
-int clampScreeningConcurrency(int value) => value.clamp(1, 16);
+int clampScreeningConcurrency(int value) => value.clamp(1, 32);
 
 /// Effective screening worker cap while playback is pulling
 /// traffic (v0.20 mutual exclusion): screening/测速 must yield
@@ -655,30 +661,30 @@ class ScreeningSpeedPlan {
   static ScreeningSpeedPlan forSpeed(ScreeningSpeed speed) => switch (speed) {
     ScreeningSpeed.fast => const ScreeningSpeedPlan(
       speed: ScreeningSpeed.fast,
-      quickConcurrency: 12,
+      quickConcurrency: 24,
       deepConcurrency: 8,
-      firstRequestTimeout: Duration(seconds: 5),
-      quickTimeout: Duration(seconds: 8),
+      firstRequestTimeout: Duration(seconds: 3),
+      quickTimeout: Duration(seconds: 5),
       deepTimeout: Duration(seconds: 12),
       dnsWarmupLimit: 48,
       persistBatchSize: 50,
     ),
     ScreeningSpeed.balanced => const ScreeningSpeedPlan(
       speed: ScreeningSpeed.balanced,
-      quickConcurrency: 8,
+      quickConcurrency: 16,
       deepConcurrency: 4,
-      firstRequestTimeout: Duration(seconds: 6),
-      quickTimeout: Duration(seconds: 10),
+      firstRequestTimeout: Duration(seconds: 4),
+      quickTimeout: Duration(seconds: 6),
       deepTimeout: Duration(seconds: 15),
       dnsWarmupLimit: 24,
       persistBatchSize: 50,
     ),
     ScreeningSpeed.eco => const ScreeningSpeedPlan(
       speed: ScreeningSpeed.eco,
-      quickConcurrency: 3,
+      quickConcurrency: 8,
       deepConcurrency: 2,
-      firstRequestTimeout: Duration(seconds: 8),
-      quickTimeout: Duration(seconds: 12),
+      firstRequestTimeout: Duration(seconds: 5),
+      quickTimeout: Duration(seconds: 8),
       deepTimeout: Duration(seconds: 20),
       dnsWarmupLimit: 8,
       persistBatchSize: 25,
@@ -695,10 +701,10 @@ class ScreeningSpeedPlan {
   ScreeningSpeedPlan cappedByPerf({int? maxQuick, int? maxDeep}) {
     final quick = maxQuick == null
         ? quickConcurrency
-        : quickConcurrency.clamp(1, maxQuick.clamp(1, 16));
+        : quickConcurrency.clamp(1, maxQuick.clamp(1, 32));
     final deep = maxDeep == null
         ? deepConcurrency
-        : deepConcurrency.clamp(1, maxDeep.clamp(1, 16));
+        : deepConcurrency.clamp(1, maxDeep.clamp(1, 32));
     if (quick == quickConcurrency && deep == deepConcurrency) return this;
     return ScreeningSpeedPlan(
       speed: speed,
@@ -1081,13 +1087,26 @@ class SiteContentValidator {
     // homeContent network; HTTP budgets (5s first / 12s total)
     // misjudge them wholesale. Give them real budgets.
     final codeSite = isCodeExecSite(site);
-    final siteTotal = codeSite && totalTimeout < const Duration(seconds: 45)
+    // v0.28.40 fast screening: quick is home-only with short
+    // budgets for every site kind (jar serial lane: a 45s code
+    // budget × 99 sites was the half-hour 梳理). Deep keeps the
+    // generous code budgets.
+    final quick = depth == SiteCheckDepth.quick;
+    final siteTotal = quick
+        ? (totalTimeout < const Duration(seconds: 6)
+              ? totalTimeout
+              : const Duration(seconds: 6))
+        : codeSite && totalTimeout < const Duration(seconds: 45)
         ? const Duration(seconds: 45)
         : totalTimeout;
-    final siteStage = codeSite && stageTimeout < const Duration(seconds: 20)
+    final siteStage = quick
+        ? const Duration(seconds: 5)
+        : codeSite && stageTimeout < const Duration(seconds: 20)
         ? const Duration(seconds: 20)
         : stageTimeout;
-    final siteFirst = codeSite
+    final siteFirst = quick
+        ? const Duration(seconds: 4)
+        : codeSite
         ? const Duration(seconds: 25)
         : effectiveFirstTimeout;
     Future<T> capped<T>(Future<T> future, Duration cap) {
@@ -1208,56 +1227,14 @@ class SiteContentValidator {
     }
 
     if (depth == SiteCheckDepth.quick) {
-      // v0.28.18 crash hardening: code-exec (jar/drpy) sites
-      // stop at home level in quick — no detail sampling.
-      // Batch-executing Guard detail/search chains during
-      // screening was the crash exposure (homeContent SIGSEGV
-      // after screening start); MisaTV's health check only
-      // ever calls home. Playable verdicts for code sites now
-      // come from explicit deep verification or browsing.
-      if (codeSite) {
-        return verdict(
-          SiteHealthLevel.hasContent,
-          stage: SiteCheckStage.list,
-          reason: '首页有条目，未验播（代码站深度验播需手动触发）',
-        );
-      }
-      // v0.28.5: quick used to stop at the list, so 能播 was
-      // structurally 0 in quick mode however playable the sites
-      // were （有资源47/能播0 screenshot). Sample one detail: a
-      // detail with episodes whose line is a pan share (host
-      // resolve handles it with the synced login) or a direct
-      // stream counts as 能播； other episode lines stay 有资源
-      // until deep resolve. Detail failure keeps the old
-      // hasContent verdict — quick must not 误杀.
-      for (final entry in _spreadSamples(entries, 2)) {
-        try {
-          final full = entry.episodes.isNotEmpty
-              ? entry
-              : await capped(client.detail(entry), siteStage);
-          final eps = full.episodes
-              .where((e) => e.url.trim().isNotEmpty)
-              .toList();
-          if (eps.isEmpty) continue;
-          final playableLine = eps.any(
-            (e) =>
-                PanShare.fromEpisode(e) != null ||
-                !e.needsResolve ||
-                e.url.contains('.m3u8') ||
-                e.url.contains('.mp4'),
-          );
-          return verdict(
-            playableLine
-                ? SiteHealthLevel.playable
-                : SiteHealthLevel.hasContent,
-            stage: SiteCheckStage.detail,
-            reason: playableLine ? null : '详情有选集，未验播（深度梳理验播）',
-          );
-        } catch (_) {
-          // Next sample / fall through to hasContent.
-        }
-      }
-      return verdict(SiteHealthLevel.hasContent, stage: SiteCheckStage.list);
+      // v0.28.40: quick = home only for ALL sites. No detail
+      // sampling, no resolve/probe — playable verdicts come
+      // from browsing/playback or explicit deep verification.
+      return verdict(
+        SiteHealthLevel.hasContent,
+        stage: SiteCheckStage.list,
+        reason: '首页有条目，未验播（快速梳理只测首页）',
+      );
     }
 
     // --- Stages: detail → episodes → resolve → probe, sampled ---
@@ -2643,6 +2620,7 @@ List<VodSite> incrementalRetestTargets(
   final candidates = <(DateTime, int, VodSite)>[];
   for (var i = 0; i < sites.length; i++) {
     final h = healthOf(sites[i]);
+    if (isKnownCrashSuspectSite(sites[i])) continue;
     if (h.restored || h.isChecking) continue;
     if (h.checkedAt != null && h.effectiveLevel != SiteHealthLevel.pending) {
       continue;
@@ -2724,6 +2702,7 @@ List<VodSite> fallbackCandidates(
   for (final site in sites) {
     if (excludeKeys.contains(site.key)) continue;
     if (isNonContentSite(site)) continue; // 配置中心/公告 never auto
+    if (isKnownCrashSuspectSite(site)) continue; // SIGSEGV suspect
     // changeable tri-state (v0.28.13): config-locked (0) and
     // user-closed (2) sites are never auto-switch targets.
     if (!site.isChangeable) continue;

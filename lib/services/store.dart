@@ -50,6 +50,13 @@ class Store {
   Store(this._prefs);
   final SharedPreferences _prefs;
 
+  /// True when the last [loadCloudAccounts] found a stored blob
+  /// it could not decrypt/parse (v0.28.11). Callers must not treat
+  /// that as "logged out": syncing an empty registry would clear
+  /// the spider credential channels and storm instance eviction,
+  /// even though the login is probably still valid.
+  bool cloudAccountsUnreadable = false;
+
   static Future<Store> open() async =>
       Store(await SharedPreferences.getInstance());
 
@@ -140,6 +147,9 @@ class Store {
         '$_kSitesPrefix$sourceId',
         encodeJsonListChunked(sites, (s) => s.toJson()),
       );
+
+  Future<void> saveSitesRaw(String sourceId, String raw) =>
+      _prefs.setString('$_kSitesPrefix$sourceId', raw);
 
   Future<void> clearSites(String sourceId) =>
       _prefs.remove('$_kSitesPrefix$sourceId');
@@ -283,6 +293,7 @@ extension StoreExtras on Store {
   /// running with app permissions (spider jars) only sees ciphertext.
   /// Legacy plaintext blobs are migrated on first load.
   Future<List<CloudAccount>> loadCloudAccounts() async {
+    cloudAccountsUnreadable = false;
     final raw = _prefs.getString(Store._kCloud);
     if (raw == null || raw.isEmpty) return [];
     final secure = SecureStoreService();
@@ -291,10 +302,21 @@ extension StoreExtras on Store {
       try {
         plain = await secure.decrypt(raw);
       } catch (_) {
-        // Ciphertext unreadable (key lost / data restored elsewhere):
-        // keep it untouched, surface as no accounts; re-login will
-        // overwrite via saveCloudAccounts.
-        return [];
+        // Keystore can be briefly unavailable right after process
+        // start (the v0.28.10 log showed startup 无登录, then the
+        // quark credential synced moments later): retry once
+        // before declaring the blob unreadable.
+        try {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+          plain = await secure.decrypt(raw);
+        } catch (_) {
+          // Ciphertext unreadable (key lost / data restored
+          // elsewhere): keep it untouched, surface as no accounts
+          // but flag it so startup does not clear the pan sync;
+          // re-login will overwrite via saveCloudAccounts.
+          cloudAccountsUnreadable = true;
+          return [];
+        }
       }
     } else {
       plain = raw; // legacy plaintext, migrate below
@@ -306,6 +328,7 @@ extension StoreExtras on Store {
           .map((e) => CloudAccount.fromJson(e.cast<String, dynamic>()))
           .toList();
     } catch (_) {
+      cloudAccountsUnreadable = true;
       return [];
     }
     if (!SecureStoreService.isEncrypted(raw) && accounts.isNotEmpty) {
@@ -325,6 +348,13 @@ extension StoreExtras on Store {
     final stored = accounts.isEmpty
         ? plain
         : await SecureStoreService().encrypt(plain);
-    await _prefs.setString(Store._kCloud, stored);
+    // Single-value write is atomic at the SharedPreferences level;
+    // a false result must surface instead of letting the UI report
+    // 登录成功 for a credential that was never persisted (the
+    // account then showed 未登录 after leaving the page/restart).
+    final ok = await _prefs.setString(Store._kCloud, stored);
+    if (!ok) {
+      throw Exception('网盘凭据保存失败（本地存储写入被拒绝），请重试登录');
+    }
   }
 }

@@ -108,7 +108,7 @@ void main() {
             maxQuick: 16,
             maxDeep: PerfProfile.standard.screeningDeepConcurrencyCap,
           );
-      expect(plan.quickConcurrency, 12); // v0.27 peak trim
+      expect(plan.quickConcurrency, 16); // capped by maxQuick
       expect(plan.deepConcurrency, 2); // cap trimmed after v0.25
     });
 

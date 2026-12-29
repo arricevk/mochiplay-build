@@ -677,7 +677,7 @@ class AppState extends ChangeNotifier {
   }
 
   /// Picker 重新梳理： manually re-evaluate every source's sites.
-  void startManualScreeningAll({bool force = true}) {
+  void startManualScreeningAll({bool force = false}) {
     for (final source in sources) {
       if (siteCountForSource(source.id) > 0) {
         startManualScreening(source.id, force: force);
@@ -745,7 +745,12 @@ class AppState extends ChangeNotifier {
     // inside checkAll desyncs checkpoint totals and the resume
     // checkpoint never completes.
     final sites = (_sitesBySource[sourceId] ?? const <VodSite>[])
-        .where((s) => siteSupported(s) && !isNonContentSite(s))
+        .where(
+          (s) =>
+              siteSupported(s) &&
+              !isNonContentSite(s) &&
+              !isKnownCrashSuspectSite(s),
+        )
         .toList();
     final name = sourceName(sourceId);
     var liveSampled = 0;
@@ -815,11 +820,9 @@ class AppState extends ChangeNotifier {
       if (!h.isFresh(DateTime.now(), siteHealth.ttl) || h.restored) {
         return true;
       }
-      return switch (h.effectiveLevel) {
-        SiteHealthLevel.playable || SiteHealthLevel.noResource => false,
-        SiteHealthLevel.hasContent => h.depth != SiteCheckDepth.deep,
-        SiteHealthLevel.pending => true,
-      };
+      // Incremental cache (v0.28.40): any fresh verdict is
+      // reused; only pending/stale/restored sites re-walk.
+      return h.effectiveLevel == SiteHealthLevel.pending;
     }
 
     // Favorites + current first so the sites the user actually
@@ -897,9 +900,8 @@ class AppState extends ChangeNotifier {
     await siteHealth.checkAll(
       queue,
       force: force || mode == 'retryFailed' || mode == 'resume',
-      depth: SiteCheckDepth.deep,
+      depth: SiteCheckDepth.quick,
       plan: plan,
-      timeoutOverride: screeningTimeout,
       isCancelled: () => _screeningCancel,
       // v0.20: 梳理 yields bandwidth to active playback.
       playbackActive: () => HlsProxy.instance.playbackDemandActive,
@@ -2304,17 +2306,19 @@ class AppState extends ChangeNotifier {
     _invalidateDataCaches();
     notifyListeners();
     for (final s in sources) {
-      final stale =
-          s.lastUpdated == null ||
-          (settings.autoUpdateHours > 0 &&
-              DateTime.now().difference(s.lastUpdated!).inHours >=
-                  settings.autoUpdateHours);
       if (s.id == _crashSuspectSourceId) {
-        // Died refreshing this source last time; manual refresh
-        // still works and clears the suspicion.
         continue;
       }
-      if (s.builtin || (_entriesBySource[s.id]?.isEmpty ?? true) || stale) {
+      // v0.28.40: startup never auto-refreshes a source that
+      // already has a catalog — the 20-warehouse / 5000-entry /
+      // 1823-site merge blocked the main thread ~20s after
+      // reinstall and stacked on first-frame work. Stale sources
+      // refresh manually (or on warehouse switch); only a
+      // never-loaded source (empty catalog) fetches at startup.
+      final emptyCatalog =
+          (_entriesBySource[s.id]?.isEmpty ?? true) &&
+          (_sitesBySource[s.id]?.isEmpty ?? true);
+      if (emptyCatalog) {
         // Subscription auto-update only refreshes content; it
         // never triggers screening (v0.16). Standing verdicts
         // keep applying by fingerprint, new sites read as 待测.
@@ -2469,7 +2473,7 @@ class AppState extends ChangeNotifier {
         '「${source.name}」配置已下载（${fetched.info}），开始解析',
       );
       // Parse big payloads off the UI isolate so scrolling stays smooth.
-      var parsed = fetched.text.length > 20000
+      var parsed = fetched.text.length > 2000
           ? await compute(_parseInIsolate, (
               fetched.text,
               source.id,
@@ -2561,7 +2565,15 @@ class AppState extends ChangeNotifier {
         );
         _sitesBySource[source.id] = mergedSites;
         _invalidateDataCaches();
-        await _store.saveSites(source.id, mergedSites);
+        // v0.28.40: encoding 1823 sites synchronously blocked the
+        // UI isolate; large catalogs encode in a background
+        // isolate like entries already did.
+        if (mergedSites.length > 200) {
+          final raw = await compute(_encodeSites, mergedSites);
+          await _store.saveSitesRaw(source.id, raw);
+        } else {
+          await _store.saveSites(source.id, mergedSites);
+        }
       }
       if (parsed.parses.isNotEmpty || parsed.warehouses.isNotEmpty) {
         _parsesBySource[source.id] = parsed.parses;
@@ -2688,7 +2700,7 @@ class AppState extends ChangeNotifier {
           maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
           label: '子仓配置',
         );
-        final sub = text.length > 20000
+        final sub = text.length > 2000
             ? await compute(_parseInIsolate, (
                 text,
                 source.id,
@@ -3599,6 +3611,9 @@ List<T> _decodeList<T>(String? raw, T Function(Map<String, dynamic>) fromJson) {
 /// SharedPreferences value (see store.dart note).
 String _encodeEntries(List<MediaEntry> entries) =>
     encodeJsonListChunked(entries, (e) => e.toJson());
+
+String _encodeSites(List<VodSite> sites) =>
+    encodeJsonListChunked(sites, (s) => s.toJson());
 
 /// Delegating [SiteClient] that adds a saved spider-source slot
 /// Cookie （一号盘/盘链/挂载直链/蜗牛4K) to a resolved play result —

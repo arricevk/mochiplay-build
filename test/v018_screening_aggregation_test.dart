@@ -52,7 +52,7 @@ void main() {
     test('concurrency/timeout clamped to sane ranges', () {
       expect(clampScreeningConcurrency(0), 1);
       expect(clampScreeningConcurrency(6), 6);
-      expect(clampScreeningConcurrency(24), 16); // v0.19 快速档放宽
+      expect(clampScreeningConcurrency(24), 24); // v0.28.40 快速梳理
       expect(clampScreeningTimeoutSeconds(1), 3);
       expect(clampScreeningTimeoutSeconds(12), 12);
       expect(clampScreeningTimeoutSeconds(60), 30);
@@ -298,7 +298,7 @@ void main() {
         force: true,
         concurrencyOverride: 24,
       );
-      expect(peak, lessThanOrEqualTo(16));
+      expect(peak, lessThanOrEqualTo(32));
       expect(peak, greaterThan(1));
     });
 

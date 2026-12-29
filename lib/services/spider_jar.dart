@@ -8,6 +8,7 @@ import '../models.dart';
 import '../parsers/header_utils.dart';
 import '../parsers/json_catalog_parser.dart';
 import 'code_exec_guard.dart';
+import 'crash_marker.dart';
 import 'error_log.dart';
 import 'maccms.dart';
 import 'pan_config_sync.dart';
@@ -299,6 +300,25 @@ class SpiderJarService {
     return CodeExecGuards.jar.run(
       () async {
         if (trace) ErrorLog.breadcrumb('spider-call', '开始 $label');
+        // v0.28.40: mark EVERY jar call (incl. background retest/
+        // preload chains), not just interactive site-load. The
+        // 16:52 SIGSEGV died inside AiNewGuanYing homeVideoContent
+        // during a background chain with no marker, so startup
+        // could not identify/disable the suspect. An existing
+        // marker (interactive site-load) is preserved.
+        final siteKey = arguments['siteKey']?.toString() ?? '';
+        final marked =
+            method == 'call' &&
+            siteKey.isNotEmpty &&
+            CrashMarker.peek() == null;
+        if (marked) {
+          CrashMarker.begin(
+            'site',
+            siteKey,
+            arguments['api']?.toString() ?? siteKey,
+            arguments['method']?.toString() ?? 'call',
+          );
+        }
         try {
           final reply = await invoke();
           if (trace) ErrorLog.breadcrumb('spider-call', '完成 $label');
@@ -311,6 +331,8 @@ class SpiderJarService {
             );
           }
           rethrow;
+        } finally {
+          if (marked) CrashMarker.end('site', siteKey);
         }
       },
       key: _jarKey(method, arguments),
