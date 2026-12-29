@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import '../models.dart';
 import 'cloud_drives.dart';
+import 'error_log.dart';
 
 /// A recognised cloud-drive share line. [driveId] aligns with
 /// `CloudKind.name` / `CloudAccount.id` in cloud_drives.dart:
@@ -115,6 +116,8 @@ class PanResolveResult {
 
 class PanShare {
   PanShare._();
+
+  static final _diagSeen = <String>{};
 
   static const _labels = {
     'aliyun': '阿里云盘',
@@ -333,21 +336,41 @@ class PanShare {
     }
 
     // Flatten every (key, scalar) pair, depth-first.
+    // v0.28.34: `b` may be a JSON *string* (double-encoded,
+    // {"a":"pan139","b":"{\"shareId\":…}"} — the real 逸动4K
+    // shape), so JSON-looking strings are decoded and walked
+    // too, bounded to 3 nested decodes against套娃 payloads.
     final pairs = <(String, String)>[];
-    void walk(Object? node, String key) {
+    var nestedJson = false;
+    void walk(Object? node, String key, int jsonDepth) {
       if (node is Map) {
-        node.forEach((k, v) => walk(v, k.toString()));
+        node.forEach((k, v) => walk(v, k.toString(), jsonDepth));
       } else if (node is List) {
         for (final e in node) {
-          walk(e, key);
+          walk(e, key, jsonDepth);
         }
       } else if (node is String || node is num) {
         final v = node.toString().trim();
-        if (v.isNotEmpty) pairs.add((key.toLowerCase(), v));
+        if (v.isEmpty) return;
+        if (node is String &&
+            jsonDepth < 3 &&
+            (v.startsWith('{') || v.startsWith('['))) {
+          try {
+            final inner = jsonDecode(v);
+            if (inner is Map || inner is List) {
+              nestedJson = true;
+              walk(inner, key, jsonDepth + 1);
+              return;
+            }
+          } catch (_) {
+            // Not JSON after all; fall through as a scalar.
+          }
+        }
+        pairs.add((key.toLowerCase(), v));
       }
     }
 
-    walk(decoded, '');
+    walk(decoded, '', 0);
     if (pairs.isEmpty) return null;
 
     String pick(List<String> keys) {
@@ -434,6 +457,10 @@ class PanShare {
       'share_code',
       'sharekey',
       'share_key',
+      'sharelink',
+      'share_link',
+      'shareurl',
+      'share_url',
     ]);
     if (shareId.isEmpty) {
       // `b` as a bare string payload: share id, optionally glued
@@ -457,6 +484,19 @@ class PanShare {
       }
     }
     if (shareId.contains('://')) shareId = '';
+    // Diagnostic (v0.28.34): key names + value lengths only,
+    // never values, so a real-device log settles the inner key
+    // spelling. Deduped per key signature; detect() runs often.
+    if (nestedJson || shareId.isEmpty) {
+      final sig = pairs.map((p) => '${p.$1}:${p.$2.length}').join(',');
+      if (_diagSeen.add('$driveId|$sig')) {
+        ErrorLog.breadcrumb(
+          'pan-id',
+          'drive=$driveId nestedJson=$nestedJson '
+              'shareIdLen=${shareId.length} keys=$sig',
+        );
+      }
+    }
     return PanShareInfo(
       driveId: driveId,
       shareId: shareId,

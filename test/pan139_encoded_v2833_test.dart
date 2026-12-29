@@ -110,6 +110,51 @@ void main() {
       expect(PanShare.fromEpisode(ep)!.fileId, 'coMark2');
     });
 
+    test('b as JSON string (double-encoded, v0.28.34 real shape)', () {
+      final info = PanShare.detect(
+        enc({
+          'a': 'pan139',
+          'b': jsonEncode({
+            'shareId': 'linkNested1',
+            'fileId': 'coNested2',
+            'pwd': 'ef56',
+            'fileName': 'cross2.mkv',
+          }),
+        }),
+      )!;
+      expect(info.driveId, 'mobile139');
+      expect(info.shareId, 'linkNested1');
+      expect(info.code, 'ef56');
+      expect(info.fileId, 'coNested2');
+      expect(info.fileName, 'cross2.mkv');
+    });
+
+    test('triple-encoded b still unwraps within depth bound', () {
+      final info = PanShare.detect(
+        enc({
+          'a': 'pan139',
+          'b': jsonEncode({
+            'share': jsonEncode({'linkId': 'linkDeep3', 'pwd': 'gh78'}),
+          }),
+        }),
+      )!;
+      expect(info.shareId, 'linkDeep3');
+      expect(info.code, 'gh78');
+    });
+
+    test('b JSON string carrying share URL', () {
+      final shareUrl =
+          'https://yun.'
+          '139.com/shareweb/#/w/i/linkNestedUrl';
+      final info = PanShare.detect(
+        enc({
+          'a': 'pan139',
+          'b': jsonEncode({'shareUrl': shareUrl}),
+        }),
+      )!;
+      expect(info.shareId, 'linkNestedUrl');
+    });
+
     test('unsupported message explains missing condition', () async {
       final r = await PanShare.resolveEpisode(
         const Episode(name: 'x', url: 'opaque-id-123'),
