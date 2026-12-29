@@ -96,8 +96,7 @@ SpiderJarErrorKind classifySpiderJarError(String message) {
   if (message.contains('md5 校验失败')) {
     return SpiderJarErrorKind.md5Mismatch;
   }
-  if (message.contains('下载 spider jar 失败') ||
-      message.contains('下载到的不是 jar')) {
+  if (message.contains('下载 spider jar 失败') || message.contains('下载到的不是 jar')) {
     return message.contains('不是 jar')
         ? SpiderJarErrorKind.notAJar
         : SpiderJarErrorKind.download;
@@ -108,8 +107,7 @@ SpiderJarErrorKind classifySpiderJarError(String message) {
   if (message.contains('缺少依赖类')) {
     return SpiderJarErrorKind.dependencyMissing;
   }
-  if (message.contains('Init 初始化曾失败') ||
-      message.contains('初始化失败')) {
+  if (message.contains('Init 初始化曾失败') || message.contains('初始化失败')) {
     return SpiderJarErrorKind.initFailed;
   }
   return SpiderJarErrorKind.other;
@@ -170,11 +168,14 @@ class SpiderJarService {
     // Six-channel pan credential rewrite before EVERY spider
     // invocation (P0): a jar may have cleared/rewritten the
     // channel files on the previous call, so login-time sync is
-    // not enough. Best-effort and synchronous; native then
-    // re-asserts NewWexFnw_preferences from the sync file inside
-    // the call. (Proxy HTTP calls into an already-loaded spider
-    // are re-synced natively; Dart cannot intercept those.)
-    PanConfigSync.ensureBeforeSpiderCall();
+    // not enough. Best-effort; native then re-asserts
+    // NewWexFnw_preferences from the sync file inside the call.
+    // (Proxy HTTP calls into an already-loaded spider are
+    // re-synced natively; Dart cannot intercept those.)
+    // v0.28.29 ANR fix: awaited but run in a background isolate
+    // — the synchronous rewrite on the UI isolate froze the
+    // 获取播放地址 dialog's first frame.
+    await PanConfigSync.ensureBeforeSpiderCallAsync();
     final reply = await _invoke('call', {
       'jarPath': jarPath,
       'api': api,
@@ -286,7 +287,8 @@ class SpiderJarService {
     // method/api/site as the last log line; background screening
     // calls would flood the log and stay silent. Api/site names
     // only — never ext (it can carry pan credentials).
-    final trace = (method == 'call' || method == 'ensureJar') &&
+    final trace =
+        (method == 'call' || method == 'ensureJar') &&
         (!CodeExecGuards.inBackgroundZone ||
             arguments['method'] == 'homeVideoContent' ||
             arguments['method'] == 'homeContent');
@@ -317,9 +319,7 @@ class SpiderJarService {
       // site/warehouse (epoch bump) instead of running stale
       // site code after the switch. Background screening calls
       // keep their own cancellation and pass no epoch.
-      epoch: CodeExecGuards.inBackgroundZone
-          ? null
-          : CodeExecGuards.jarEpoch,
+      epoch: CodeExecGuards.inBackgroundZone ? null : CodeExecGuards.jarEpoch,
     );
   }
 }

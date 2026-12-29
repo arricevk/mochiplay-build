@@ -18,7 +18,8 @@ void main() {
         'aliyun': 'refresh-token',
         'pan123': 'token123',
         'tianyi': 'cookie189',
-        'mobile139': 'cookie139',
+        'mobile139':
+            'Os_SSo_Sid=x; authorization=Basic%20pc:13800000000:tok; RMKEY=y',
       });
       final map = PanConfigSync.preferenceMap();
       expect(map['Wex_quark_cookie'], '__pus=a; __puus=b');
@@ -33,8 +34,13 @@ void main() {
       expect(map['Wex_pan123_cookie'], 'token123');
       expect(map['Wex_pan189_cookie'], 'cookie189');
       expect(map['Wex_tianyi_cookie'], 'cookie189');
-      expect(map['Wex_139_cookie'], 'cookie139');
-      expect(map['Wex_ydyun_cookie'], 'cookie139');
+      // v0.28.29 per-key shapes.
+      expect(map['Wex_139_cookie'], 'Basic pc:13800000000:tok;');
+      expect(
+        map['Wex_ydyun_cookie'],
+        'Os_SSo_Sid=x; authorization=Basic pc:13800000000:tok; RMKEY=y',
+      );
+      expect(map['139_cookie'], 'authorization=Basic%20pc:13800000000:tok');
       // Wrong v0.28.5 keys must not be written any more.
       expect(map.containsKey('Wex_aliyun_token'), isFalse);
       expect(map.containsKey('Wex_123_cookie'), isFalse);
@@ -47,7 +53,14 @@ void main() {
       const guangya = '{"access_token":"at2","refresh_token":"rt2"}';
       PanConfigSync.setForTest({'xunlei': thunder, 'guangya': guangya});
       final map = PanConfigSync.preferenceMap();
-      expect(map['thunderCfg'], thunder);
+      // v0.28.29: thunderCfg is the field-alias superset JSON.
+      final cfg = jsonDecode(map['thunderCfg']!) as Map;
+      expect(cfg['access_token'], 'at1');
+      expect(cfg['accessToken'], 'at1');
+      expect(cfg['token'], 'at1');
+      expect(cfg['authorization'], 'Bearer at1');
+      expect(cfg['refresh_token'], 'rt1');
+      expect(cfg['refreshToken'], 'rt1');
       expect(map['Wex_thunder_token'], 'at1');
       expect(map['Wex_GuangYa_Cache'], guangya);
       expect(map['Wex_guangya_token'], 'at2');
@@ -101,8 +114,68 @@ void main() {
     });
 
     test('summary carries drive + length only', () {
-      PanConfigSync.setForTest({'quark': '12345', 'baidu': '123'});
-      expect(PanConfigSync.syncSummary(), 'baidu:len=3 quark:len=5');
+      PanConfigSync.setForTest({'aliyun': '12345', 'pan123': '123'});
+      // v0.28.29: 123 carries its token length detail.
+      expect(
+        PanConfigSync.syncSummary(),
+        'aliyun:len=5 pan123:len=3[token:len=3]',
+      );
+    });
+
+    test('summary shows paired segment lengths / missing (v0.28.8)', () {
+      PanConfigSync.setForTest({
+        'quark': '__pus=aaaa; __puus=bb',
+        'baidu': 'BDUSS=ccc',
+      });
+      expect(
+        PanConfigSync.syncSummary(),
+        'baidu:len=9[BDUSS:len=3,STOKEN:missing] '
+        'quark:len=21[__pus:len=4,__puus:len=2]',
+      );
+    });
+  });
+
+  group('credential normalization (v0.28.8)', () {
+    test('strips Cookie: prefix, quotes, CRLF and empty segments', () {
+      expect(
+        PanConfigSync.normalizeCredential(
+          'quark',
+          'Cookie: "__pus=a;;\r\n __puus=b; "',
+        ),
+        '__pus=a; __puus=b',
+      );
+    });
+
+    test('first occurrence of a repeated segment wins', () {
+      expect(
+        PanConfigSync.normalizeCredential(
+          'quark',
+          '__pus=new; __puus=b; __pus=stale',
+        ),
+        '__pus=new; __puus=b',
+      );
+    });
+
+    test('token and JSON credentials stay verbatim', () {
+      expect(
+        PanConfigSync.normalizeCredential('aliyun', '  refresh-token  '),
+        'refresh-token',
+      );
+      const json = '{"access_token":"a;b","refresh_token":"c"}';
+      expect(PanConfigSync.normalizeCredential('xunlei', json), json);
+    });
+
+    test('update() syncs the normalized cookie', () {
+      PanConfigSync.update([
+        const CloudAccount(
+          kind: CloudKind.quark,
+          credential: 'Cookie: __pus=a;\n__puus=b',
+        ),
+      ]);
+      expect(
+        PanConfigSync.preferenceMap()['Wex_quark_cookie'],
+        '__pus=a; __puus=b',
+      );
     });
   });
 

@@ -749,9 +749,14 @@ class PlayerBottomBar extends StatelessWidget {
 /// tiny PiP / split-screen sliver the unbounded Text in a
 /// mainAxisSize.min Row overflowed on the right.
 class PlayerBufferingPill extends StatelessWidget {
-  const PlayerBufferingPill({super.key, required this.label});
+  const PlayerBufferingPill({super.key, required this.label, this.onCancel});
 
   final String label;
+
+  /// v0.28.29: buffering/opening is cancellable — a hung line
+  /// used to leave only the back key, and the spinner read as a
+  /// freeze. Null hides the button (presentational tests).
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -781,6 +786,17 @@ class PlayerBufferingPill extends StatelessWidget {
               style: const TextStyle(color: Colors.white70, fontSize: 11.5),
             ),
           ),
+          if (onCancel != null)
+            TextButton(
+              onPressed: onCancel,
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text('取消', style: TextStyle(fontSize: 11.5)),
+            ),
         ],
       ),
     );
@@ -2068,6 +2084,11 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   bool _fullscreen = false;
   bool _playing = false;
   bool _buffering = true;
+
+  /// User cancelled the current load (v0.28.29): the open seq is
+  /// invalidated and late buffering=true events from the aborted
+  /// stream must not resurrect the pill. Cleared on next open.
+  bool _loadCancelled = false;
   String? _phaseLabel;
   // Position/duration/hint/brightness update many times per second;
   // they live in notifiers so only the progress bar / overlay rebuild,
@@ -2431,6 +2452,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       _player.stream.buffering.listen((v) {
         _guardListener('buffering', () {
           if (!mounted || _disposed) return;
+          if (_loadCancelled && v) return;
           final was = _buffering;
           if (v != _buffering) setState(() => _buffering = v);
           // v0.24: count false→true transitions only, ignoring
@@ -3669,6 +3691,28 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _openCurrent(resume: true, keepLine: true);
   }
 
+  /// Cancel the current load (v0.28.29): invalidate the open
+  /// sequence so every in-flight resolve/open continuation
+  /// discards its result (the seq checks already exist), pause
+  /// the player, and drop the buffering pill. The page stays —
+  /// the user can pick another episode/line or go back.
+  void _cancelBuffering() {
+    _openSeq++;
+    _loadCancelled = true;
+    _stallTimer?.cancel();
+    _bufferingSince = null;
+    // ignore: unawaited_futures
+    _player.pause().catchError((_) {});
+    if (mounted) {
+      setState(() {
+        _buffering = false;
+        _opening = false;
+        _phaseLabel = null;
+      });
+    }
+    _showHint('已取消加载，可选集或换线路重试');
+  }
+
   void _switchLine(int index) {
     // Manual line pick: fresh recovery round from this line.
     _resetRecoverySession();
@@ -3761,6 +3805,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     bool forceProxyRefresh = false,
   }) async {
     final seq = ++_openSeq;
+    _loadCancelled = false;
     _disarmStallTimer();
     _awaitingFirstFrame = false;
     _handledErrorFingerprints.clear();
@@ -3837,6 +3882,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       _parseOverride = null;
       _parseOverrideKey = null;
     }
+    _loadCancelled = false;
     if (mounted) {
       setState(() {
         _opening = true;
@@ -5710,7 +5756,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
                 // Small centred pill (v0.19): 18dp spinner +
                 // 11.5dp label, not a big spinner block.
                 Center(
-                  child: PlayerBufferingPill(label: _phaseLabel ?? '正在缓冲…'),
+                  child: PlayerBufferingPill(
+                    label: _phaseLabel ?? '正在缓冲…',
+                    onCancel: _cancelBuffering,
+                  ),
                 ),
               // Error panel owns the whole video area (bounded +
               // scrollable); controls hide while it shows so text

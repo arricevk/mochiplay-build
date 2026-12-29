@@ -126,7 +126,7 @@ void main() {
       expect(normalized, isNot(contains('%3A')));
     });
 
-    test('同步只写 Basic 单段', () {
+    test('同步按 key 分形态 (v0.28.29)', () {
       PanConfigSync.update([
         const CloudAccount(
           kind: CloudKind.mobile139,
@@ -136,8 +136,20 @@ void main() {
         ),
       ]);
       final map = PanConfigSync.preferenceMap();
-      expect(map['Wex_139_cookie'], 'authorization=Basic%20$token');
-      expect(map['Wex_ydyun_cookie'], 'authorization=Basic%20$token');
+      // Wex_139_cookie: bare Basic value, literal space, no prefix.
+      expect(map['Wex_139_cookie'], 'Basic $token;');
+      // Wex_ydyun_cookie: complete cookie, literal space.
+      expect(
+        map['Wex_ydyun_cookie'],
+        'Os_SSo_Sid=x; authorization=Basic $token; RMKEY=y',
+      );
+      // 139_cookie / bare drive key: single %20 segment.
+      expect(map['139_cookie'], 'authorization=Basic%20$token');
+      expect(map['mobile139'], 'authorization=Basic%20$token');
+      expect(
+        PanConfigSync.bareCredential('mobile139'),
+        'authorization=Basic%20$token',
+      );
       expect(
         PanConfigSync.normalizeCredential(
           'mobile139',
@@ -324,7 +336,10 @@ void main() {
         }
         // v0.28.28: re-login confirms via user/info, not list.
         if (req.url.path.contains('user/info')) {
-          return _json({'code': 0, 'data': {'uid': 1}});
+          return _json({
+            'code': 0,
+            'data': {'uid': 1},
+          });
         }
         listCalls++;
         if (listCalls == 1) {

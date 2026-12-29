@@ -1759,12 +1759,27 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Total budget for one detail fetch behind the 获取播放地址
+  /// dialog (v0.28.29): a hung spider detail used to spin the
+  /// non-cancellable dialog until the native call timeout (30s+)
+  /// and read as an ANR. The dialog is cancellable now, and the
+  /// underlying await also gives up at 25s so a discarded result
+  /// does not linger.
+  static const resolveSiteEntryTimeout = Duration(seconds: 25);
+
   /// Open a site entry: fetch detail episodes if needed.
   Future<MediaEntry> resolveSiteEntry(MediaEntry entry) async {
     if (entry.episodes.isNotEmpty || entry.siteKey.isEmpty) return entry;
     final site = allSites.where((s) => s.key == entry.siteKey).firstOrNull;
     if (site == null) throw Exception('站点已不存在，请刷新订阅源');
-    return siteClient(site).detail(entry);
+    return siteClient(site)
+        .detail(entry)
+        .timeout(
+          resolveSiteEntryTimeout,
+          onTimeout: () => throw Exception(
+            '获取播放地址超时（${resolveSiteEntryTimeout.inSeconds}秒），可换个站点重试',
+          ),
+        );
   }
 
   bool get darkMode => settings.darkMode;
@@ -1948,11 +1963,23 @@ class AppState extends ChangeNotifier {
       authoritative: !_store.cloudAccountsUnreadable,
     );
     PanConfigSync.sessionRefresher = refreshPanSession;
+    // 123 账号密码已存但无 token (v0.28.29): sign in once in the
+    // background to mint + sync the token, instead of waiting
+    // for a spider line to answer 账号密码未配置. Fire-and-
+    // forget: startup must not block on the network.
+    if (PanConfigSync.canBootstrap('pan123')) {
+      // ignore: unawaited_futures
+      refreshPanSession('pan123');
+    }
     ErrorLog.breadcrumb(
       'startup',
       'MochiPlay ${AppInfo.buildMarker} 网盘同步：'
-      '${_store.cloudAccountsUnreadable ? "凭据读取失败（保留上次同步）" : PanConfigSync.syncSummary().isEmpty ? "无登录" : PanConfigSync.syncSummary()}'
-      '${crashSuspectSiteName != null ? ' 嫌疑站点=$crashSuspectSiteName' : ''}',
+          '${_store.cloudAccountsUnreadable
+              ? "凭据读取失败（保留上次同步）"
+              : PanConfigSync.syncSummary().isEmpty
+              ? "无登录"
+              : PanConfigSync.syncSummary()}'
+          '${crashSuspectSiteName != null ? ' 嫌疑站点=$crashSuspectSiteName' : ''}',
     );
     // Legacy flat health seeds the default environment bucket;
     // per-env buckets (v0.18) overlay it when present.
@@ -2177,10 +2204,7 @@ class AppState extends ChangeNotifier {
     }
     if (refreshing.contains(source.id)) {
       _pendingRefresh[source.id] = source;
-      ErrorLog.breadcrumb(
-        'source-refresh',
-        '「${source.name}」刷新中，新的刷新请求已排队',
-      );
+      ErrorLog.breadcrumb('source-refresh', '「${source.name}」刷新中，新的刷新请求已排队');
       return _pendingRefreshDone
           .putIfAbsent(source.id, Completer<void>.new)
           .future;
@@ -2279,10 +2303,7 @@ class AppState extends ChangeNotifier {
       // Source deleted mid-refresh: discard everything instead of
       // resurrecting its entries/sites (v0.28.11).
       if (!sources.any((s) => s.id == source.id)) {
-        ErrorLog.breadcrumb(
-        'source-refresh',
-        '「${source.name}」已被删除，丢弃本次刷新结果',
-      );
+        ErrorLog.breadcrumb('source-refresh', '「${source.name}」已被删除，丢弃本次刷新结果');
         return;
       }
       CrashMarker.stage('source', source.id, 'save');
@@ -2388,20 +2409,14 @@ class AppState extends ChangeNotifier {
               queued?.disabledWarehouseUrls ?? disabledWarehouses,
         ),
       );
-      ErrorLog.breadcrumb(
-        'source-refresh',
-        '「${source.name}」刷新完成：$summary',
-      );
+      ErrorLog.breadcrumb('source-refresh', '「${source.name}」刷新完成：$summary');
       // v0.16: refresh/update does NOT screen. Previous verdicts
       // persist by site fingerprint (removed sites stay removed);
       // new/changed sites show as 待测 until the user manually
       // taps 梳理源 / 重新梳理.
     } catch (e) {
       final human = humanizeFetchError(e);
-      ErrorLog.breadcrumb(
-        'source-refresh',
-        '「${source.name}」刷新失败：$human',
-      );
+      ErrorLog.breadcrumb('source-refresh', '「${source.name}」刷新失败：$human');
       if (sources.any((s) => s.id == source.id)) {
         _replaceSource(
           source.copyWith(
@@ -2521,8 +2536,7 @@ class AppState extends ChangeNotifier {
     // catalog while the refresh rebuilds it (v0.28.11). Cancel
     // this source's run/queue; verdicts already landed persist.
     _screeningQueue.removeWhere((e) => e.$1 == source.id);
-    if (_screeningRunning &&
-        screeningNotifier.value?.sourceId == source.id) {
+    if (_screeningRunning && screeningNotifier.value?.sourceId == source.id) {
       ErrorLog.breadcrumb('screening', '仓库切换，取消「${current.name}」梳理');
       _screeningCancel = true;
     }
@@ -2782,6 +2796,26 @@ class AppState extends ChangeNotifier {
   /// but the caller should surface the warning so a later spider
   /// auth error is not a mystery.
   Future<List<String>> saveCloudAccount(CloudAccount account) async {
+    // 123 re-login merge (v0.28.29): a fresh password login is
+    // saved BEFORE verification with an empty extra, which used
+    // to erase the previously minted token; if verification then
+    // failed, the drive had neither token nor a way back except
+    // re-login. Keep the old extra token until a new one lands.
+    if (account.kind.name == 'pan123' &&
+        (account.extra['token']?.trim().isEmpty ?? true)) {
+      for (final a in cloudAccounts) {
+        if (a.kind == account.kind &&
+            (a.extra['token']?.trim().isNotEmpty ?? false)) {
+          account = account.copyWith(
+            extra: {
+              ...a.extra,
+              for (final e in account.extra.entries)
+                if (e.value.trim().isNotEmpty) e.key: e.value,
+            },
+          );
+        }
+      }
+    }
     final next = [
       for (final a in cloudAccounts)
         if (a.kind != account.kind) a,
@@ -2795,6 +2829,13 @@ class AppState extends ChangeNotifier {
     SpiderSlotCredentials.update(cloudAccounts);
     PanConfigSync.update(cloudAccounts);
     notifyListeners();
+    // 123 saved with 账号密码 but still no token (v0.28.29):
+    // bootstrap the token now (deduped in refreshPanSession)
+    // instead of leaving spiders to report 账号密码未配置.
+    if (account.kind.name == 'pan123' && PanConfigSync.canBootstrap('pan123')) {
+      // ignore: unawaited_futures
+      refreshPanSession('pan123');
+    }
     return PanConfigSync.credentialWarnings(
       account.kind.name,
       // 123: the synced credential is extra['token'], not the
@@ -2844,15 +2885,35 @@ class AppState extends ChangeNotifier {
   /// Set-Cookie segments (__puus) are absorbed, persist the
   /// refreshed credential and re-sync to spiders. Guest/expired
   /// sessions return false instead of re-injecting a dead cookie.
-  Future<bool> refreshPanSession(String driveId) async {
+  final _panRefreshInFlight = <String, Future<bool>>{};
+
+  Future<bool> refreshPanSession(String driveId) {
+    final running = _panRefreshInFlight[driveId];
+    if (running != null) return running;
+    final future = _refreshPanSession(driveId);
+    _panRefreshInFlight[driveId] = future;
+    return future.whenComplete(() => _panRefreshInFlight.remove(driveId));
+  }
+
+  Future<bool> _refreshPanSession(String driveId) async {
     CloudAccount? account;
     for (final a in cloudAccounts) {
       if (a.kind.name == driveId) account = a;
     }
-    // 123 web login: credential is empty, token lives in extra.
+    // 123 web login: credential is the account, token in extra.
+    // v0.28.29 bootstrap: 账号+密码 stored but NO token yet must
+    // still sign in — the old gate required an existing token,
+    // so a password-only save could never mint one and spiders
+    // kept answering 账号密码未配置.
+    final canBootstrap123 =
+        driveId == 'pan123' &&
+        account != null &&
+        account.credential.trim().isNotEmpty &&
+        account.password.isNotEmpty;
     if (account == null ||
         (account.credential.isEmpty &&
-            (account.extra['token']?.isEmpty ?? true))) {
+            (account.extra['token']?.isEmpty ?? true) &&
+            !canBootstrap123)) {
       return false;
     }
     try {

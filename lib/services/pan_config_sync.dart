@@ -58,6 +58,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'cloud_drives.dart';
 import 'error_log.dart';
@@ -222,11 +223,23 @@ class PanConfigSync {
   /// storming that eviction path while other calls execute.
   static final _refreshInFlight = <String, Future<bool>>{};
 
+  /// Drives that can bootstrap a session from stored account +
+  /// password with NO synced credential yet (v0.28.29: 123 saved
+  /// with 账号密码 but no token — spiders said 账号密码未配置
+  /// because nothing ever signed in to mint the token, and the
+  /// refresh gate below required an existing credential, so the
+  /// bootstrap could never run). Recorded by [update].
+  static final _bootstrapDrives = <String>{};
+
+  static bool canBootstrap(String driveId) =>
+      _bootstrapDrives.contains(driveId);
+
   static Future<bool> refreshSession(String driveId) {
     final running = _refreshInFlight[driveId];
     if (running != null) return running;
     final refresher = sessionRefresher;
-    if (refresher == null || credentialFor(driveId).isEmpty) {
+    if (refresher == null ||
+        (credentialFor(driveId).isEmpty && !canBootstrap(driveId))) {
       return Future.value(false);
     }
     final future = () async {
@@ -297,10 +310,39 @@ class PanConfigSync {
       out['_mochi_sync_nonce'] = '$_syncNonce';
     }
     _credentials.forEach((driveId, credential) {
+      // 139 per-key shapes (v0.28.29): each 配置中心 slot parses a
+      // different form, and writing the single-segment cookie to
+      // all three left MyPan lines answering 请去配置中心登录
+      // despite a working app login.
+      // - Wex_139_cookie: bare `Basic pc:<账号>:<token>;`
+      //   (literal space, no authorization= prefix)
+      // - Wex_ydyun_cookie: the complete cookie, literal space
+      // - 139_cookie + bare drive key: the single segment
+      //   `authorization=Basic%20…` (unchanged)
+      if (driveId == 'mobile139') {
+        final wex = mobile139WexCredential(credential);
+        final full = mobile139FullCookieCredential(credential);
+        final single = mobile139SyncCredential(credential);
+        if (wex.isNotEmpty) out['Wex_139_cookie'] = wex;
+        if (full.isNotEmpty) out['Wex_ydyun_cookie'] = full;
+        if (single.isNotEmpty) {
+          out['139_cookie'] = single;
+          out[driveId] = single;
+        }
+        return;
+      }
       for (final key in prefKeys[driveId] ?? const <String>[]) {
-        // JSON-credential drives: the *Cfg/*Cache key takes the
-        // whole JSON, the *_token key the bare access_token.
-        if (key == 'Wex_thunder_token' || key == 'Wex_guangya_token') {
+        if (key == 'thunderCfg') {
+          // Field-alias superset JSON (v0.28.29, see
+          // XunleiCredential.encodeSuperset).
+          out[key] = parseXunleiCredential(credential).encodeSuperset();
+        } else if (key == 'Wex_thunder_token') {
+          // Bare access_token only (v0.28.29): when none can be
+          // extracted write EMPTY (clearing any stale prefs
+          // value) instead of the whole credential JSON, which
+          // spiders took as a token and then judged 未登录.
+          out[key] = jsonAccessToken(credential);
+        } else if (key == 'Wex_guangya_token') {
           final token = jsonAccessToken(credential);
           out[key] = token.isNotEmpty ? token : credential;
         } else {
@@ -329,12 +371,26 @@ class PanConfigSync {
     Iterable<CloudAccount> accounts, {
     bool authoritative = true,
   }) {
+    final accountList = accounts.toList();
     final next = {
-      for (final a in accounts)
+      for (final a in accountList)
         if (prefKeys.containsKey(a.kind.name) &&
             _accountCredential(a).isNotEmpty)
           a.kind.name: _accountCredential(a),
     };
+    // 123 with 账号+密码 but no token yet can bootstrap (see
+    // [_bootstrapDrives]); every other drive needs a credential.
+    _bootstrapDrives
+      ..clear()
+      ..addAll([
+        for (final a in accountList)
+          if (a.kind.name == 'pan123' &&
+              a.credential.trim().isNotEmpty &&
+              a.password.isNotEmpty &&
+              (a.extra['token']?.trim().isEmpty ?? true) &&
+              !a.credential.trim().startsWith('eyJ'))
+            'pan123',
+      ]);
     if (!authoritative && next.isEmpty && _credentials.isNotEmpty) {
       ErrorLog.breadcrumb('pan-sync', '凭据读取不完整，保留上次同步 ${syncSummary()}');
       return;
@@ -346,6 +402,12 @@ class PanConfigSync {
     if (changed) {
       _lastRewriteAt = null;
       _lastEnsureAt = null;
+      // Login/logout/rotation (v0.28.29): bump the sync nonce so
+      // native evicts spider instances and re-runs Init with the
+      // new credential instead of serving the 配置中心 values
+      // cached at the previous Init. (A seed-only logout map
+      // omits the nonce — see [preferenceMap].)
+      _syncNonce++;
     }
     writeSyncFile();
   }
@@ -368,6 +430,28 @@ class PanConfigSync {
     final raw = credential.isNotEmpty
         ? credential
         : a.extra['token']?.trim() ?? '';
+    // 迅雷 (v0.28.29): parse + merge the extra captcha/device/
+    // user mirrors, then re-encode normalized. A credential with
+    // neither access nor refresh token (cookie-only harvest,
+    // empty JSON) syncs NOTHING — syncing it left thunderCfg
+    // holding a tokenless blob spiders judged 未登录 while the
+    // sync summary claimed the drive was synced.
+    if (a.kind.name == 'xunlei') {
+      final cred = parseXunleiCredential(raw).mergeExtra(a.extra);
+      if (cred.accessToken.isEmpty && cred.refreshToken.isEmpty) return '';
+      return cred.encode();
+    }
+    // 139 (v0.28.29): the registry keeps the COMPLETE cookie;
+    // [preferenceMap] derives the per-key shapes and
+    // [bareCredential] the single segment for file channels.
+    // Collapsing to the single segment here (v0.28.27) destroyed
+    // the full cookie Wex_ydyun_cookie needs. No authorization
+    // segment -> sync nothing rather than a mail-cookie string.
+    if (a.kind.name == 'mobile139') {
+      return mobile139FullCookieCredential(raw).isEmpty
+          ? ''
+          : normalizeMobile139Credential(raw);
+    }
     return normalizeCredential(a.kind.name, raw);
   }
 
@@ -444,6 +528,8 @@ class PanConfigSync {
     _lastEnsureAt = null;
     _lastEnsureSignature = null;
     _refreshInFlight.clear();
+    _bootstrapDrives.clear();
+    _ensureInFlight = null;
     rootsOverrideForTest = null;
     lastChannelResult = null;
     _lastChannelSummary = '';
@@ -479,11 +565,49 @@ class PanConfigSync {
   /// “quark:len=1488[__pus:len=210,__puus:len=180] baidu:len=1220”
   /// — drive ids + lengths only, never credential material.
   /// Empty when nothing is synced.
+  /// Field lengths for the three drives users screenshot when a
+  /// line says 未配置/未登录 (v0.28.29): 123 token, 迅雷
+  /// access/refresh/captcha/device/user, 139 authorization.
+  /// Lengths only — never values.
+  static Map<String, int> credentialFieldLengths(
+    String driveId,
+    String credential,
+  ) {
+    switch (driveId) {
+      case 'pan123':
+        return {'token': credential.length};
+      case 'xunlei':
+        final cred = parseXunleiCredential(credential);
+        return {
+          'access': cred.accessToken.length,
+          'refresh': cred.refreshToken.length,
+          'captcha': cred.captchaToken.length,
+          'device': cred.deviceId.length,
+          'user': cred.userId.length,
+        };
+      case 'mobile139':
+        return {
+          'authorization': mobile139Authorization(credential).length,
+          'wex': mobile139WexCredential(credential).length,
+          'full': mobile139FullCookieCredential(credential).length,
+        };
+      default:
+        return const {};
+    }
+  }
+
   static String syncSummary() {
     final ids = _credentials.keys.toList()..sort();
     return ids
         .map((id) {
           final credential = _credentials[id]!;
+          final fields = credentialFieldLengths(id, credential);
+          if (fields.isNotEmpty) {
+            final detail = fields.entries
+                .map((e) => '${e.key}:len=${e.value}')
+                .join(',');
+            return '$id:len=${credential.length}[$detail]';
+          }
           final segments = summarySegments[id];
           if (segments == null) return '$id:len=${credential.length}';
           final detail = segments
@@ -614,6 +738,151 @@ class PanConfigSync {
     return writeSyncFileTo(file ?? syncFile, roots: roots);
   }
 
+  /// In-flight async ensure, shared by concurrent spider calls so
+  /// a second call cannot slip past the throttle stamp and invoke
+  /// native before the sync file lands.
+  static Future<PanChannelSyncResult?>? _ensureInFlight;
+
+  /// Async [ensureBeforeSpiderCall] (v0.28.29 ANR fix): the
+  /// six-channel rewrite is dozens of synchronous file
+  /// reads/writes + readback verifies; running it on the UI
+  /// isolate right after the 获取播放地址 dialog showed froze
+  /// the first frame (and the whole app when storage was slow).
+  /// The work now runs in a background isolate; the caller awaits
+  /// it before the native spider invocation, so ordering (sync
+  /// file + channels landed before native reads them) is kept.
+  /// Throttle semantics match the sync version. Any isolate
+  /// failure falls back to the synchronous path — a slow sync
+  /// beats a missing one.
+  static Future<PanChannelSyncResult?> ensureBeforeSpiderCallAsync({
+    DateTime? now,
+  }) {
+    final running = _ensureInFlight;
+    if (running != null) return running;
+    final at = now ?? DateTime.now();
+    final signature = _credentialSignature();
+    final last = _lastEnsureAt;
+    if (last != null &&
+        _lastEnsureSignature == signature &&
+        at.difference(last) < ensureThrottle) {
+      return Future.value(lastChannelResult);
+    }
+    _lastEnsureAt = at;
+    _lastEnsureSignature = signature;
+    final roots = rootsOverrideForTest ?? rootsForCacheDir(syncFile.parent);
+    // Capture locals BEFORE Isolate.run: the closure body runs in
+    // the new isolate, where static fields are fresh/empty —
+    // reading _credentials/_syncNonce inside it would sync an
+    // empty registry (and wipe every channel file).
+    final credentialsSnapshot = Map<String, String>.of(_credentials);
+    final nonceSnapshot = _syncNonce;
+    final syncFilePath = syncFile.path;
+    final removalSweep = _removalSignature != signature;
+    final future = () async {
+      try {
+        final reply = await Isolate.run(
+          () => _ensureInIsolate((
+            credentials: credentialsSnapshot,
+            nonce: nonceSnapshot,
+            syncFilePath: syncFilePath,
+            cacheDir: roots?.cacheDir ?? '',
+            appDir: roots?.appDir ?? '',
+            removalSweep: removalSweep,
+            signature: signature,
+          )),
+        );
+        final result = _resultFromIsolate(reply);
+        if (result != null) {
+          lastChannelResult = result;
+          _removalSignature = signature;
+          final summary = '${result.summary()} | ${syncSummary()}';
+          if (summary != _lastChannelSummary || !result.ok) {
+            _lastChannelSummary = summary;
+            ErrorLog.breadcrumb(
+              'pan-channels',
+              summary.trim().endsWith('|')
+                  ? '${result.summary()} | （无网盘登录）'
+                  : summary,
+            );
+          }
+        }
+        return result;
+      } catch (_) {
+        // Isolate unavailable/failed: synchronous fallback.
+        return writeSyncFileTo(syncFile, roots: roots);
+      } finally {
+        _ensureInFlight = null;
+      }
+    }();
+    _ensureInFlight = future;
+    return future;
+  }
+
+  /// Background-isolate body for [ensureBeforeSpiderCallAsync].
+  /// Static state is isolate-local: seed the registry/nonce and
+  /// suppress the duplicate pan-sync breadcrumb (the main isolate
+  /// already logged it at update time).
+  static Map<String, Object?> _ensureInIsolate(
+    ({
+      Map<String, String> credentials,
+      int nonce,
+      String syncFilePath,
+      String cacheDir,
+      String appDir,
+      bool removalSweep,
+      String signature,
+    })
+    args,
+  ) {
+    _credentials = args.credentials;
+    _syncNonce = args.nonce;
+    _lastSummary = syncSummary();
+    _removalSignature = args.removalSweep ? null : args.signature;
+    final result = writeSyncFileTo(
+      File(args.syncFilePath),
+      roots: args.cacheDir.isEmpty
+          ? null
+          : PanChannelRoots(cacheDir: args.cacheDir, appDir: args.appDir),
+    );
+    if (result == null) return const {};
+    return {
+      for (final e in result.channels.entries)
+        e.key: <String, Object?>{
+          'written': e.value.written,
+          'verified': e.value.verified,
+          'removed': e.value.removed,
+          'failures': e.value.failures,
+          'notes': e.value.notes,
+          'staleKeys': e.value.staleKeys,
+        },
+    };
+  }
+
+  static PanChannelSyncResult? _resultFromIsolate(Map<String, Object?> reply) {
+    if (reply.isEmpty) return null;
+    final channels = <String, PanChannelOutcome>{};
+    for (final name in channelNames) {
+      final raw = reply[name];
+      final outcome = PanChannelOutcome();
+      if (raw is Map) {
+        outcome.written = (raw['written'] as num?)?.toInt() ?? 0;
+        outcome.verified = (raw['verified'] as num?)?.toInt() ?? 0;
+        outcome.removed = (raw['removed'] as num?)?.toInt() ?? 0;
+        outcome.failures.addAll(
+          (raw['failures'] as List? ?? const []).map((e) => '$e'),
+        );
+        outcome.notes.addAll(
+          (raw['notes'] as List? ?? const []).map((e) => '$e'),
+        );
+        outcome.staleKeys.addAll(
+          (raw['staleKeys'] as List? ?? const []).map((e) => '$e'),
+        );
+      }
+      channels[name] = outcome;
+    }
+    return PanChannelSyncResult(channels);
+  }
+
   /// Test seam: channel roots to use instead of deriving them
   /// from the sync file location.
   static PanChannelRoots? rootsOverrideForTest;
@@ -742,7 +1011,14 @@ class PanConfigSync {
   static String bareCredential(String driveId) {
     final credential = credentialFor(driveId);
     if (credential.isEmpty) return '';
-    if (driveId == 'xunlei' || driveId == 'guangya') {
+    // 139 file channels keep the single segment (v0.28.29); the
+    // registry now holds the complete cookie for preferenceMap.
+    if (driveId == 'mobile139') return mobile139SyncCredential(credential);
+    if (driveId == 'xunlei') {
+      // Bare access only; no whole-JSON fallback (v0.28.29).
+      return jsonAccessToken(credential);
+    }
+    if (driveId == 'guangya') {
       final token = jsonAccessToken(credential);
       return token.isNotEmpty ? token : credential;
     }
@@ -1238,6 +1514,25 @@ class PanConfigSync {
             '站点线路可能仍报未配置；若播放失败请到网盘页重新登录阿里云盘',
           );
         }
+      case 'xunlei':
+        final cred = parseXunleiCredential(value);
+        final lens =
+            'access:len=${cred.accessToken.length} '
+            'refresh:len=${cred.refreshToken.length} '
+            'captcha:len=${cred.captchaToken.length} '
+            'device:len=${cred.deviceId.length} '
+            'user:len=${cred.userId.length}';
+        if (cred.accessToken.isEmpty && cred.refreshToken.isEmpty) {
+          warnings.add(
+            '迅雷凭据里没有 access/refresh token（$lens），'
+            '站点线路会报未登录；请到网盘页用官方登录页重新登录迅雷云盘',
+          );
+        } else if (cred.captchaToken.isEmpty || cred.deviceId.isEmpty) {
+          warnings.add(
+            '迅雷凭据不完整（$lens），站点线路可能仍报未登录；'
+            '若播放失败请到网盘页重新登录迅雷云盘',
+          );
+        }
       case 'pan123':
         if (!value.startsWith('eyJ') && value.length < 16) {
           warnings.add(
@@ -1387,14 +1682,26 @@ class PanConfigSync {
     // Four-drive credential presence (v0.28.27): lengths and
     // paired-segment lengths only, so a 139/189/阿里/123 login
     // that synced a half credential is visible in a screenshot.
-    for (final driveId in const ['aliyun', 'mobile139', 'tianyi', 'pan123']) {
+    for (final driveId in const [
+      'aliyun',
+      'mobile139',
+      'tianyi',
+      'pan123',
+      'xunlei',
+    ]) {
       final credential = credentialFor(driveId);
       if (credential.isEmpty) {
         b.writeln('凭据 $driveId：未登录/未同步');
         continue;
       }
+      // 123/139/迅雷 field lengths (v0.28.29) — the three drives
+      // whose lines said 未配置/未登录 while the app showed a
+      // login. Lengths only, never values.
+      final fields = credentialFieldLengths(driveId, credential);
       final segments = summarySegments[driveId];
-      final detail = segments == null
+      final detail = fields.isNotEmpty
+          ? ' ${fields.entries.map((e) => '${e.key}:len=${e.value}').join(' ')}'
+          : segments == null
           ? ''
           : ' ${segments.map((name) {
               final segment = cookieSegment(credential, name);
@@ -1420,8 +1727,12 @@ class PanConfigSync {
         for (final key in const [
           'Wex_ali_token',
           'Wex_139_cookie',
+          'Wex_ydyun_cookie',
+          '139_cookie',
           'Wex_pan189_cookie',
           'Wex_123_Login',
+          'thunderCfg',
+          'Wex_thunder_token',
         ]) {
           final value = map[key]?.toString() ?? '';
           b.writeln('  $key 长度=${value.length}');

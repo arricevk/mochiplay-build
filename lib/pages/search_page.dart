@@ -9,6 +9,7 @@ import '../services/aggregate_search.dart';
 import '../services/perf_profile.dart';
 import '../services/site_health.dart';
 import '../theme.dart';
+import '../widgets/cancellable_resolve_dialog.dart';
 import '../widgets/entry_card.dart';
 import '../widgets/mochi_mascot.dart';
 
@@ -114,8 +115,7 @@ class _SearchPageState extends State<SearchPage> {
   /// Deduped + ranked cross-site hits (v0.28.23), recomputed
   /// per build from the streaming raw results — cheap at this
   /// size and keeps ordering live as sites answer.
-  List<AggregateHit> get _hits =>
-      shapeAggregateResults(_query, _siteResults);
+  List<AggregateHit> get _hits => shapeAggregateResults(_query, _siteResults);
 
   Future<void> _openSiteResult(MediaEntry entry) async {
     final state = context.read<AppState>();
@@ -123,27 +123,18 @@ class _SearchPageState extends State<SearchPage> {
       openPlayer(context, entry);
       return;
     }
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('正在获取播放地址…'),
-          ],
-        ),
-      ),
-    );
+    // Cancellable (v0.28.29): see vod_tab — 取消/返回只关弹窗，
+    // 底层 detail 结果丢弃，不误 pop 搜索页。
     try {
-      final full = await state.resolveSiteEntry(entry);
-      if (!mounted) return;
-      Navigator.of(context).pop();
+      final full = await showCancellableResolveDialog<MediaEntry>(
+        context,
+        label: '正在获取播放地址…',
+        task: () => state.resolveSiteEntry(entry),
+      );
+      if (!mounted || full == null) return;
       openPlayer(context, full);
     } catch (e) {
       if (!mounted) return;
-      Navigator.of(context).pop();
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('获取播放地址失败，可换个结果试试')));
     }
@@ -207,9 +198,7 @@ class _SearchPageState extends State<SearchPage> {
                             (_siteSearchNote.isNotEmpty ? 1 : 0) +
                             hits.length +
                             results.length +
-                            (!_siteSearching &&
-                                    hits.isEmpty &&
-                                    results.isEmpty
+                            (!_siteSearching && hits.isEmpty && results.isEmpty
                                 ? 1
                                 : 0),
                         itemBuilder: (context, index) {

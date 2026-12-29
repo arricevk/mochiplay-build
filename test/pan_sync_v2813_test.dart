@@ -102,7 +102,12 @@ void main() {
     expect(map['Wex_baidu_cookie'], baidu);
     expect(map['Wex_pan115_cookie'], pan115);
     expect(map['Wex_ali_token'], 'SECRET-ALI-REFRESH');
-    expect(map['thunderCfg'], thunder);
+    // v0.28.29: thunderCfg carries the alias superset, not the
+    // raw stored JSON verbatim.
+    final thunderCfg = jsonDecode(map['thunderCfg'] as String) as Map;
+    expect(thunderCfg['access_token'], 'SECRET-THUNDER-AT');
+    expect(thunderCfg['accessToken'], 'SECRET-THUNDER-AT');
+    expect(thunderCfg['token'], 'SECRET-THUNDER-AT');
     expect(map['Wex_thunder_token'], 'SECRET-THUNDER-AT');
     expect(map['Wex_GuangYa_Cache'], guangya);
     expect(map['Wex_guangya_token'], 'SECRET-GUANGYA-AT');

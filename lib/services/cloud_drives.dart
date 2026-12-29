@@ -2208,6 +2208,31 @@ String mobile139SyncCredential(String credential) {
   return token.isEmpty ? '' : 'authorization=Basic%20$token';
 }
 
+/// Wex_139_cookie shape (v0.28.29): the bare `Basic pc:ACCOUNT:
+/// TOKEN;` value — literal space, trailing semicolon, NO
+/// `authorization=` prefix. MyPan/Wex spiders read this key as an
+/// Authorization header value; the single-segment cookie form
+/// synced before was judged 未登录/请去配置中心登录 even though
+/// the app login was fine. '' when no authorization is present.
+String mobile139WexCredential(String credential) {
+  final token = mobile139Authorization(credential);
+  return token.isEmpty ? '' : 'Basic $token;';
+}
+
+/// Wex_ydyun_cookie shape (v0.28.29): the COMPLETE cookie (every
+/// harvested segment kept) with the authorization segment in
+/// literal-space form `authorization=Basic pc:…` instead of the
+/// `%20`-encoded form the web page sets. '' when no authorization
+/// segment is present.
+String mobile139FullCookieCredential(String credential) {
+  final normalized = normalizeMobile139Credential(credential);
+  if (normalized.isEmpty) return '';
+  return normalized.replaceFirst(
+    'authorization=Basic%20',
+    'authorization=Basic ',
+  );
+}
+
 /// Account (phone) embedded in the `pc:<account>:…` token, '' when
 /// absent. Used for the legacy endpoints' commonAccountInfo, which
 /// the old code always sent empty.
@@ -2525,6 +2550,75 @@ class XunleiCredential {
     if (deviceId.isNotEmpty) 'device_id': deviceId,
     if (clientId.isNotEmpty) 'client_id': clientId,
     if (userId.isNotEmpty) 'user_id': userId,
+    if (cookie.isNotEmpty) 'cookie': cookie,
+  });
+
+  /// Fill gaps from the account `extra` mirrors (v0.28.29): the
+  /// driver persists captcha/device/user there, and a credential
+  /// harvested before those mirrors existed (or pasted as a bare
+  /// token JSON) syncs to spiders without them — thunder lines
+  /// then answer 未登录 despite a working app login. Accepts both
+  /// the camelCase extra keys the driver writes and snake_case.
+  XunleiCredential mergeExtra(Map<String, String> extra) {
+    String pick(List<String> keys) {
+      for (final k in keys) {
+        final v = extra[k]?.trim() ?? '';
+        if (v.isNotEmpty) return v;
+      }
+      return '';
+    }
+
+    return copyWith(
+      captchaToken: captchaToken.isNotEmpty
+          ? captchaToken
+          : pick(const ['captchaToken', 'captcha_token', 'captcha']),
+      deviceId: deviceId.isNotEmpty
+          ? deviceId
+          : pick(const ['deviceId', 'device_id', 'deviceid']),
+      clientId: clientId.isNotEmpty
+          ? clientId
+          : pick(const ['clientId', 'client_id']),
+      userId: userId.isNotEmpty
+          ? userId
+          : pick(const ['userId', 'user_id', 'userid']),
+    );
+  }
+
+  /// thunderCfg JSON (v0.28.29): field-alias superset. Spider
+  /// shells disagree on the key spelling they read from
+  /// thunderCfg (snake_case from the web client, camelCase from
+  /// 配置中心 forms, bare `token`/`authorization`/`deviceid`/
+  /// `userid` from older shells); writing only the normalized
+  /// snake_case set left camelCase readers judging the drive
+  /// 未登录. Every alias carries the same value; empty fields
+  /// are omitted entirely.
+  String encodeSuperset() => jsonEncode({
+    if (accessToken.isNotEmpty) ...{
+      'access_token': accessToken,
+      'accessToken': accessToken,
+      'token': accessToken,
+      'authorization': 'Bearer $accessToken',
+    },
+    if (refreshToken.isNotEmpty) ...{
+      'refresh_token': refreshToken,
+      'refreshToken': refreshToken,
+    },
+    if (captchaToken.isNotEmpty) ...{
+      'captcha_token': captchaToken,
+      'captchaToken': captchaToken,
+      'captcha': captchaToken,
+    },
+    if (deviceId.isNotEmpty) ...{
+      'device_id': deviceId,
+      'deviceId': deviceId,
+      'deviceid': deviceId,
+    },
+    if (clientId.isNotEmpty) ...{'client_id': clientId, 'clientId': clientId},
+    if (userId.isNotEmpty) ...{
+      'user_id': userId,
+      'userId': userId,
+      'userid': userId,
+    },
     if (cookie.isNotEmpty) 'cookie': cookie,
   });
 }

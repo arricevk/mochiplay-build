@@ -16,6 +16,7 @@ import '../services/spider_jar.dart';
 import '../services/user_source_http.dart';
 import '../theme.dart';
 import 'search_page.dart';
+import '../widgets/cancellable_resolve_dialog.dart';
 import '../widgets/entry_card.dart';
 import '../widgets/glass.dart';
 import '../widgets/mochi_mascot.dart';
@@ -1458,27 +1459,18 @@ class _VodTabState extends State<VodTab> {
       openPlayer(context, entry);
       return;
     }
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Text('正在获取播放地址…'),
-          ],
-        ),
-      ),
-    );
+    // Cancellable (v0.28.29): 取消/返回只关弹窗，底层 detail
+    // 结果丢弃，不误 pop 列表页；弹窗先画一帧再解析。
     try {
-      final full = await state.resolveSiteEntry(entry);
-      if (!mounted) return;
-      Navigator.of(context).pop();
+      final full = await showCancellableResolveDialog<MediaEntry>(
+        context,
+        label: '正在获取播放地址…',
+        task: () => state.resolveSiteEntry(entry),
+      );
+      if (!mounted || full == null) return;
       openPlayer(context, full);
     } catch (e) {
       if (!mounted) return;
-      Navigator.of(context).pop();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('获取播放地址失败：${humanizeNetworkError(e)}，可换个站点')),
       );
