@@ -180,12 +180,13 @@ class CloudAccount {
 
   CloudAccount copyWith({
     String? credential,
+    String? password,
     String? displayName,
     Map<String, String>? extra,
   }) => CloudAccount(
     kind: kind,
     credential: credential ?? this.credential,
-    password: password,
+    password: password ?? this.password,
     displayName: displayName ?? this.displayName,
     extra: extra ?? this.extra,
   );
@@ -329,6 +330,30 @@ String mergeSetCookieHeader(String base, String setCookieHeader) {
   return out;
 }
 
+/// Second-hop URL from a 200+JSON redirector body
+/// (`{data:{redirect_url}}` / `{redirect_url}` / DownloadUrl
+/// spellings). '' when absent or not JSON. Pure for tests.
+String redirectUrlFromJsonBody(String body) {
+  try {
+    final decoded = jsonDecode(body);
+    if (decoded is! Map) return '';
+    final data = decoded['data'] is Map ? decoded['data'] as Map : decoded;
+    for (final key in const [
+      'redirect_url',
+      'redirectUrl',
+      'RedirectUrl',
+      'DownloadUrl',
+      'DownloadURL',
+      'downloadUrl',
+      'url',
+    ]) {
+      final v = data[key]?.toString().trim() ?? '';
+      if (v.startsWith('http')) return v;
+    }
+  } catch (_) {}
+  return '';
+}
+
 /// One driver instance per account. [login] verifies the credential
 /// and returns an updated account (fresh tokens cached in extra).
 abstract class CloudDriver {
@@ -383,9 +408,28 @@ abstract class CloudDriver {
     // quark_session_io mergeSetCookies — without this the host
     // keeps replaying the stale login-time segment.
     final setCookie = r.headers['set-cookie'] ?? '';
-    if (setCookie.isNotEmpty && account.credential.contains('=')) {
-      final merged = mergeSetCookieHeader(account.credential, setCookie);
-      if (merged != account.credential) {
+    // v0.28.32: JSON credentials （迅雷/光鸭/阿里 token JSON,
+    // credential starts with '{') must never go through cookie
+    // merging — the JSON contains '=' inside values, so the
+    // merge shredded it into pseudo-cookie segments and the
+    // next parse found no access_token （登录已失效）.
+    if (setCookie.isNotEmpty &&
+        account.credential.contains('=') &&
+        !account.credential.trimLeft().startsWith('{')) {
+      var merged = mergeSetCookieHeader(account.credential, setCookie);
+      // 139: a Set-Cookie merge must not drop/mangle the
+      // authorization segment (the only segment the drive API
+      // accepts). A rotated-but-usable segment is kept; a lost
+      // or unusable one is restored from before the merge.
+      if (account.kind == CloudKind.mobile139 &&
+          mobile139Authorization(merged).isEmpty &&
+          mobile139Authorization(account.credential).isNotEmpty) {
+        merged = normalizeMobile139Credential(
+          '$merged; authorization=Basic%20'
+          '${mobile139Authorization(account.credential)}',
+        );
+      }
+      if (merged.isNotEmpty && merged != account.credential) {
         account = account.copyWith(credential: merged);
       }
     }
@@ -440,16 +484,38 @@ abstract class CloudDriver {
   /// redirects on the stream URL then fail on the redirector.
   /// A Range: bytes=0-0 GET is used and the body is cancelled
   /// immediately, so a direct 200 does not download the file.
-  /// Any failure returns the last URL seen unchanged.
+  /// Any failure returns the last URL seen unchanged (legacy
+  /// callers); [resolveRedirectChecked] surfaces the status.
   Future<String> resolveRedirect(
+    String url, {
+    Map<String, String> headers = const {},
+    int maxHops = 3,
+  }) async => (await resolveRedirectChecked(
+    url,
+    headers: headers,
+    maxHops: maxHops,
+  )).url;
+
+  /// Checked variant (v0.28.32): also follows a 200+JSON second
+  /// hop (`{data:{redirect_url:…}}`, the 123 redirector shape
+  /// when it answers JSON instead of a 302), and reports the
+  /// final HTTP status / error so callers can throw a
+  /// diagnosable message instead of handing the player a dead
+  /// redirector URL. Host only in [error] — never the query
+  /// (signed links carry tokens there).
+  Future<({String url, int status, String error, int hops})>
+  resolveRedirectChecked(
     String url, {
     Map<String, String> headers = const {},
     int maxHops = 3,
   }) async {
     var current = url;
-    for (var hop = 0; hop < maxHops; hop++) {
+    var status = 0;
+    for (var hop = 0; hop <= maxHops; hop++) {
       final uri = Uri.tryParse(current);
-      if (uri == null || !uri.hasScheme) return current;
+      if (uri == null || !uri.hasScheme) {
+        return (url: current, status: status, error: '直链格式异常', hops: hop);
+      }
       try {
         final request = http.Request('GET', uri)
           ..followRedirects = false
@@ -462,21 +528,67 @@ abstract class CloudDriver {
         final streamed = await _client
             .send(request)
             .timeout(const Duration(seconds: 15));
-        final sub = streamed.stream.listen(null);
-        await sub.cancel();
+        status = streamed.statusCode;
         final location = streamed.headers['location'] ?? '';
-        if (streamed.statusCode >= 300 &&
-            streamed.statusCode < 400 &&
-            location.isNotEmpty) {
+        if (status >= 300 && status < 400 && location.isNotEmpty) {
+          final sub = streamed.stream.listen(null);
+          await sub.cancel();
           current = uri.resolve(location).toString();
           continue;
         }
-        return current;
-      } catch (_) {
-        return current;
+        if (status >= 200 && status < 300) {
+          // 200+JSON redirector: read a bounded body and look
+          // for the second hop; a video 200 is left untouched.
+          final contentType = streamed.headers['content-type'] ?? '';
+          if (contentType.contains('json') && hop < maxHops) {
+            final bytes = <int>[];
+            await for (final chunk in streamed.stream.timeout(
+              const Duration(seconds: 10),
+            )) {
+              bytes.addAll(chunk);
+              if (bytes.length > 65536) break;
+            }
+            final next = redirectUrlFromJsonBody(
+              utf8.decode(bytes, allowMalformed: true),
+            );
+            if (next.isNotEmpty && next != current) {
+              current = uri.resolve(next).toString();
+              continue;
+            }
+            return (
+              url: current,
+              status: status,
+              error: '直链接口返回 JSON 但无 redirect_url（host=${uri.host}）',
+              hops: hop,
+            );
+          }
+          final sub = streamed.stream.listen(null);
+          await sub.cancel();
+          return (url: current, status: status, error: '', hops: hop);
+        }
+        final sub = streamed.stream.listen(null);
+        await sub.cancel();
+        return (
+          url: current,
+          status: status,
+          error: '直链探测 HTTP $status（host=${uri.host}）',
+          hops: hop,
+        );
+      } catch (e) {
+        return (
+          url: current,
+          status: status,
+          error: '直链探测失败（host=${uri.host}）：$e',
+          hops: hop,
+        );
       }
     }
-    return current;
+    return (
+      url: current,
+      status: status,
+      error: '直链跳转次数过多（host=${Uri.tryParse(current)?.host ?? ''}）',
+      hops: maxHops,
+    );
   }
 
   static CloudDriver of(CloudAccount account, [http.Client? client]) =>
@@ -1810,6 +1922,13 @@ class Pan123Driver extends CloudDriver {
     final code = j['code']?.toString() ?? '';
     final message = (j['message'] ?? '').toString().toLowerCase();
     return code == '401' ||
+        // 5112 请登录后下载 (v0.28.32): download_info answers
+        // this when the token is dead/guest — re-login fixes it,
+        // so it must take the token-expired path, not a generic
+        // business error.
+        code == '5112' ||
+        message.contains('请登录后下载') ||
+        message.contains('登录后下载') ||
         message.contains('token') &&
             (message.contains('过期') ||
                 message.contains('失效') ||
@@ -1845,8 +1964,20 @@ class Pan123Driver extends CloudDriver {
         if (decoded is Map) j = decoded.cast<String, dynamic>();
       } catch (_) {}
       final code = j['code'];
-      final okCode = code == null || code == 0 || code == '0';
+      final okCode = code == 0 || code == '0';
       if (r.statusCode < 400 && okCode) return j;
+      // v0.28.32: no code AND no data is not a success — it is
+      // an empty/garbled body that used to parse as an empty
+      // directory (user saw a blank drive, no error to report).
+      if (r.statusCode < 400 && code == null && j['data'] == null) {
+        throw Exception(
+          '$what失败：123 接口返回异常（HTTP ${r.statusCode}，无 code/data 字段），'
+          '请稍后重试；反复出现请到网盘自检页实测截图反馈',
+        );
+      }
+      if (r.statusCode < 400 && code == null && j['data'] != null) {
+        return j; // data-bearing payload without a code field
+      }
       if (_tokenExpired(j, r.statusCode) &&
           attempt == 0 &&
           account.password.isNotEmpty) {
@@ -1991,13 +2122,33 @@ class Pan123Driver extends CloudDriver {
       ),
     );
     var url = _directUrl(j);
-    if (url.isEmpty) throw Exception('获取播放地址失败：${j['message'] ?? ''}');
-    // Last hop: follow the redirector 302 to the CDN link.
-    url = await resolveRedirect(
+    if (url.isEmpty) {
+      throw Exception(
+        '获取播放地址失败：123 未返回直链'
+        '${(j['message'] ?? '').toString().isEmpty ? '' : '（${j['message']}）'}',
+      );
+    }
+    // Last hop: follow the redirector (302 or 200+JSON
+    // redirect_url) to the CDN link; a dead hop is diagnosable
+    // here instead of a player-side mystery failure.
+    final checked = await resolveRedirectChecked(
       url,
       headers: {'Referer': 'https://yun.123pan.com/'},
     );
-    return CloudStream(url, {'User-Agent': _ua});
+    // Hard-fail only when no redirect hop was followed (the
+    // URL is still the redirector/API endpoint, unplayable).
+    // After a hop, a Range-probe rejection must not block the
+    // player — some CDNs refuse Range but serve full GETs.
+    if (checked.error.isNotEmpty && checked.hops == 0) {
+      throw Exception('获取播放地址失败：${checked.error}，请重新登录 123 云盘后重试');
+    }
+    url = checked.url;
+    // Personal-drive CDN checks Referer (v0.28.32: only the
+    // share path sent it, personal playback 403'd in-player).
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Referer': 'https://yun.123pan.com/',
+    });
   }
 
   @override
@@ -2071,10 +2222,14 @@ class Pan123Driver extends CloudDriver {
     if (url.isEmpty) {
       throw Exception('123 分享解析失败：${j['message'] ?? '未返回直链'}');
     }
-    url = await resolveRedirect(
+    final checked = await resolveRedirectChecked(
       url,
       headers: {'Referer': 'https://yun.123pan.com/'},
     );
+    if (checked.error.isNotEmpty && checked.hops == 0) {
+      throw Exception('123 分享解析失败：${checked.error}');
+    }
+    url = checked.url;
     return CloudStream(url, {
       'User-Agent': _ua,
       'Referer': 'https://yun.123pan.com/',
@@ -2347,12 +2502,21 @@ class Mobile139Driver extends CloudDriver {
     }
   }
 
-  /// Personal-cloud host from route policy (cached in extra),
-  /// falling back to the known kd-njs host.
-  Future<String> _personalHost() async {
+  static const _fallbackPersonalHost =
+      'https://personal-kd-njs.yun.139.com/hcy';
+
+  /// Personal-cloud host from route policy (v0.28.32): only a
+  /// host the route query actually confirmed is cached in
+  /// extra. The kd-njs fallback is returned uncached — caching
+  /// it (old behavior) pinned accounts whose real host differs
+  /// to a wrong host forever, with no re-query ever.
+  Future<({String host, bool confirmed})> _personalHost({
+    bool forceRefresh = false,
+  }) async {
     final cached = account.extra['routeHost'] ?? '';
-    if (cached.isNotEmpty) return cached;
-    var host = 'https://personal-kd-njs.yun.139.com/hcy';
+    if (!forceRefresh && cached.isNotEmpty) {
+      return (host: cached, confirmed: true);
+    }
     try {
       final body = jsonEncode(
         pan139RouteRequestBody(mobile139AccountOf(account.credential)),
@@ -2366,56 +2530,113 @@ class Mobile139Driver extends CloudDriver {
       final hosts = pan139ParseRouteHosts(
         jsonDecode(utf8.decode(r.bodyBytes, allowMalformed: true)),
       );
-      if (hosts.hasPersonal) host = hosts.personal;
+      if (hosts.hasPersonal) {
+        account = account.copyWith(
+          extra: {...account.extra, 'routeHost': hosts.personal},
+        );
+        return (host: hosts.personal, confirmed: true);
+      }
     } catch (_) {
-      // Fallback host below.
+      // Fallback below, deliberately not persisted.
     }
-    account = account.copyWith(extra: {...account.extra, 'routeHost': host});
-    return host;
+    if (forceRefresh && cached.isNotEmpty) {
+      // Route re-query failed: drop the stale cached host so a
+      // later call re-queries instead of replaying it.
+      account = account.copyWith(
+        extra: {...account.extra}..remove('routeHost'),
+      );
+    }
+    return (host: _fallbackPersonalHost, confirmed: false);
   }
 
-  /// One signed personal-cloud call (calSign + channel headers,
-  /// v0.28.30). Auth rejection retries the other Authorization
-  /// form once before giving up.
+  /// One signed personal-cloud call (calSign + channel headers).
+  /// v0.28.32: Authorization-form retry is not gated on error
+  /// wording — any business-code or 4xx rejection tries the
+  /// other form (base64(pc:…) vs plain pc:…), because the
+  /// server phrases a form rejection many ways and the old
+  /// auth-keyword gate rethrew most of them. A cached route
+  /// host that fails both forms is invalidated and re-queried
+  /// once. Errors carry HTTP/code/message for both forms.
   Future<Map<String, dynamic>> _personalCall(
     String path,
     Map<String, Object?> bodyMap,
     String what,
   ) async {
     await _maybeRefresh();
-    final host = await _personalHost();
     final body = jsonEncode(bodyMap);
-    Object? lastError;
-    for (final form in _forms) {
-      try {
-        final r = await req(
-          'POST',
-          Uri.parse('$host$path'),
-          headers: {
-            ...pan139PersonalHeaders(
-              credential: _token,
-              bodyJson: body,
-              form: form,
-            ),
-            if (account.credential.contains('=')) 'Cookie': account.credential,
-          },
-          body: body,
-        );
-        final j = jsonOf(r, what);
-        final code = j['code']?.toString() ?? '';
-        if (code.isNotEmpty && code != '0' && j['success'] != true) {
-          throw Exception(
-            '$what失败（code $code）：${j['message'] ?? '移动云盘接口返回异常'}',
+    var route = await _personalHost();
+    for (var hostAttempt = 0; hostAttempt < 2; hostAttempt++) {
+      final errors = <String>[];
+      var retryable = false;
+      for (final form in _forms) {
+        try {
+          final r = await req(
+            'POST',
+            Uri.parse('${route.host}$path'),
+            headers: {
+              ...pan139PersonalHeaders(
+                credential: _token,
+                bodyJson: body,
+                form: form,
+              ),
+              if (account.credential.contains('='))
+                'Cookie': account.credential,
+            },
+            body: body,
           );
+          Map<String, dynamic> j = {};
+          try {
+            final decoded = jsonDecode(
+              utf8.decode(r.bodyBytes, allowMalformed: true),
+            );
+            if (decoded is Map) j = decoded.cast<String, dynamic>();
+          } catch (_) {}
+          final code = j['code']?.toString() ?? '';
+          final ok =
+              r.statusCode < 400 &&
+              (code.isEmpty || code == '0' || j['success'] == true);
+          if (ok) {
+            _cacheForm(form);
+            return j;
+          }
+          final message = (j['message'] ?? '').toString().trim();
+          errors.add(
+            '${form.name}: HTTP ${r.statusCode}'
+            '${code.isEmpty ? '' : ' code $code'}'
+            '${message.isEmpty ? '' : ' $message'}',
+          );
+          // Business-code / 4xx rejection: try the other form.
+          // 5xx is a server fault a form swap cannot fix.
+          if (r.statusCode >= 500 && code.isEmpty) {
+            throw Exception('$what失败：${errors.last}（移动云盘服务端异常）');
+          }
+          retryable = true;
+        } on Exception catch (e) {
+          if (e.toString().contains('服务端异常')) rethrow;
+          // Network/timeout: a form swap cannot fix it; surface
+          // it now instead of doubling the wait.
+          throw Exception('$what失败：移动云盘网络请求失败（${form.name}）：$e');
         }
-        _cacheForm(form);
-        return j;
-      } catch (e) {
-        lastError = e;
-        if (!_looksLikeAuthRejection(e)) rethrow;
       }
+      if (retryable && route.confirmed && hostAttempt == 0) {
+        // Cached host may be stale (account migrated): drop it,
+        // re-query route, retry once on a different host.
+        account = account.copyWith(
+          extra: {...account.extra}..remove('routeHost'),
+        );
+        final fresh = await _personalHost(forceRefresh: true);
+        if (fresh.host != route.host) {
+          route = fresh;
+          continue;
+        }
+      }
+      throw Exception(
+        '$what失败：移动云盘个人云接口拒绝（host=${Uri.tryParse(route.host)?.host ?? route.host}'
+        '${route.confirmed ? '' : '，route未确认用兜底host'}）：'
+        '${errors.join('；')}。请到网盘自检页一键实测确认原因',
+      );
     }
-    throw lastError ?? Exception('$what失败：移动云盘登录失效，请重新登录');
+    throw Exception('$what失败：移动云盘登录失效，请重新登录');
   }
 
   @override
@@ -2474,14 +2695,23 @@ class Mobile139Driver extends CloudDriver {
 
   @override
   Future<List<CloudFile>> list(String parentId) async {
+    Object? personalError;
     if (_token.isNotEmpty) {
       try {
         return await _listPersonalNew(parentId);
       } catch (e) {
-        if (_looksLikeAuthRejection(e)) rethrow;
+        personalError = e;
       }
+    } else {
+      personalError = Exception('凭据缺 authorization 段');
     }
-    return _listLegacy(parentId == '/' ? 'root' : parentId);
+    try {
+      return await _listLegacy(parentId == '/' ? 'root' : parentId);
+    } catch (e) {
+      // v0.28.32: the legacy fallback must not mask the
+      // personal-cloud error — report both segments.
+      throw Exception('移动云盘读取目录失败：个人云接口：$personalError；旧接口兜底：$e');
+    }
   }
 
   Future<List<CloudFile>> _listLegacy(String parentId) async {
@@ -2543,6 +2773,7 @@ class Mobile139Driver extends CloudDriver {
 
   @override
   Future<CloudStream> streamUrl(CloudFile file) async {
+    Object? personalError;
     if (_token.isNotEmpty) {
       try {
         final j = await _personalCall(
@@ -2551,10 +2782,21 @@ class Mobile139Driver extends CloudDriver {
           '获取播放地址',
         );
         final url = pan139ParsePersonalDownloadUrl(j);
-        if (url.isNotEmpty) return CloudStream(url, {'User-Agent': _ua});
+        if (url.isNotEmpty) {
+          // Personal direct link: Referer + the same UA the
+          // API call presented (v0.28.32; bare UA-only playback
+          // was rejected by the CDN).
+          return CloudStream(url, {
+            'User-Agent': _ua,
+            'Referer': 'https://yun.139.com/',
+          });
+        }
+        personalError = Exception('个人云接口未返回直链（code=${j['code']}）');
       } catch (e) {
-        if (_looksLikeAuthRejection(e)) rethrow;
+        personalError = e;
       }
+    } else {
+      personalError = Exception('凭据缺 authorization 段');
     }
     final bodyMap = {
       'contentID': file.id,
@@ -2576,10 +2818,21 @@ class Mobile139Driver extends CloudDriver {
       },
       body: body,
     );
-    final j = jsonOf(r, '获取播放地址');
+    Map<String, dynamic> j;
+    try {
+      j = jsonOf(r, '获取播放地址');
+    } catch (e) {
+      throw Exception('获取播放地址失败：个人云接口：$personalError；旧接口兜底：$e');
+    }
     final url = ((j['data'] as Map?)?['downloadURL'] ?? '').toString();
-    if (url.isEmpty) throw Exception('获取播放地址失败（实验性支持）');
-    return CloudStream(url, {'User-Agent': _ua, 'Cookie': account.credential});
+    if (url.isEmpty) {
+      throw Exception('获取播放地址失败：个人云接口：$personalError；旧接口兜底未返回直链');
+    }
+    return CloudStream(url, {
+      'User-Agent': _ua,
+      'Referer': 'https://yun.139.com/',
+      'Cookie': account.credential,
+    });
   }
 
   /// Host share resolution (v0.28.30): AES-envelope outlink API.
@@ -2991,7 +3244,12 @@ Map<String, String> parseXunleiCookieFields(String cookie) {
 ({List<CloudFile> files, String nextPageToken}) parseXunleiFilePage(
   Map<String, dynamic> j,
 ) {
-  final raw = j['files'] ?? j['data'] ?? j['list'];
+  // v0.28.32: some channels wrap the page in `data`
+  // ({data:{files:[…],next_page_token}}) — unwrap it instead
+  // of reporting an empty drive.
+  final data = j['data'];
+  final inner = data is Map ? data.cast<String, dynamic>() : j;
+  final raw = inner['files'] ?? inner['list'] ?? j['files'] ?? j['list'];
   final files = <CloudFile>[];
   if (raw is List) {
     for (final e in raw) {
@@ -3017,7 +3275,12 @@ Map<String, String> parseXunleiCookieFields(String cookie) {
   }
   return (
     files: files,
-    nextPageToken: _xlStr(j['next_page_token'] ?? j['nextPageToken']),
+    nextPageToken: _xlStr(
+      inner['next_page_token'] ??
+          inner['nextPageToken'] ??
+          j['next_page_token'] ??
+          j['nextPageToken'],
+    ),
   );
 }
 
@@ -3025,8 +3288,25 @@ Map<String, String> parseXunleiCookieFields(String cookie) {
 /// `web_content_link`, then `links["application/octet-stream"].url`,
 /// then any other link entry with a url. '' when none.
 String parseXunleiStreamUrl(Map<String, dynamic> j) {
+  // v0.28.32: unwrap `data` and fall back to medias[].link.url
+  // (transcoded play link) — personal detail answers in this
+  // shape on some channels and used to read as 未返回直链.
+  final data = j['data'];
+  if (data is Map && j['web_content_link'] == null && j['links'] == null) {
+    final nested = parseXunleiStreamUrl(data.cast<String, dynamic>());
+    if (nested.isNotEmpty) return nested;
+  }
   final direct = _xlStr(j['web_content_link'] ?? j['webContentLink']);
   if (direct.isNotEmpty) return direct;
+  final medias = j['medias'];
+  if (medias is List) {
+    for (final m in medias) {
+      if (m is Map && m['link'] is Map) {
+        final url = _xlStr((m['link'] as Map)['url']);
+        if (url.startsWith('http')) return url;
+      }
+    }
+  }
   final links = j['links'];
   if (links is Map) {
     String urlOf(Object? v) =>
@@ -3059,11 +3339,15 @@ String xunleiErrorMessage(Map<String, dynamic> j, int statusCode, String what) {
   final detail = _xlStr(
     j['error_description'] ?? j['message'] ?? j['error'] ?? j['msg'],
   );
+  final code = _xlStr(j['error_code'] ?? j['errorCode']);
+  final suffix =
+      '${code.isEmpty ? '' : ' error_code=$code'}'
+      '${detail.isEmpty ? '' : ' $detail'}';
   if (statusCode == 401 || statusCode == 403) {
     return '$what失败：登录凭据已过期，请重新登录迅雷云盘'
-        '${detail.isEmpty ? '' : '（$detail）'}';
+        '（HTTP $statusCode$suffix）';
   }
-  return '$what失败：HTTP $statusCode${detail.isEmpty ? '' : '，$detail'}';
+  return '$what失败：HTTP $statusCode$suffix';
 }
 
 class XunleiDriver extends CloudDriver {
@@ -3081,16 +3365,11 @@ class XunleiDriver extends CloudDriver {
 
   XunleiCredential get _credential {
     if (!_credLoaded) {
-      _cred = parseXunleiCredential(account.credential);
-      // extra mirrors (older saves / paste flow) fill gaps.
-      _cred = _cred.copyWith(
-        captchaToken: _cred.captchaToken.isNotEmpty
-            ? _cred.captchaToken
-            : account.extra['captchaToken'],
-        deviceId: _cred.deviceId.isNotEmpty
-            ? _cred.deviceId
-            : account.extra['deviceId'],
-      );
+      // extra mirrors (older saves / paste flow) fill gaps:
+      // captcha/device/client/user (v0.28.32 full mergeExtra,
+      // not just captcha/device).
+      _cred = parseXunleiCredential(account.credential)
+          .mergeExtra(account.extra);
       if (_cred.deviceId.isEmpty) {
         final rnd = Random.secure();
         _cred = _cred.copyWith(
@@ -3098,6 +3377,15 @@ class XunleiDriver extends CloudDriver {
             32,
             (_) => rnd.nextInt(16).toRadixString(16),
           ).join(),
+        );
+        // Persist the generated deviceId into account.extra
+        // immediately (v0.28.32): captcha_sign is bound to it,
+        // and a fresh random id per driver instance made every
+        // mint mismatch. Callers persist driver.account
+        // (pan_host _persist / PanShare result), so the id now
+        // survives restarts via extra + mergeExtra.
+        account = account.copyWith(
+          extra: {...account.extra, 'deviceId': _cred.deviceId},
         );
       }
       _credLoaded = true;
@@ -3135,8 +3423,14 @@ class XunleiDriver extends CloudDriver {
     if (_credential.cookie.isNotEmpty) 'Cookie': _credential.cookie,
   };
 
-  Map<String, String> get _guestHeaders =>
-      xlPanHeaders(profile: _profile, deviceId: _credential.deviceId);
+  /// Guest (share) headers still carry the captcha token
+  /// (v0.28.32): share listing is captcha-gated on some
+  /// channels, and dropping it read as 分享解析失败.
+  Map<String, String> get _guestHeaders => xlPanHeaders(
+    profile: _profile,
+    deviceId: _credential.deviceId,
+    captchaToken: _credential.captchaToken,
+  );
 
   Future<Map<String, dynamic>> _callJson(
     String method,
@@ -3178,9 +3472,12 @@ class XunleiDriver extends CloudDriver {
         continue;
       }
       throw Exception(
-        info.messageZh.isNotEmpty
-            ? '$what失败：${info.messageZh}'
-            : xunleiErrorMessage(j, r.statusCode, what),
+        '${info.messageZh.isNotEmpty ? '$what失败：${info.messageZh}' : xunleiErrorMessage(j, r.statusCode, what)}'
+        '（HTTP ${r.statusCode}'
+        '${info.errorCode != 0 ? ' error_code=${info.errorCode}' : ''}'
+        '${info.error.isEmpty ? '' : ' error=${info.error}'}'
+        ' action=${info.action.name}'
+        '${info.description.isEmpty ? '' : ' ${info.description}'}）',
       );
     }
     throw Exception('$what失败：迅雷登录已失效，请重新登录');
@@ -3227,13 +3524,24 @@ class XunleiDriver extends CloudDriver {
       throw Exception('迅雷要求完成人机验证，请重新用官方登录页登录迅雷后再试');
     }
     if (!result.ok) {
-      throw Exception('迅雷验证码令牌刷新失败，请重新登录迅雷');
+      throw Exception(
+        '迅雷验证码令牌刷新失败（HTTP ${r.statusCode}'
+        '${_xlStr(j['error_code']).isEmpty ? '' : ' error_code=${j['error_code']}'}'
+        '${_xlStr(j['error']).isEmpty ? '' : ' error=${j['error']}'}'
+        '${_xlStr(j['error_description']).isEmpty ? '' : ' ${j['error_description']}'}'
+        '，profile=${_profile.name}），请重新登录迅雷',
+      );
     }
     _cred = _credential.copyWith(captchaToken: result.token);
     _persist();
   }
 
-  Future<void> _refresh() async {
+  /// Refresh access token. Double-expiry recovery (v0.28.32):
+  /// when access AND captcha are both dead, /v1/auth/token
+  /// answers captcha_required — mint a captcha token signed
+  /// for POST /v1/auth/token itself, then retry the refresh
+  /// once instead of declaring the login dead.
+  Future<void> _refresh({bool captchaRetried = false}) async {
     final r = await req(
       'POST',
       Uri.parse('https://xluser-ssl.xunlei.com/v1/auth/token'),
@@ -3260,10 +3568,19 @@ class XunleiDriver extends CloudDriver {
     } catch (_) {}
     final access = _xlStr(j['access_token']);
     if (access.isEmpty) {
+      if (xunleiNeedsCaptcha(j) && !captchaRetried) {
+        await _refreshCaptcha(
+          'POST',
+          Uri.parse('https://xluser-ssl.xunlei.com/v1/auth/token'),
+        );
+        return _refresh(captchaRetried: true);
+      }
       throw Exception(
-        xunleiNeedsCaptcha(j)
-            ? '迅雷登录已过期且要求人机验证，请重新用官方登录页登录'
-            : '迅雷登录已过期，刷新 token 失败，请重新登录',
+        '迅雷登录已过期，刷新 token 失败（HTTP ${r.statusCode}'
+        '${_xlStr(j['error_code']).isEmpty ? '' : ' error_code=${j['error_code']}'}'
+        '${_xlStr(j['error']).isEmpty ? '' : ' error=${j['error']}'}'
+        '${_xlStr(j['error_description']).isEmpty ? '' : ' ${j['error_description']}'}'
+        '），请重新用官方登录页登录迅雷',
       );
     }
     _cred = _credential.copyWith(
@@ -3401,11 +3718,15 @@ class XunleiDriver extends CloudDriver {
   @override
   Future<CloudStream> streamUrl(CloudFile file) async {
     await _ensure();
+    // playUsage detail (v0.28.32): usage=PLAY makes the API
+    // return medias transcoded links; bare detail often has
+    // no link at all for personal files.
     final j = await _getJson(
-      Uri.parse('$_api/files/${Uri.encodeComponent(file.id)}'),
+      xlFileDetailUri(file.id, playUsage: true),
       '获取播放地址',
     );
-    final url = parseXunleiStreamUrl(j);
+    var url = xlParseFileLink(j);
+    if (url.isEmpty) url = parseXunleiStreamUrl(j);
     if (url.isEmpty) {
       throw Exception('获取播放地址失败：迅雷未返回直链（文件可能未转存完成或受会员限制）');
     }

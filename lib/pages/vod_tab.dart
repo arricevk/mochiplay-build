@@ -10,6 +10,7 @@ import '../services/crash_marker.dart';
 import '../services/error_log.dart';
 import '../services/perf_profile.dart';
 import '../services/maccms.dart';
+import '../services/pan_host_client.dart';
 import '../services/site_health.dart';
 import '../services/sniff_service.dart';
 import '../services/spider_jar.dart';
@@ -1324,7 +1325,13 @@ class _VodTabState extends State<VodTab> {
           return;
         } catch (e) {
           if (stale()) return;
-          final reason = readableHealthReason(e);
+          // MyPan host errors carry the drive diagnostic
+          // (HTTP/code/form) — 48 chars hid exactly the part
+          // needed to tell 未登录 from 接口拒绝 (v0.28.32).
+          final reason = readableHealthReason(
+            e,
+            maxLength: isMyPanSite(current) ? 240 : 48,
+          );
           ErrorLog.breadcrumb('site-load', '「${current.name}」加载失败：$reason');
           failures.add('「${current.name}」$reason');
           state.siteHealth.recordResult(current, ok: false, reason: reason);

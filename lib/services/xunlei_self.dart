@@ -152,12 +152,41 @@ const xlWebProfile = XlClientProfile(
 
 /// 按捕获凭据的 client_id 选通道；未知/为空返回 null
 /// （调用方应回退官网重登或试探顺序由接线方决定，不在此猜）。
+/// Alt web channel (v0.28.32): credentials captured with
+/// client_id [xlWebAltClientId] get their OWN profile so
+/// x-client-id / captcha_sign client_id match the token.
+/// Mapping them onto [xlWebProfile] (different clientId) made
+/// every signed call answer client_id not match. Version/salts
+/// are the web channel's (unverified for this id — a rejection
+/// now surfaces as a diagnosable captcha/client error instead
+/// of a guaranteed mismatch).
+const xlWebAltProfile = XlClientProfile(
+  name: 'web-alt',
+  clientId: xlWebAltClientId,
+  clientSecret: '',
+  clientVersion: '1.93.10',
+  packageName: 'pan.xunlei.com',
+  algorithms: [
+    'DVM8BRQfJWDsIE0JbH5GCUM0z0jU1yGymBTj4Eyloazv1F+w0G7ig',
+    'T',
+    'a1fUxfjOO1/dW++DpGupRgw9P93L',
+    'aktKbp+/lQc3MvlMHIupt65LjAgJOL6ttMFvTKK+7+WKubSf9rT',
+    'SB/ne9FQUnQmWz4Wuv9KqKfGOBOCUubpHpECxOHfD4hNoMclYA2Yq',
+    'sOZFBQ8IMFy3OFjAIf/eA65iqFvS9TIKzLyrhiT6',
+    'ZhJdLgL7MGh2GanboB0yk',
+    'Osf',
+    'v',
+  ],
+  userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+);
+
 XlClientProfile? xlProfileForClientId(String clientId) {
   final id = clientId.trim();
   if (id == xlAppProfile.clientId) return xlAppProfile;
-  if (id == xlWebProfile.clientId || id == xlWebAltClientId) {
-    return xlWebProfile;
-  }
+  if (id == xlWebProfile.clientId) return xlWebProfile;
+  if (id == xlWebAltClientId) return xlWebAltProfile;
   return null;
 }
 

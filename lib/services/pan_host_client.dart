@@ -30,7 +30,11 @@ CloudKind? hostPanKindForCategoryName(String name) {
     return CloudKind.pan123;
   }
   if (n.contains('迅雷')) return CloudKind.xunlei;
-  if (n == '移动' || n.contains('移动云盘') || n.contains('移动网盘')) {
+  if (n == '移动' ||
+      n.contains('移动云盘') ||
+      n.contains('移动网盘') ||
+      n.contains('139') ||
+      n.contains('和彩云')) {
     return CloudKind.mobile139;
   }
   return null;
@@ -47,10 +51,34 @@ bool isMyPanSite(VodSite site) {
 String hostPanCategoryId(CloudKind kind) => 'hostpan:${kind.name}';
 
 CloudKind? hostPanKindForCategoryId(String? id) {
-  if (id == null || !id.startsWith('hostpan:')) return null;
-  final name = id.substring('hostpan:'.length);
-  for (final k in hostPanKinds) {
-    if (k.name == name) return k;
+  if (id == null) return null;
+  final tid = id.trim();
+  if (tid.startsWith('hostpan:')) {
+    final name = tid.substring('hostpan:'.length);
+    for (final k in hostPanKinds) {
+      if (k.name == name) return k;
+    }
+    return null;
+  }
+  // v0.28.32: the spider's own category ids (`mine:123`,
+  // `mine:139`, `mine:xunlei`…) must map to the host too. When
+  // vod_tab's 3s category cap discarded the merged host tabs,
+  // the fallback raw spider categories reached list() verbatim
+  // and were delegated back to the spider, which answered
+  // 未配置 — the exact failure the host client exists to avoid.
+  if (tid.toLowerCase().startsWith('mine:')) {
+    return switch (tid.substring('mine:'.length).trim().toLowerCase()) {
+      '123' || 'pan123' || '123pan' => CloudKind.pan123,
+      'xunlei' || 'thunder' => CloudKind.xunlei,
+      '139' ||
+      'yd' ||
+      'ydyun' ||
+      'mobile' ||
+      'mobile139' ||
+      'hecolor' ||
+      'hecaiyun' => CloudKind.mobile139,
+      _ => null, // mine:quark etc. — spider keeps it
+    };
   }
   return null;
 }
@@ -108,11 +136,63 @@ class MyPanHostClient extends SiteClient {
   /// token, 迅雷 refresh rotation, 139 authorization refresh).
   final Future<void> Function(CloudAccount account)? onAccountUpdated;
 
-  CloudAccount _accountFor(CloudKind kind) {
+  /// Usable-account check (v0.28.32): a stored row is not proof
+  /// of a usable credential — a token-only 123 save, a 139
+  /// cookie without the authorization segment, or a 迅雷 JSON
+  /// missing access/refresh+client all used to pass here and
+  /// fail later inside the driver with a vaguer error. Pick the
+  /// first usable row; when rows exist but none is usable, say
+  /// exactly which field is missing (lengths only).
+  static bool accountUsable(CloudAccount a) => switch (a.kind) {
+    CloudKind.pan123 =>
+      (a.extra['token']?.trim().isNotEmpty ?? false) ||
+          (a.credential.trim().isNotEmpty && a.password.isNotEmpty),
+    CloudKind.mobile139 => mobile139Authorization(a.credential).isNotEmpty,
+    CloudKind.xunlei => () {
+      final c = parseXunleiCredential(a.credential).mergeExtra(a.extra);
+      return c.canCallApi || c.canRefresh;
+    }(),
+    _ => a.credential.trim().isNotEmpty,
+  };
+
+  CloudAccount? _usableAccountOrNull(CloudKind kind) {
     for (final a in accounts()) {
-      if (a.kind == kind) return a;
+      if (a.kind == kind && accountUsable(a)) return a;
     }
-    throw Exception('还没有登录${kind.label}：请到网盘页登录${kind.label}后重试（登录一次即可，宿主直读）');
+    return null;
+  }
+
+  CloudAccount _accountFor(CloudKind kind) {
+    final usable = _usableAccountOrNull(kind);
+    if (usable != null) return usable;
+    CloudAccount? stored;
+    for (final a in accounts()) {
+      if (a.kind == kind) stored = a;
+    }
+    if (stored == null) {
+      throw Exception(
+        '还没有登录${kind.label}：请到网盘页登录${kind.label}后重试（登录一次即可，宿主直读）',
+      );
+    }
+    final storedAccount = stored;
+    final detail = switch (kind) {
+      CloudKind.pan123 =>
+        '账号长${storedAccount.credential.length}、密码长${storedAccount.password.length}、'
+            'token长${(storedAccount.extra['token'] ?? '').length}，'
+            '需要 token 或账号+密码',
+      CloudKind.mobile139 =>
+        '凭据长${storedAccount.credential.length}但缺 authorization 段'
+            '（只有邮箱 Cookie 无法调用云盘接口）',
+      CloudKind.xunlei => () {
+        final c = parseXunleiCredential(storedAccount.credential)
+            .mergeExtra(storedAccount.extra);
+        return 'access长${c.accessToken.length}、refresh长'
+            '${c.refreshToken.length}、client_id长${c.clientId.length}，'
+            '需要 access_token 或 refresh_token+client_id';
+      }(),
+      _ => '凭据长${storedAccount.credential.length}',
+    };
+    throw Exception('${kind.label}登录凭据不完整（$detail），请到网盘页重新登录${kind.label}');
   }
 
   Future<void> _persist(CloudDriver driver, CloudAccount before) async {
@@ -126,15 +206,43 @@ class MyPanHostClient extends SiteClient {
     await onAccountUpdated?.call(after);
   }
 
+  /// Spider categories cached per site (v0.28.32). categories()
+  /// must never wait on the spider: vod_tab caps category load
+  /// at 3s while the jar's first categories() can take 8s+, so
+  /// awaiting it here discarded the merged host tabs and the
+  /// raw spider tabs fell through to the spider (未配置）.
+  /// Host tabs return immediately; spider tabs merge in from
+  /// the cache once the background fetch lands (next entry).
+  static final _spiderCatsCache = <String, List<MacCmsCategory>>{};
+  static final _spiderCatsInFlight = <String>{};
+
+  static void clearSpiderCategoryCacheForTest() {
+    _spiderCatsCache.clear();
+    _spiderCatsInFlight.clear();
+  }
+
+  String get _catsCacheKey => '${site.key}|${site.api}';
+
+  void _refreshSpiderCatsInBackground() {
+    final key = _catsCacheKey;
+    if (!_spiderCatsInFlight.add(key)) return;
+    // ignore: unawaited_futures
+    inner
+        .categories()
+        .timeout(const Duration(seconds: 15))
+        .then((cats) {
+          if (cats.isNotEmpty) _spiderCatsCache[key] = cats;
+        })
+        .catchError((_) {})
+        .whenComplete(() => _spiderCatsInFlight.remove(key));
+  }
+
   @override
   Future<List<MacCmsCategory>> categories() async {
-    List<MacCmsCategory> innerCats = const [];
-    try {
-      innerCats = await inner.categories().timeout(const Duration(seconds: 8));
-    } catch (_) {
-      // Spider category load failed/slow: host lines still work.
-    }
+    _refreshSpiderCatsInBackground();
+    final innerCats = _spiderCatsCache[_catsCacheKey] ?? const [];
     if (innerCats.isEmpty) {
+      // Host tabs first and guaranteed, even on cold jar start.
       return [
         for (final k in hostPanKinds)
           MacCmsCategory(hostPanCategoryId(k), _tabName(k)),
@@ -146,16 +254,13 @@ class MyPanHostClient extends SiteClient {
       // type_id `mine:<drive>` first (tab renames/decoration do
       // not affect it), tab name as fallback.
       final kind =
-          hostPanKindForCategoryId('hostpan:${_mineDrive(c.id) ?? ''}') ??
-          hostPanKindForCategoryName(c.name);
+          hostPanKindForCategoryId(c.id) ?? hostPanKindForCategoryName(c.name);
       if (kind == null) {
         out.add(c);
       } else if (seen.add(kind)) {
         out.add(MacCmsCategory(hostPanCategoryId(kind), c.name));
       }
     }
-    // Spider tabs missing a host drive (config drift): append it so
-    // the line is reachable regardless.
     for (final k in hostPanKinds) {
       if (!seen.contains(k)) {
         out.add(MacCmsCategory(hostPanCategoryId(k), _tabName(k)));
@@ -164,21 +269,10 @@ class MyPanHostClient extends SiteClient {
     return out;
   }
 
-  String? _mineDrive(String typeId) {
-    final tid = typeId.trim().toLowerCase();
-    if (!tid.startsWith('mine:')) return null;
-    return switch (tid.substring('mine:'.length)) {
-      '123' || 'pan123' || '123pan' => 'pan123',
-      'xunlei' || 'thunder' => 'xunlei',
-      '139' || 'yd' || 'ydyun' || 'mobile' || 'mobile139' => 'mobile139',
-      _ => null,
-    };
-  }
-
   String _tabName(CloudKind kind) => switch (kind) {
     CloudKind.pan123 => '123',
     CloudKind.xunlei => '迅雷',
-    CloudKind.mobile139 => '移动',
+    CloudKind.mobile139 => '移动139',
     _ => kind.label,
   };
 
@@ -208,8 +302,43 @@ class MyPanHostClient extends SiteClient {
     );
   }
 
+  /// Home (typeId null/empty) for MyPan (v0.28.32): never
+  /// delegate to the spider home — that was the other half of
+  /// the entry race (spider home answered with its own
+  /// 未配置 lines). Three host drive entries instead; tapping
+  /// one expands the drive root's videos via detail().
+  List<MediaEntry> _homeEntries() => [
+    for (final k in hostPanKinds)
+      MediaEntry(
+        id: 'hostpan:${k.name}:home',
+        title: k.label,
+        url: '',
+        group: _tabName(k),
+        remarks: _usableAccountOrNull(k) != null ? '宿主直读 · 已登录' : '宿主直读 · 未登录',
+        description: '点开浏览${k.label}个人盘视频（宿主自解析，不走蜘蛛凭据）',
+        siteName: site.name,
+        remoteId: 'hostpan:${k.name}:${_rootIdOf(k)}',
+        siteKey: site.key,
+      ),
+  ];
+
+  String _rootIdOf(CloudKind kind) => switch (kind) {
+    CloudKind.pan123 => '0',
+    CloudKind.xunlei => '',
+    CloudKind.mobile139 => '/',
+    _ => 'root',
+  };
+
   @override
   Future<MacCmsPage> list({String? typeId, int page = 1}) async {
+    if (typeId == null || typeId.trim().isEmpty) {
+      return MacCmsPage(
+        items: page > 1 ? const [] : _homeEntries(),
+        page: page,
+        pageCount: 1,
+        categories: await categories(),
+      );
+    }
     final kind = hostPanKindForCategoryId(typeId);
     if (kind == null) return inner.list(typeId: typeId, page: page);
     if (page > 1) {

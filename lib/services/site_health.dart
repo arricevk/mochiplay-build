@@ -1388,10 +1388,7 @@ class SiteContentValidator {
     if (episode.needsResolve) {
       onStage?.call(SiteCheckStage.resolve);
       try {
-        resolved = await capped(
-          resolveEpisode(site, entry, episode),
-          stageCap,
-        );
+        resolved = await capped(resolveEpisode(site, entry, episode), stageCap);
       } catch (e) {
         // Episodes exist; resolution merely unproven on timeout /
         // ambiguous errors, definitively absent only on a clear
@@ -1806,8 +1803,7 @@ class SiteHealthService extends ChangeNotifier {
     if (isCodeExecSite(site) &&
         (cached.reason ?? '').contains('超时') &&
         cached.checkedAt != null &&
-        _now().difference(cached.checkedAt!) <
-            const Duration(minutes: 30)) {
+        _now().difference(cached.checkedAt!) < const Duration(minutes: 30)) {
       return Future.value(cached);
     }
     if (!force && _satisfies(cached, depth)) return Future.value(cached);
@@ -2610,14 +2606,14 @@ class SiteHealthService extends ChangeNotifier {
 }
 
 /// Short, user-readable failure reason from a probe error.
-String readableHealthReason(Object e) {
+String readableHealthReason(Object e, {int maxLength = 48}) {
   var msg = e.toString();
   if (msg.startsWith('Exception: ')) msg = msg.substring(11);
   msg = msg.split('\n').first.trim();
   // The site clients already phrase errors for users
   // (「站点返回 HTTP 403，可换个站点试试」); keep the head of it.
   msg = msg.replaceAll('，可换个站点试试', '').replaceAll('，可换个站点', '');
-  if (msg.length > 48) msg = '${msg.substring(0, 48)}…';
+  if (msg.length > maxLength) msg = '${msg.substring(0, maxLength)}…';
   return msg.isEmpty ? '加载失败' : msg;
 }
 
@@ -2754,9 +2750,7 @@ List<VodSite> fallbackCandidates(
   }
   // Verified sites exist: never gamble on pending (v0.28.12).
   final verified = [...buckets[0]!, ...buckets[1]!];
-  return (verified.isNotEmpty ? verified : buckets[2]!)
-      .take(limit)
-      .toList();
+  return (verified.isNotEmpty ? verified : buckets[2]!).take(limit).toList();
 }
 
 /// Background screening progress for one refreshed source

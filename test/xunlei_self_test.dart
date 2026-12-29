@@ -60,7 +60,9 @@ void main() {
     test('profile selection by captured client_id', () {
       expect(xlProfileForClientId(xlAppProfile.clientId), xlAppProfile);
       expect(xlProfileForClientId(xlWebProfile.clientId), xlWebProfile);
-      expect(xlProfileForClientId(xlWebAltClientId), xlWebProfile);
+      // v0.28.32: alt id gets its own profile (clientId must
+      // match the token, not the web profile's different id).
+      expect(xlProfileForClientId(xlWebAltClientId), xlWebAltProfile);
       expect(xlProfileForClientId('unknown'), isNull);
       expect(xlProfileForClientId(''), isNull);
     });

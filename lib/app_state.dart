@@ -2902,19 +2902,28 @@ class AppState extends ChangeNotifier {
     // to erase the previously minted token; if verification then
     // failed, the drive had neither token nor a way back except
     // re-login. Keep the old extra token until a new one lands.
-    if (account.kind.name == 'pan123' &&
-        (account.extra['token']?.trim().isEmpty ?? true)) {
+    if (account.kind.name == 'pan123') {
       for (final a in cloudAccounts) {
-        if (a.kind == account.kind &&
-            (a.extra['token']?.trim().isNotEmpty ?? false)) {
-          account = account.copyWith(
-            extra: {
-              ...a.extra,
-              for (final e in account.extra.entries)
-                if (e.value.trim().isNotEmpty) e.key: e.value,
-            },
-          );
-        }
+        if (a.kind != account.kind) continue;
+        // v0.28.32: a token-only save (official-page harvest:
+        // credential='' + extra token) must not erase the
+        // stored 账号/密码 — when that token later died there
+        // was no password left to re-login with. Merge each
+        // field independently: incoming non-empty wins.
+        account = account.copyWith(
+          credential: account.credential.trim().isNotEmpty
+              ? account.credential
+              : a.credential,
+          password: account.password.isNotEmpty ? account.password : a.password,
+          displayName: account.displayName.isNotEmpty
+              ? account.displayName
+              : a.displayName,
+          extra: {
+            ...a.extra,
+            for (final e in account.extra.entries)
+              if (e.value.trim().isNotEmpty) e.key: e.value,
+          },
+        );
       }
     }
     final next = [

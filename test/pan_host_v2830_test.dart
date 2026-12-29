@@ -57,11 +57,21 @@ void main() {
   });
 
   test(
-    'categories replace three lines with host ids, keep spider lines',
+    'categories return host tabs immediately, spider lines merge async',
     () async {
+      // v0.28.32 entry-race fix: categories() never waits on
+      // the spider (vod_tab caps at 3s, jar can take 8s+).
+      MyPanHostClient.clearSpiderCategoryCacheForTest();
       final client = MyPanHostClient(site, _FakeInner(), accounts: () => []);
-      final cats = await client.categories();
-      expect(cats.map((c) => c.id).toList(), [
+      final first = await client.categories();
+      expect(first.map((c) => c.id).toList(), [
+        'hostpan:pan123',
+        'hostpan:xunlei',
+        'hostpan:mobile139',
+      ]);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final merged = await client.categories();
+      expect(merged.map((c) => c.id).toList(), [
         'quark',
         'hostpan:pan123',
         'hostpan:xunlei',

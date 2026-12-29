@@ -268,7 +268,11 @@ String? pan123MyPanHostDrive({String typeId = '', String name = ''}) {
     return 'pan123';
   }
   if (n.contains('迅雷')) return 'xunlei';
-  if (n == '移动' || n.contains('移动云盘') || n.contains('移动网盘')) {
+  if (n == '移动' ||
+      n.contains('移动云盘') ||
+      n.contains('移动网盘') ||
+      n.contains('139') ||
+      n.contains('和彩云')) {
     return 'mobile139';
   }
   return null;
