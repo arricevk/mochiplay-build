@@ -217,7 +217,7 @@ void main() {
       return AppState(await Store.open());
     }
 
-    testWidgets('header current-site name wraps to two lines', (tester) async {
+    testWidgets('header current-site name single line (v0.28.12)', (tester) async {
       tester.view.physicalSize = const Size(360, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -238,9 +238,8 @@ void main() {
       );
       expect(tester.takeException(), isNull);
       final text = tester.widget<Text>(find.text(longName));
-      expect(text.maxLines, 2);
-      // Two lines rendered: taller than a single 14.5dp line.
-      expect(tester.getSize(find.text(longName)).height, greaterThan(30));
+      expect(text.maxLines, 1);
+      expect(tester.getSize(find.text(longName)).height, lessThan(30));
     });
 
     testWidgets('poster + channel titles allow two lines, no overflow', (
@@ -345,19 +344,14 @@ void main() {
       await tester.tap(find.text('🅱360影视大全').first);
       await tester.pumpAndSettle();
       expect(find.text('选择点播站点'), findsOneWidget);
-      // Full names present (no ellipsis truncation in the data),
-      // multi-line tier renders without overflow.
+      // v0.28.38 flat rows: one-line name, emoji stripped in
+      // the picker (header keeps the original), fixed extent.
       expect(find.text(longName), findsOneWidget);
-      // Header (current site) + picker row.
-      expect(find.text('🅱360影视大全'), findsNWidgets(2));
+      expect(find.text('🅱360影视大全'), findsOneWidget);
+      expect(find.text('360影视大全'), findsOneWidget);
       expect(tester.takeException(), isNull);
       final nameText = tester.widget<Text>(find.text(longName));
-      expect(nameText.maxLines, 3); // v0.28: three-line tier
-      expect(
-        tester.getSize(find.text(longName)).height,
-        greaterThan(30),
-        reason: 'long name wraps to two lines',
-      );
+      expect(nameText.maxLines, 1);
 
       // Long-press: full name + type + domain only + health.
       await tester.longPress(find.text(longName));

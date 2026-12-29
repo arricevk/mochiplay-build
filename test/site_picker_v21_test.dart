@@ -353,7 +353,7 @@ void main() {
       // Recent copy of s50 at the top (main copy is deep, unbuilt).
       expect(find.text(nameOf(50)), findsOneWidget);
       // Current site highlighted with its chip.
-      expect(find.text('当前'), findsOneWidget);
+      expect(find.textContaining('当前 ·'), findsOneWidget);
       // Favorite s70 pinned first inside 全部站点, near the top.
       expect(find.text(nameOf(70)), findsOneWidget);
       expect(
@@ -373,7 +373,7 @@ void main() {
       }
       await openPicker(tester, state);
       expect(find.text('最近使用'), findsOneWidget);
-      expect(find.text('当前'), findsOneWidget);
+      expect(find.textContaining('当前 ·'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
 
@@ -403,7 +403,7 @@ void main() {
       SitePickerSession.scrollCurrentKey = null;
       await openPicker(tester, state);
       expect(find.text('最近使用'), findsNothing);
-      expect(find.text('当前'), findsOneWidget);
+      expect(find.textContaining('当前 ·'), findsOneWidget);
       expect(find.text(nameOf(55)), findsWidgets);
       expect(find.text(nameOf(1)), findsNothing);
       expect(tester.takeException(), isNull);

@@ -1580,11 +1580,6 @@ class _VodTabState extends State<VodTab> {
     // batch per picker open chips away at the pending backlog
     // without a full manual 梳理; verdicts land in the cache
     // and the list re-sorts as they arrive.
-    unawaited(
-      state.siteHealth.retestPendingIncrementally(
-        state.allSites.where(state.siteSupported).toList(),
-      ),
-    );
     if (!mounted) return;
     final chosen = await showModalBottomSheet<VodSite>(
       context: context,
@@ -1593,6 +1588,14 @@ class _VodTabState extends State<VodTab> {
       // when it grows to full height.
       useSafeArea: true,
       builder: (_) => _SitePickerSheet(state: state),
+    );
+    // Background pending-retest starts only after the sheet
+    // closes (v0.28.38): spider calls + health regroups while
+    // the user scrolls the picker were a main jank source.
+    unawaited(
+      state.siteHealth.retestPendingIncrementally(
+        state.allSites.where(state.siteSupported).toList(),
+      ),
     );
     if (chosen != null && mounted) {
       _manualSiteKey = chosen.key;
@@ -2401,6 +2404,31 @@ const double siteRowExtentOneLine = 76;
 const double siteRowExtentTwoLines = 96;
 const double siteRowExtentThreeLines = 116;
 
+/// v0.28.38 picker rows are one fixed height: varied extents
+/// forced extent estimation per row and reshaped the list;
+/// a single tier on SliverFixedExtentList is the cheapest
+/// scroll layout Flutter has. Name is one line (long-press
+/// shows the full name), meta is one plain-text line.
+const double sitePickerFixedRowExtent = 64;
+
+/// Display name without emoji/symbols (v0.28.38): colour-emoji
+/// rasterisation per unique glyph is a known Android scroll
+/// jank source in long lists; site names are wrapped in emoji
+/// decoration. CJK/ASCII/punctuation stay.
+String sitePickerDisplayName(String name) {
+  final buf = StringBuffer();
+  for (final rune in name.runes) {
+    if (rune >= 0x1F000 || // emoji planes
+        (rune >= 0x2600 && rune <= 0x27BF) || // dingbats/symbols
+        rune == 0xFE0F || rune == 0x200D) {
+      continue;
+    }
+    buf.writeCharCode(rune);
+  }
+  final cleaned = buf.toString().trim();
+  return cleaned.isEmpty ? name : cleaned;
+}
+
 /// Estimated rendered width of [text] at [fontSize], in logical
 /// pixels. CJK/fullwidth/emoji runes count a full em, ASCII about
 /// half; a 12% safety factor covers bold weights so the estimate
@@ -2746,6 +2774,8 @@ class _SiteRowData {
     required this.favorite,
     required this.subtitle,
     required this.healthChip,
+    required this.displayName,
+    required this.metaLine,
   });
   final bool usable;
   final bool disabledJar;
@@ -2754,6 +2784,8 @@ class _SiteRowData {
   final bool favorite;
   final String subtitle;
   final (String, Color)? healthChip;
+  final String displayName;
+  final String metaLine;
 }
 
 class _SitePickerSheet extends StatefulWidget {
@@ -2813,12 +2845,15 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   Object? _sheetSig;
   Widget? _sheetCache;
   int _builtHealthVersion = -1;
-  DateTime _lastSheetBuild = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _healthRebuildTimer;
-  bool _isScrolling = false;
-  final Map<String, double> _extentCache = {};
   final Map<String, _SiteRowData> _rowCache = {};
   Object? _rowCacheSig;
+  // v0.28.38: groups for the unfiltered list cached across
+  // sheet opens; regroup+sort of ~1400 sites on every open
+  // (plus health-burst regroups) was loading-side jank.
+  static Object? _precompSig;
+  static SitePickerGroups? _precompGroups;
+
   SitePickerGroups _memoGroups = (
     available: const <VodSite>[],
     unavailable: const <VodSite>[],
@@ -2871,16 +2906,29 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     _memoAutoHide = settings.autoHideUnavailableSites;
     _memoOnlyPlayable = _onlyPlayable;
     _memoHealthVersion = state.siteHealth.version;
-    _memoGroups = groupSitesForPicker(
-      state.allSites,
-      favoriteKeys: settings.favoriteSiteKeys.toSet(),
-      query: _query,
-      jarEnabled: settings.spiderJarEnabled,
-      healthOf: state.siteHealth.healthOf,
-      onlyPlayable: _onlyPlayable,
-      autoHideUnavailable: settings.autoHideUnavailableSites,
-      lockedKeys: state.lockedSiteKeys,
+    final precompSig = (
+      identityHashCode(state.allSites),
+      identityHashCode(settings.favoriteSiteKeys),
+      settings.spiderJarEnabled,
+      settings.autoHideUnavailableSites,
+      state.siteHealth.version,
     );
+    if (_precompSig == precompSig && _precompGroups != null) {
+      _memoGroups = _precompGroups!;
+    } else {
+      _memoGroups = groupSitesForPicker(
+        state.allSites,
+        favoriteKeys: settings.favoriteSiteKeys.toSet(),
+        query: _query,
+        jarEnabled: settings.spiderJarEnabled,
+        healthOf: state.siteHealth.healthOf,
+        onlyPlayable: _onlyPlayable,
+        autoHideUnavailable: settings.autoHideUnavailableSites,
+        lockedKeys: state.lockedSiteKeys,
+      );
+      _precompSig = precompSig;
+      _precompGroups = _memoGroups;
+    }
     final currentKey = state.currentSite?.key;
     final remembered = SitePickerSession.scrollOffset;
     _restoreRemembered =
@@ -3110,24 +3158,6 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
       );
   }
 
-  Widget _chip(String label, Color color) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: 0.16),
-      borderRadius: BorderRadius.circular(999),
-    ),
-    child: Text(
-      label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: TextStyle(
-        fontSize: 10.5,
-        fontWeight: FontWeight.w800,
-        color: color,
-      ),
-    ),
-  );
-
   (String, Color)? _healthChipData(VodSite site) {
     final state = widget.state;
     if (!state.siteSupported(site)) return null;
@@ -3191,38 +3221,12 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     };
   }
 
-  /// Trailing width a row reserves, for the extent estimate:
-  /// star always; current-check, 恢复 and 尝试探测 when present.
-  double _trailingReserve(VodSite site, {bool shielded = false}) {
-    final state = widget.state;
-    final usable = site.supported || isUnlockableJarSite(site);
-    var reserve = 44.0; // favorite star
-    if (state.currentSite?.key == site.key) reserve += 28;
-    if (!usable) reserve += 84; // 尝试探测
-    if (shielded) {
-      final health = state.siteHealth.healthOf(site);
-      if (health.isNoResource &&
-          health.isFresh(DateTime.now(), state.siteHealth.ttl)) {
-        reserve += 56; // 恢复
-      }
-    }
-    return reserve;
-  }
+  double _fixedRowExtent() =>
+      sitePickerFixedRowExtent *
+      MediaQuery.textScalerOf(context).scale(1).clamp(0.85, 1.3);
 
-  double _rowExtent(VodSite site, double crossWidth, {bool shielded = false}) {
-    // itemExtentBuilder runs for every row on each rebuild to size
-    // the scroll extent; cache per site/width/scale/shielded.
-    final scale = MediaQuery.textScalerOf(context).scale(1);
-    final key =
-        '${site.key}|${crossWidth.round()}|${scale.toStringAsFixed(2)}|$shielded'
-        '|${widget.state.currentSite?.key == site.key}';
-    return _extentCache[key] ??= siteRowExtent(
-      site,
-      crossWidth: crossWidth,
-      textScale: scale,
-      trailingReserve: _trailingReserve(site, shielded: shielded),
-    );
-  }
+  double _rowExtent(VodSite site, double crossWidth, {bool shielded = false}) =>
+      _fixedRowExtent();
 
   /// Long-press detail (v0.20): full name (never truncated),
   /// type, interface domain only, health verdict in words.
@@ -3319,6 +3323,13 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
         favorite: state.isFavoriteSite(site),
         subtitle: _subtitle(site, shielded: shielded),
         healthChip: _healthChipData(site),
+        displayName: sitePickerDisplayName(site.name),
+        metaLine: [
+          if (state.currentSite?.key == site.key) '当前',
+          site.kindLabel,
+          ?_healthChipData(site)?.$1,
+          _subtitle(site, shielded: shielded),
+        ].join(' · '),
       );
     }();
   }
@@ -3327,156 +3338,124 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     final state = widget.state;
     final data = _rowData(site, shielded: shielded);
     final usable = data.usable;
-    final disabledJar = data.disabledJar;
     final isCurrent = data.isCurrent;
     final probing = _probingKeys.contains(site.key);
-    final dead = data.dead;
-    final healthChip = data.healthChip == null
-        ? null
-        : _chip(data.healthChip!.$1, data.healthChip!.$2);
     final muted = Theme.of(context).colorScheme.onSurface
         .withValues(alpha: 0.65);
-    // Custom row (not ListTile) so the two extent tiers in
-    // siteRowExtent match the content exactly: name up to two
-    // lines at full width, chips + subtitle below it.
-    // Current site (v0.21) is highlighted so the auto-located
-    // row is unmistakable: tinted background, 「当前」 chip,
-    // bold name and check icon.
+    // v0.28.38 flat row: no Ink splash layer, no chip
+    // containers, no IconButton — plain boxes and two Text
+    // lines at a fixed extent. Emoji stripped from the name.
     return RepaintBoundary(
       key: ValueKey('site-row-${site.key}-$shielded'),
-      child: InkWell(
-      onTap: usable ? () => _pick(site) : null,
-      onLongPress: () => _showSiteDetail(site, shielded: shielded),
-      child: Ink(
-        decoration: isCurrent
-            ? BoxDecoration(color: MochiColors.coral.withValues(alpha: 0.14))
-            : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-          child: Row(
-            children: [
-              Icon(
-                disabledJar
-                    ? Icons.block_rounded
-                    : usable
-                    ? Icons.dns_rounded
-                    : Icons.block_rounded,
-                color: disabledJar
-                    ? MochiColors.coral
-                    : usable
-                    ? MochiColors.teal
-                    : Colors.grey,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      site.name,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        height: 1.25,
-                        fontWeight: isCurrent
-                            ? FontWeight.w900
-                            : FontWeight.w600,
-                        color: usable ? null : muted,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        if (isCurrent) ...[
-                          _chip('当前', MochiColors.coral),
-                          const SizedBox(width: 4),
-                        ],
-                        // Flexible (v0.24): a long kindLabel chip
-                        // was the non-flexible overflow candidate
-                        // in this row; it now ellipsises instead.
-                        Flexible(
-                          child: _chip(
-                            site.kindLabel,
-                            usable ? MochiColors.teal : Colors.grey,
-                          ),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: usable ? () => _pick(site) : null,
+        onLongPress: () => _showSiteDetail(site, shielded: shielded),
+        child: ColoredBox(
+          color: isCurrent
+              ? MochiColors.coral.withValues(alpha: 0.14)
+              : Colors.transparent,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                Icon(
+                  usable ? Icons.dns_rounded : Icons.block_rounded,
+                  size: 22,
+                  color: usable ? MochiColors.teal : Colors.grey,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        data.displayName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          height: 1.25,
+                          fontWeight: isCurrent
+                              ? FontWeight.w900
+                              : FontWeight.w600,
+                          color: usable ? null : muted,
                         ),
-                        if (healthChip != null) ...[
-                          const SizedBox(width: 4),
-                          Flexible(child: healthChip),
-                        ],
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      data.subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.25,
-                        color: muted,
                       ),
-                    ),
-                  ],
-                ),
-              ),
-              if (isCurrent)
-                const Icon(
-                  Icons.check_circle_rounded,
-                  color: MochiColors.coral,
-                ),
-              if (shielded && dead)
-                TextButton(
-                  onPressed: () => _restore(site),
-                  style: TextButton.styleFrom(
-                    foregroundColor: MochiColors.coral,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    minimumSize: const Size(0, 36),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      const SizedBox(height: 3),
+                      Text(
+                        data.metaLine,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.25,
+                          color: muted,
+                        ),
+                      ),
+                    ],
                   ),
-                  child: const Text('恢复'),
                 ),
-              if (!usable)
-                probing
-                    ? const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 14),
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                if (isCurrent)
+                  const Icon(
+                    Icons.check_circle_rounded,
+                    color: MochiColors.coral,
+                    size: 22,
+                  ),
+                if (shielded && data.dead)
+                  TextButton(
+                    onPressed: () => _restore(site),
+                    style: TextButton.styleFrom(
+                      foregroundColor: MochiColors.coral,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 36),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text('恢复'),
+                  ),
+                if (!usable)
+                  probing
+                      ? const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 14),
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        )
+                      : TextButton(
+                          onPressed: () => _probeCollect(site),
+                          style: TextButton.styleFrom(
+                            foregroundColor: MochiColors.coral,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: const Size(0, 36),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text('尝试探测'),
                         ),
-                      )
-                    : TextButton(
-                        onPressed: () => _probeCollect(site),
-                        style: TextButton.styleFrom(
-                          foregroundColor: MochiColors.coral,
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          minimumSize: const Size(0, 36),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        child: const Text('尝试探测'),
-                      ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  data.favorite
-                      ? Icons.star_rounded
-                      : Icons.star_border_rounded,
-                  color: data.favorite
-                      ? const Color(0xFFFFB340)
-                      : null,
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () async {
+                    await state.toggleFavoriteSite(site);
+                    if (mounted) setState(() {});
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Icon(
+                      data.favorite
+                          ? Icons.star_rounded
+                          : Icons.star_border_rounded,
+                      color: data.favorite
+                          ? const Color(0xFFFFB340)
+                          : muted,
+                    ),
+                  ),
                 ),
-                onPressed: () async {
-                  await state.toggleFavoriteSite(site);
-                  if (mounted) setState(() {});
-                },
-              ),
-            ],
+              ],
+            ),
           ),
         ),
-      ),
       ),
     );
   }
@@ -3581,7 +3560,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   Widget build(BuildContext context) {
     final state = widget.state;
     return AnimatedBuilder(
-      animation: Listenable.merge([state, state.siteHealth]),
+      animation: state, // health frozen while open (v0.28.38)
       builder: (context, _) {
         final settings = state.settings;
         final healthVersion = state.siteHealth.version;
@@ -3610,26 +3589,14 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
           return _sheetCache!;
         }
         if (healthOnly) {
-          // Verdicts land in bursts (screening/speed test); regroup
-          // at most ~3x/s and never mid-scroll — the list reshaping
-          // under the finger is the visible jank.
-          final since = DateTime.now().difference(_lastSheetBuild);
-          if (_isScrolling || since < const Duration(milliseconds: 350)) {
-            _healthRebuildTimer?.cancel();
-            _healthRebuildTimer = Timer(
-              _isScrolling
-                  ? const Duration(milliseconds: 250)
-                  : const Duration(milliseconds: 350) - since,
-              () {
-                if (mounted) setState(() {});
-              },
-            );
-            return _sheetCache!;
-          }
+          // Health verdicts are frozen while the sheet is open:
+          // regroup/resort bursts during screening or background
+          // checks reshaped the list under the finger. Verdicts
+          // apply on next open, or when screening toggles (in sig).
+          return _sheetCache!;
         }
         _sheetSig = sig;
         _builtHealthVersion = healthVersion;
-        _lastSheetBuild = DateTime.now();
         return _sheetCache = _buildSheet(context);
       },
     );
@@ -3685,7 +3652,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     );
     // Own (transparent) Scaffold so SnackBars show inside the sheet.
     return Scaffold(
-      backgroundColor: Colors.transparent,
+      backgroundColor: Theme.of(context).colorScheme.surface,
       body: SafeArea(
         top: true,
         child: SizedBox(
@@ -3865,13 +3832,9 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
               Expanded(
                 child: NotificationListener<ScrollNotification>(
                   onNotification: (notification) {
-                    if (notification is ScrollStartNotification) {
-                      _isScrolling = true;
-                      if (notification.dragDetails != null) {
-                        _userDragged = true;
-                      }
-                    } else if (notification is ScrollEndNotification) {
-                      _isScrolling = false;
+                    if (notification is ScrollStartNotification &&
+                        notification.dragDetails != null) {
+                      _userDragged = true;
                     }
                     return false;
                   },
@@ -3881,9 +3844,10 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                     // 1414-site list: cap off-screen row building
                     // to the perf tier's budget (v0.28; this list
                     // still used Flutter's 250 default).
-                    scrollCacheExtent: ScrollCacheExtent.pixels(
-                      PerfProfileService.instance.current.listCacheExtent,
-                    ),
+                    // Cheap fixed rows: prebuild ~9 rows each way
+                    // so flings never build on the critical path.
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(600),
+                    physics: const ClampingScrollPhysics(),
                     slivers: [
                       if (recents.isNotEmpty) ...[
                         SliverToBoxAdapter(
@@ -3893,9 +3857,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                             muted: muted,
                           ),
                         ),
-                        SliverVariedExtentList.builder(
-                          itemExtentBuilder: (i, dims) =>
-                              _rowExtent(recents[i], dims.crossAxisExtent),
+                        SliverFixedExtentList.builder(
+                          itemExtent: _fixedRowExtent(),
                           itemCount: recents.length,
                           itemBuilder: (_, i) => _siteRow(recents[i]),
                         ),
@@ -3904,11 +3867,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                         ),
                       ],
                       if (groups.available.isNotEmpty)
-                        SliverVariedExtentList.builder(
-                          itemExtentBuilder: (i, dims) => _rowExtent(
-                            groups.available[i],
-                            dims.crossAxisExtent,
-                          ),
+                        SliverFixedExtentList.builder(
+                          itemExtent: _fixedRowExtent(),
                           itemCount: groups.available.length,
                           itemBuilder: (_, i) => _siteRow(groups.available[i]),
                         ),
@@ -3925,12 +3885,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                           ),
                         ),
                         if (shieldedExpanded)
-                          SliverVariedExtentList.builder(
-                            itemExtentBuilder: (i, dims) => _rowExtent(
-                              groups.shielded[i],
-                              dims.crossAxisExtent,
-                              shielded: true,
-                            ),
+                          SliverFixedExtentList.builder(
+                            itemExtent: _fixedRowExtent(),
                             itemCount: groups.shielded.length,
                             itemBuilder: (_, i) =>
                                 _siteRow(groups.shielded[i], shielded: true),
@@ -3949,11 +3905,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                           ),
                         ),
                         if (unavailableExpanded)
-                          SliverVariedExtentList.builder(
-                            itemExtentBuilder: (i, dims) => _rowExtent(
-                              groups.unavailable[i],
-                              dims.crossAxisExtent,
-                            ),
+                          SliverFixedExtentList.builder(
+                            itemExtent: _fixedRowExtent(),
                             itemCount: groups.unavailable.length,
                             itemBuilder: (_, i) =>
                                 _siteRow(groups.unavailable[i]),
