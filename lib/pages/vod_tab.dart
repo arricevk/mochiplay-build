@@ -24,6 +24,9 @@ import '../widgets/mochi_mascot.dart';
 
 /// Sites split for the picker: browsable sites first-class,
 /// jar/unknown sites folded away (never a full screen of grey).
+final _siteLowerName = Expando<String>('siteLowerName');
+final _siteNameWidth = Expando<double>('siteNameWidth');
+
 typedef SitePickerGroups = ({
   List<VodSite> available,
   List<VodSite> unavailable,
@@ -63,6 +66,10 @@ SitePickerGroups groupSitesForPicker(
   Set<String> lockedKeys = const {},
 }) {
   final q = query.trim().toLowerCase();
+  // v0.28.37: lowercased names cached per site instance; regrouping
+  // on every health verdict re-lowercased up to ~1400 names.
+  String lowerName(VodSite site) =>
+      _siteLowerName[site] ??= site.name.toLowerCase();
   final at = now ?? DateTime.now();
   bool playable(VodSite site) =>
       healthOf != null &&
@@ -77,7 +84,7 @@ SitePickerGroups groupSitesForPicker(
   final unavailable = <VodSite>[];
   final shielded = <VodSite>[];
   for (final site in sites) {
-    if (q.isNotEmpty && !site.name.toLowerCase().contains(q)) continue;
+    if (q.isNotEmpty && !lowerName(site).contains(q)) continue;
     final usable =
         site.supportedWhen(jarEnabled: jarEnabled) || isUnlockableJarSite(site);
     if (onlyPlayable && !playable(site)) {
@@ -2429,7 +2436,8 @@ double siteRowExtent(
   // Up to three name lines (v0.28): very long site names were
   // still ellipsised at two; the long-press detail remains the
   // full-name fallback for anything longer.
-  final estimated = estimateSiteNameWidth(site.name, 15 * scale);
+  final estimated =
+      (_siteNameWidth[site] ??= estimateSiteNameWidth(site.name, 15)) * scale;
   final base = nameWidth <= 0 || estimated > nameWidth * 2
       ? siteRowExtentThreeLines
       : estimated > nameWidth
@@ -2726,6 +2734,28 @@ class SitePickerSession {
 /// at the current site (highlighted, exact offset math over the
 /// two extent tiers); 「最近使用」 picks pin above 全部站点 and
 /// 「定位当前」 jumps back to the current row any time.
+/// Precomputed per-row display state (v0.28.37): subtitle, health
+/// chip and flags computed once per health/favorite/current
+/// signature instead of on every row build during scroll.
+class _SiteRowData {
+  const _SiteRowData({
+    required this.usable,
+    required this.disabledJar,
+    required this.isCurrent,
+    required this.dead,
+    required this.favorite,
+    required this.subtitle,
+    required this.healthChip,
+  });
+  final bool usable;
+  final bool disabledJar;
+  final bool isCurrent;
+  final bool dead;
+  final bool favorite;
+  final String subtitle;
+  final (String, Color)? healthChip;
+}
+
 class _SitePickerSheet extends StatefulWidget {
   const _SitePickerSheet({required this.state});
   final AppState state;
@@ -2773,6 +2803,22 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   bool _memoAutoHide = true;
   bool _memoOnlyPlayable = false;
   int _memoHealthVersion = -1;
+
+  // v0.28.37 picker smoothness: AppState notifies for many reasons
+  // unrelated to this sheet (playback, pan sync, screening ticks)
+  // and health verdicts land in bursts; rebuilding the whole
+  // sheet + regrouping + rebuilding every visible row each time
+  // is what made scrolling jank. Guard rebuilds by signature,
+  // throttle health-only rebuilds, and defer them while scrolling.
+  Object? _sheetSig;
+  Widget? _sheetCache;
+  int _builtHealthVersion = -1;
+  DateTime _lastSheetBuild = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _healthRebuildTimer;
+  bool _isScrolling = false;
+  final Map<String, double> _extentCache = {};
+  final Map<String, _SiteRowData> _rowCache = {};
+  Object? _rowCacheSig;
   SitePickerGroups _memoGroups = (
     available: const <VodSite>[],
     unavailable: const <VodSite>[],
@@ -2964,6 +3010,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _healthRebuildTimer?.cancel();
     final controller = _listScroll;
     if (controller != null) {
       SitePickerSession.rememberScroll(
@@ -3081,28 +3128,26 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     ),
   );
 
-  Widget? _healthChip(VodSite site) {
+  (String, Color)? _healthChipData(VodSite site) {
     final state = widget.state;
     if (!state.siteSupported(site)) return null;
     final health = state.siteHealth.healthOf(site);
     final fresh = health.isFresh(DateTime.now(), state.siteHealth.ttl);
     if (health.isChecking) {
       final stage = health.stage;
-      return _chip(stage == null ? '检测中' : '检测中·${stage.label}', Colors.grey);
+      return (stage == null ? '检测中' : '检测中·${stage.label}', Colors.grey);
     }
-    if (!fresh) return _chip('待测', Colors.grey);
+    if (!fresh) return ('待测', Colors.grey);
     return switch (health.effectiveLevel) {
-      SiteHealthLevel.playable => _chip(
-        // 成功率 shown once there are enough samples to mean
-        // something (v0.28); latency alone hid flaky sites.
+      SiteHealthLevel.playable => (
         health.sampleCount >= 3
             ? '能播 ${health.latencyMs ?? 0}ms · 成功率${(health.successRate! * 100).round()}%'
             : '能播 ${health.latencyMs ?? 0}ms',
         MochiColors.teal,
       ),
-      SiteHealthLevel.hasContent => _chip('有资源', MochiColors.teal),
-      SiteHealthLevel.pending => _chip('待测', Colors.grey),
-      SiteHealthLevel.noResource => _chip('无资源', Colors.redAccent),
+      SiteHealthLevel.hasContent => ('有资源', MochiColors.teal),
+      SiteHealthLevel.pending => ('待测', Colors.grey),
+      SiteHealthLevel.noResource => ('无资源', Colors.redAccent),
     };
   }
 
@@ -3164,13 +3209,20 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     return reserve;
   }
 
-  double _rowExtent(VodSite site, double crossWidth, {bool shielded = false}) =>
-      siteRowExtent(
-        site,
-        crossWidth: crossWidth,
-        textScale: MediaQuery.textScalerOf(context).scale(1),
-        trailingReserve: _trailingReserve(site, shielded: shielded),
-      );
+  double _rowExtent(VodSite site, double crossWidth, {bool shielded = false}) {
+    // itemExtentBuilder runs for every row on each rebuild to size
+    // the scroll extent; cache per site/width/scale/shielded.
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    final key =
+        '${site.key}|${crossWidth.round()}|${scale.toStringAsFixed(2)}|$shielded'
+        '|${widget.state.currentSite?.key == site.key}';
+    return _extentCache[key] ??= siteRowExtent(
+      site,
+      crossWidth: crossWidth,
+      textScale: scale,
+      trailingReserve: _trailingReserve(site, shielded: shielded),
+    );
+  }
 
   /// Long-press detail (v0.20): full name (never truncated),
   /// type, interface domain only, health verdict in words.
@@ -3242,17 +3294,46 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     );
   }
 
+  _SiteRowData _rowData(VodSite site, {required bool shielded}) {
+    final state = widget.state;
+    final sig = (
+      state.siteHealth.version,
+      identityHashCode(state.settings.favoriteSiteKeys),
+      state.currentSite?.key,
+      state.settings.spiderJarEnabled,
+    );
+    if (_rowCacheSig != sig) {
+      _rowCacheSig = sig;
+      _rowCache.clear();
+    }
+    return _rowCache['${site.key}|$shielded'] ??= () {
+      final health = state.siteHealth.healthOf(site);
+      return _SiteRowData(
+        usable: site.supported || isUnlockableJarSite(site),
+        disabledJar:
+            isUnlockableJarSite(site) && !state.siteSupported(site),
+        isCurrent: state.currentSite?.key == site.key,
+        dead:
+            health.isNoResource &&
+            health.isFresh(DateTime.now(), state.siteHealth.ttl),
+        favorite: state.isFavoriteSite(site),
+        subtitle: _subtitle(site, shielded: shielded),
+        healthChip: _healthChipData(site),
+      );
+    }();
+  }
+
   Widget _siteRow(VodSite site, {bool shielded = false}) {
     final state = widget.state;
-    final usable = site.supported || isUnlockableJarSite(site);
-    final disabledJar = isUnlockableJarSite(site) && !state.siteSupported(site);
-    final isCurrent = state.currentSite?.key == site.key;
+    final data = _rowData(site, shielded: shielded);
+    final usable = data.usable;
+    final disabledJar = data.disabledJar;
+    final isCurrent = data.isCurrent;
     final probing = _probingKeys.contains(site.key);
-    final health = state.siteHealth.healthOf(site);
-    final dead =
-        health.isNoResource &&
-        health.isFresh(DateTime.now(), state.siteHealth.ttl);
-    final healthChip = _healthChip(site);
+    final dead = data.dead;
+    final healthChip = data.healthChip == null
+        ? null
+        : _chip(data.healthChip!.$1, data.healthChip!.$2);
     final muted = Theme.of(context).colorScheme.onSurface
         .withValues(alpha: 0.65);
     // Custom row (not ListTile) so the two extent tiers in
@@ -3261,7 +3342,9 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
     // Current site (v0.21) is highlighted so the auto-located
     // row is unmistakable: tinted background, 「当前」 chip,
     // bold name and check icon.
-    return InkWell(
+    return RepaintBoundary(
+      key: ValueKey('site-row-${site.key}-$shielded'),
+      child: InkWell(
       onTap: usable ? () => _pick(site) : null,
       onLongPress: () => _showSiteDetail(site, shielded: shielded),
       child: Ink(
@@ -3327,7 +3410,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      _subtitle(site, shielded: shielded),
+                      data.subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -3378,10 +3461,10 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
               IconButton(
                 visualDensity: VisualDensity.compact,
                 icon: Icon(
-                  state.isFavoriteSite(site)
+                  data.favorite
                       ? Icons.star_rounded
                       : Icons.star_border_rounded,
-                  color: state.isFavoriteSite(site)
+                  color: data.favorite
                       ? const Color(0xFFFFB340)
                       : null,
                 ),
@@ -3393,6 +3476,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -3496,13 +3580,58 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   @override
   Widget build(BuildContext context) {
     final state = widget.state;
-    // Rebuild as health verdicts land; grouping memo keys on the
-    // health version so sorting/shielding update progressively.
     return AnimatedBuilder(
-      // Health verdicts + settings （自动屏蔽开关/favorites) both
-      // reshape the list.
       animation: Listenable.merge([state, state.siteHealth]),
-      builder: (context, _) => _buildSheet(context),
+      builder: (context, _) {
+        final settings = state.settings;
+        final healthVersion = state.siteHealth.version;
+        final sig = (
+          identityHashCode(state.allSites),
+          identityHashCode(settings.favoriteSiteKeys),
+          settings.spiderJarEnabled,
+          settings.autoHideUnavailableSites,
+          state.currentSite?.key,
+          state.screeningRunning,
+          _query,
+          _onlyPlayable,
+          _unavailableExpanded,
+          _shieldedExpanded,
+          _speedTesting,
+          Object.hashAll(_probingKeys),
+          Theme.of(context).brightness,
+          MediaQuery.sizeOf(context),
+          MediaQuery.textScalerOf(context).scale(1),
+        );
+        final healthOnly =
+            _sheetCache != null &&
+            sig == _sheetSig &&
+            healthVersion != _builtHealthVersion;
+        if (_sheetCache != null && sig == _sheetSig && !healthOnly) {
+          return _sheetCache!;
+        }
+        if (healthOnly) {
+          // Verdicts land in bursts (screening/speed test); regroup
+          // at most ~3x/s and never mid-scroll — the list reshaping
+          // under the finger is the visible jank.
+          final since = DateTime.now().difference(_lastSheetBuild);
+          if (_isScrolling || since < const Duration(milliseconds: 350)) {
+            _healthRebuildTimer?.cancel();
+            _healthRebuildTimer = Timer(
+              _isScrolling
+                  ? const Duration(milliseconds: 250)
+                  : const Duration(milliseconds: 350) - since,
+              () {
+                if (mounted) setState(() {});
+              },
+            );
+            return _sheetCache!;
+          }
+        }
+        _sheetSig = sig;
+        _builtHealthVersion = healthVersion;
+        _lastSheetBuild = DateTime.now();
+        return _sheetCache = _buildSheet(context);
+      },
     );
   }
 
@@ -3634,8 +3763,8 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                   ),
                   onChanged: (v) {
                     _debounce?.cancel();
-                    _debounce = Timer(const Duration(milliseconds: 300), () {
-                      if (mounted) {
+                    _debounce = Timer(const Duration(milliseconds: 200), () {
+                      if (mounted && _query != v.trim()) {
                         setState(() {
                           _query = v.trim();
                           _unavailableExpanded = null;
@@ -3736,9 +3865,13 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
               Expanded(
                 child: NotificationListener<ScrollNotification>(
                   onNotification: (notification) {
-                    if (notification is ScrollStartNotification &&
-                        notification.dragDetails != null) {
-                      _userDragged = true;
+                    if (notification is ScrollStartNotification) {
+                      _isScrolling = true;
+                      if (notification.dragDetails != null) {
+                        _userDragged = true;
+                      }
+                    } else if (notification is ScrollEndNotification) {
+                      _isScrolling = false;
                     }
                     return false;
                   },
