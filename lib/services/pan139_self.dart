@@ -258,7 +258,12 @@ class Pan139Authorization {
   int? get expiresAtMs {
     final parts = tokenParts;
     if (parts.length < 4) return null;
-    return int.tryParse(parts[3].trim());
+    final v = int.tryParse(parts[3].trim());
+    if (v == null) return null;
+    // Some issuances carry epoch seconds, not milliseconds
+    // (v0.28.36): a 10-digit value read as ms lands in 1970 and
+    // the expired-token gate would block a live login forever.
+    return v > 1000000000 && v < 4102444800 ? v * 1000 : v;
   }
 
   DateTime? get expiresAt {

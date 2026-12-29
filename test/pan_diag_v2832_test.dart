@@ -242,7 +242,10 @@ void main() {
       credential: 'authorization=Basic%20pc:13800138000:tokentoken',
     );
 
-    test('business-code rejection retries the other auth form', () async {
+    // v0.28.36: single base64 auth form (OpenList/YunX); a
+    // business-code rejection surfaces instead of retrying the
+    // plain form and doubling every failure's latency.
+    test('business-code rejection surfaces, single auth form', () async {
       final authHeaders = <String>[];
       var personalCalls = 0;
       final mock = MockClient((req) async {
@@ -278,11 +281,12 @@ void main() {
         return _json({}, status: 404);
       });
       final driver = Mobile139Driver(account, mock);
-      final files = await driver.list('/');
-      expect(files.single.name, 'a.mkv');
-      expect(personalCalls, 2);
-      expect(authHeaders[0], isNot(authHeaders[1]));
-      expect(driver.account.extra['authForm'], 'plainPc');
+      await expectLater(
+        driver.list('/'),
+        throwsA(predicate((e) => '$e'.contains('1001'))),
+      );
+      expect(personalCalls, 1);
+      expect(authHeaders.single, startsWith('Basic '));
       // Confirmed route host is cached.
       expect(
         driver.account.extra['routeHost'],

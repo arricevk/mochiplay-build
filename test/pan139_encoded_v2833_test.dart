@@ -54,9 +54,10 @@ void main() {
       expect(info.driveId, 'mobile139');
       expect(info.shareId, isEmpty);
       final r = await PanShare.resolve(info, accounts: const []);
-      expect(r.status, PanResolveStatus.needLogin);
-      expect(r.message, contains('播放条件'));
-      expect(r.message, contains('配置中心'));
+      // v0.28.36: empty share id is an incomplete link, caught
+      // before any login/guest attempt.
+      expect(r.status, PanResolveStatus.failed);
+      expect(r.message, contains('没带分享链接'));
     });
 
     test('other drive tokens', () {

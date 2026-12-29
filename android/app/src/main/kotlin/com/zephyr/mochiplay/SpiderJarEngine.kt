@@ -1080,9 +1080,20 @@ object SpiderJarEngine {
             try { roots.add(ctx.getDir("TV", Context.MODE_PRIVATE)) } catch (_: Throwable) {}
             roots.add(File(ctx.cacheDir, "TVBox"))
             roots.add(File(ctx.cacheDir, "files/TV"))
+            // v0.28.36: external-files credential roots removed.
+            // App-specific external storage is readable by other
+            // apps with storage access; bare pan cookies must
+            // stay in internal storage only. Delete copies older
+            // versions sprayed there.
             try {
-                ctx.getExternalFilesDir(null)?.let {
-                    roots.add(File(it, "TVBox")); roots.add(File(it, "TV"))
+                ctx.getExternalFilesDir(null)?.let { ext ->
+                    for (dir in listOf(File(ext, "TVBox"), File(ext, "TV"))) {
+                        for ((_, names) in fileNames) {
+                            for (name in names) {
+                                try { File(dir, name).delete() } catch (_: Throwable) {}
+                            }
+                        }
+                    }
                 }
             } catch (_: Throwable) {}
             for ((prov, names) in fileNames) {

@@ -76,22 +76,26 @@ class SiteEngine {
     await MethodChannelDrpyJsExecutor.instance.clearAll();
   }
 
-  static SiteClient clientFor(VodSite site, {required SiteFetch fetch}) {
+  static SiteClient clientFor(
+    VodSite site, {
+    required SiteFetch fetch,
+    SiteFetch? strictFetch,
+  }) {
     switch (site.kind) {
       case SiteKind.maccmsJson:
       case SiteKind.maccmsXml:
-        return MacCmsClient(site, siteFetch: fetch);
+        return _MacCmsSniffClient(site, fetch);
       case SiteKind.remote:
         if (!site.api.trim().startsWith('http')) {
           throw Exception('远程站点地址不是 http(s) URL：${site.api}');
         }
         return _RemoteClient(site, fetch);
       case SiteKind.xpath:
-        return _XPathClient(site, fetch);
+        return _XPathClient(site, fetch, strictFetch: strictFetch);
       case SiteKind.drpy:
-        return _DrpyClient(site, fetch);
+        return _DrpyClient(site, fetch, strictFetch: strictFetch);
       case SiteKind.collectProbe:
-        return _CollectProbeClient(site, fetch);
+        return _CollectProbeClient(site, fetch, strictFetch: strictFetch);
       case SiteKind.jar:
         throw Exception(site.unsupportedReason);
       case SiteKind.unknown:
@@ -1021,9 +1025,12 @@ extension on Episode {
 /// `{wd}` / `{playUrl}` / `{id}` placeholders are substituted and
 /// relative URLs resolved against the page they were found on.
 class _XPathClient extends SiteClient {
-  _XPathClient(this.site, this.fetch, {this._ruleOverride});
+  _XPathClient(this.site, this.fetch, {this._ruleOverride, this.strictFetch});
   final VodSite site;
   final SiteFetch fetch;
+
+  /// Strict-TLS fetch for the rule JSON itself (v0.28.36).
+  final SiteFetch? strictFetch;
   final Map<String, dynamic>? _ruleOverride;
 
   Future<Map<String, dynamic>>? _ruleFuture;
@@ -1048,7 +1055,7 @@ class _XPathClient extends SiteClient {
 
   Future<Map<String, dynamic>> _fetchRule(String url) async {
     final text = await _fetchText(
-      fetch,
+      strictFetch ?? fetch,
       Uri.parse(url),
       headers: JsonCatalogParser.siteRequestHeaders(site),
       what: 'XPath 规则',
@@ -1608,13 +1615,14 @@ class _XPathClient extends SiteClient {
 /// where content is required) falls back to the static path; when
 /// both fail the error names the drpy stage that failed first.
 class _DrpyClient extends SiteClient {
-  _DrpyClient(this.site, this.fetch);
+  _DrpyClient(this.site, this.fetch, {this.strictFetch});
   final VodSite site;
   final SiteFetch fetch;
+  final SiteFetch? strictFetch;
 
   _StaticDrpyClient? _static;
   _StaticDrpyClient get _staticClient =>
-      _static ??= _StaticDrpyClient(site, fetch);
+      _static ??= _StaticDrpyClient(site, fetch, strictFetch: strictFetch);
 
   bool get _jsAllowed => SiteEngine.drpyGate(site) == DrpyGateState.approved;
 
@@ -1623,6 +1631,7 @@ class _DrpyClient extends SiteClient {
     () => DrpyRuleClient(
       site,
       fetch: fetch,
+      strictFetch: strictFetch,
       executor: SiteEngine.drpyJsExecutorOverride,
     ),
   );
@@ -1699,9 +1708,10 @@ class _DrpyClient extends SiteClient {
 /// pages, a generic XPath scrape is synthesised; otherwise the site
 /// is rejected with a readable reason.
 class _StaticDrpyClient extends SiteClient {
-  _StaticDrpyClient(this.site, this.fetch);
+  _StaticDrpyClient(this.site, this.fetch, {this.strictFetch});
   final VodSite site;
   final SiteFetch fetch;
+  final SiteFetch? strictFetch;
 
   Future<SiteClient>? _innerFuture;
 
@@ -1736,7 +1746,7 @@ class _StaticDrpyClient extends SiteClient {
       );
     }
     final js = await _fetchText(
-      fetch,
+      strictFetch ?? fetch,
       Uri.parse(ruleUrl),
       headers: JsonCatalogParser.siteRequestHeaders(site),
       what: 'JS 规则',
@@ -1780,7 +1790,12 @@ class _StaticDrpyClient extends SiteClient {
     final urlTemplate = fields.url;
     if (urlTemplate != null &&
         (urlTemplate.contains('fyclass') || urlTemplate.contains('fypage'))) {
-      return _XPathClient(site, fetch, ruleOverride: fields.toXPathRule(host));
+      return _XPathClient(
+        site,
+        fetch,
+        ruleOverride: fields.toXPathRule(host),
+        strictFetch: strictFetch,
+      );
     }
 
     throw Exception(
@@ -1943,12 +1958,90 @@ class _DrpyFields {
   }
 }
 
+// ------------------------------------------------------- MacCMS sniff
+
+/// MacCMS client with endpoint sniffing (v0.28.36): configs
+/// frequently declare type 0/1 with the site homepage (or a
+/// wrong path) as api instead of the collect endpoint, and
+/// every call then parses HTML as JSON/XML and fails. On the
+/// first failure whose shape says "not a collect reply", probe
+/// the standard collect paths behind the api host once and
+/// retry through the discovered endpoint. A genuine collect
+/// reply (even an empty one) never triggers sniffing, and the
+/// probe result is cached for the client's lifetime.
+class _MacCmsSniffClient extends SiteClient {
+  _MacCmsSniffClient(this.site, this.fetch)
+    : _direct = MacCmsClient(site, siteFetch: fetch);
+  final VodSite site;
+  final SiteFetch fetch;
+  final MacCmsClient _direct;
+  Future<SiteClient?>? _sniffedFuture;
+  bool _sniffTried = false;
+
+  bool _looksLikeWrongEndpoint(Object e) {
+    final msg = e.toString();
+    return msg.contains('FormatException') ||
+        msg.contains('不是有效的') ||
+        msg.contains('返回异常') ||
+        msg.contains('HTTP 404') ||
+        msg.contains('没有返回') ||
+        msg.contains('未返回');
+  }
+
+  Future<SiteClient?> _sniffed() {
+    if (_sniffTried) return _sniffedFuture ?? Future.value(null);
+    _sniffTried = true;
+    // Already a collect-shaped endpoint: nothing to sniff.
+    final api = (site.probedApi.isNotEmpty ? site.probedApi : site.api)
+        .toLowerCase();
+    if (api.contains('provide/vod') || api.contains('api.php')) {
+      return _sniffedFuture = Future.value(null);
+    }
+    return _sniffedFuture = () async {
+      final probed = await SiteEngine.probeCollect(site, fetch: fetch);
+      return probed == null ? null : MacCmsClient(probed, siteFetch: fetch);
+    }();
+  }
+
+  Future<T> _run<T>(Future<T> Function(SiteClient client) op) async {
+    try {
+      return await op(_direct);
+    } catch (e) {
+      if (!_looksLikeWrongEndpoint(e)) rethrow;
+      final sniffed = await _sniffed();
+      if (sniffed == null) rethrow;
+      return op(sniffed);
+    }
+  }
+
+  @override
+  Future<List<MacCmsCategory>> categories() => _run((c) => c.categories());
+  @override
+  Future<MacCmsPage> list({String? typeId, int page = 1}) =>
+      _run((c) => c.list(typeId: typeId, page: page));
+  @override
+  Future<MacCmsPage> listFiltered({
+    String? typeId,
+    int page = 1,
+    Map<String, String>? filter,
+  }) => _run((c) => c.listFiltered(typeId: typeId, page: page, filter: filter));
+  @override
+  Future<MacCmsPage> search(String keyword, {int page = 1}) =>
+      _run((c) => c.search(keyword, page: page));
+  @override
+  Future<MediaEntry> detail(MediaEntry entry) => _run((c) => c.detail(entry));
+  @override
+  Future<Episode> play(MediaEntry entry, Episode episode) =>
+      _run((c) => c.play(entry, episode));
+}
+
 // ------------------------------------------------------- collectProbe
 
 class _CollectProbeClient extends SiteClient {
-  _CollectProbeClient(this.site, this.fetch);
+  _CollectProbeClient(this.site, this.fetch, {this.strictFetch});
   final VodSite site;
   final SiteFetch fetch;
+  final SiteFetch? strictFetch;
 
   Future<SiteClient>? _innerFuture;
 
@@ -1961,13 +2054,18 @@ class _CollectProbeClient extends SiteClient {
     if (ext.startsWith('http') &&
         (ext.toLowerCase().contains('.json') || site.extJson == null)) {
       try {
-        final text = await fetch(
+        final text = await (strictFetch ?? fetch)(
           Uri.parse(ext),
           headers: JsonCatalogParser.siteRequestHeaders(site),
         );
         final map = _asMap(_decodeRuleJson(text));
         if (map != null && _isXPathRule(map)) {
-          return _XPathClient(site, fetch, ruleOverride: map);
+          return _XPathClient(
+            site,
+            fetch,
+            ruleOverride: map,
+            strictFetch: strictFetch,
+          );
         }
         if (map == null && _collectResponseType(text) != null) {
           // ext itself is a collect endpoint.

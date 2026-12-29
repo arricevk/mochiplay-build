@@ -1942,6 +1942,14 @@ class Pan123Driver extends CloudDriver {
   }
 
   Future<void> _ensure() async {
+    // Guest share chain (v0.28.36): no credential at all means
+    // the caller is trying the guest-readable share endpoints;
+    // logging in with empty fields would only mask that.
+    if (_token.isEmpty &&
+        account.credential.trim().isEmpty &&
+        account.password.isEmpty) {
+      return;
+    }
     if (_token.isEmpty) await login();
   }
 
@@ -2190,9 +2198,15 @@ class Pan123Driver extends CloudDriver {
     String fileName = '',
   }) async {
     ({CloudFile file, String etag, String s3keyFlag})? best;
+    // Episode matching (v0.28.36): a multi-episode share used to
+    // always resolve to its largest video, so every 选集 tap
+    // played the same file. Exact fileId wins, then exact /
+    // contained fileName; largest-video is only the fallback
+    // when the line carries neither.
+    var bestMatched = false;
     final queue = <String>['0'];
     var visited = 0;
-    while (queue.isNotEmpty && visited < 20) {
+    while (queue.isNotEmpty && visited < 20 && !bestMatched) {
       final parent = queue.removeAt(0);
       visited++;
       // OpenList share shape (v0.28.30): parentFileId lowercase-p,
@@ -2227,7 +2241,17 @@ class Pan123Driver extends CloudDriver {
           });
           if (f.isDirectory) {
             queue.add(f.id);
-          } else if (f.isVideo && (best == null || f.size > best.file.size)) {
+          } else if (fileId.isNotEmpty && f.id == fileId) {
+            best = (file: f, etag: e.etag, s3keyFlag: e.s3keyFlag);
+            bestMatched = true;
+          } else if (!bestMatched &&
+              fileName.isNotEmpty &&
+              (f.name == fileName || f.name.contains(fileName))) {
+            best = (file: f, etag: e.etag, s3keyFlag: e.s3keyFlag);
+            bestMatched = true;
+          } else if (f.isVideo &&
+              !bestMatched &&
+              (best == null || f.size > best.file.size)) {
             best = (file: f, etag: e.etag, s3keyFlag: e.s3keyFlag);
           }
         }
@@ -2489,15 +2513,15 @@ class Mobile139Driver extends CloudDriver {
   /// Authorization header form that last worked, cached in extra
   /// (OpenList sends base64(pc:...); the web cookie carries plain
   /// pc:... — try the cached form first, then the other).
-  List<Pan139AuthorizationForm> get _forms {
-    final cached = account.extra['authForm'];
-    final all = [
-      Pan139AuthorizationForm.openListBase64,
-      Pan139AuthorizationForm.plainPc,
-    ];
-    if (cached == 'plainPc') return all.reversed.toList();
-    return all;
-  }
+  // v0.28.36 single-form: only the OpenList base64(pc:...)
+  // Authorization form is sent. The dual-form trial doubled
+  // every rejected call (personal + share), and a plain-pc
+  // attempt against an endpoint that half-accepts it could
+  // poison the cached-form choice for the next call. Guest
+  // listing remains as the share fallback.
+  List<Pan139AuthorizationForm> get _forms => const [
+    Pan139AuthorizationForm.openListBase64,
+  ];
 
   void _cacheForm(Pan139AuthorizationForm form) {
     if (account.extra['authForm'] != form.name) {
@@ -2514,9 +2538,16 @@ class Mobile139Driver extends CloudDriver {
   Future<void> _maybeRefresh() async {
     final auth = pan139ParseAuthorization(_token);
     if (auth == null) return;
-    if (pan139RefreshDecision(auth) != Pan139RefreshDecision.refresh) {
-      return;
+    final decision = pan139RefreshDecision(auth);
+    // Expired gate (v0.28.36): a token past its embedded expiry
+    // cannot be refreshed (OpenList falls back to password
+    // login); fail fast with re-login guidance instead of
+    // burning the whole personal+legacy / share chain on
+    // deterministic auth rejections.
+    if (decision == Pan139RefreshDecision.expired) {
+      throw Exception('移动云盘登录已过期（authorization 过期），请到网盘页重新登录移动云盘');
     }
+    if (decision != Pan139RefreshDecision.refresh) return;
     try {
       final r = await req(
         'POST',
@@ -2890,7 +2921,8 @@ class Mobile139Driver extends CloudDriver {
     var v = raw.trim();
     if (v.isEmpty) return '';
     // Glued id|code / id#code: keep the id half.
-    final glued = RegExp(r'^([A-Za-z0-9][A-Za-z0-9_-]{3,79})[|#]').firstMatch(v);
+    final glued = RegExp(r'^([A-Za-z0-9][A-Za-z0-9_-]{3,79})[|#]')
+        .firstMatch(v);
     if (glued != null && !v.contains('://')) return glued.group(1)!;
     if (v.contains('139.com') || v.contains('://') || v.contains('#/')) {
       final uri = Uri.tryParse(v.contains('://') ? v : 'https://$v');
@@ -2928,18 +2960,18 @@ class Mobile139Driver extends CloudDriver {
     Map<String, Object?> bodyMap, {
     required String what,
     bool guestOk = false,
+    bool guestOnly = false,
   }) async {
     final errors = <String>[];
-    // Cached/working form first, then the other; guest last
-    // for listing (share list is guest-readable, and a form
-    // the share host rejects must not mask a readable share).
+    // Single base64 form (v0.28.36); guest last for listing
+    // (share list is guest-readable, and an auth rejection must
+    // not mask a readable share). guestOnly (no login / expired
+    // token) skips the authed attempt entirely.
     final attempts = <(String, Map<String, String>)>[
-      for (final form in _forms)
-        (
-          form.name,
-          pan139ShareHeaders(credential: _token, form: form),
-        ),
-      if (guestOk) ('guest', pan139ShareHeaders()),
+      if (!guestOnly)
+        for (final form in _forms)
+          (form.name, pan139ShareHeaders(credential: _token, form: form)),
+      if (guestOk || guestOnly) ('guest', pan139ShareHeaders()),
     ];
     for (final (formName, headers) in attempts) {
       try {
@@ -2974,7 +3006,8 @@ class Mobile139Driver extends CloudDriver {
         // A business rejection under one form may succeed
         // under the other; only return early on success or
         // when this is the last attempt.
-        final success = j['success'] == true ||
+        final success =
+            j['success'] == true ||
             (j['code']?.toString() ?? '') == '0' ||
             (j['code']?.toString() ?? '').isEmpty;
         if (success || formName == attempts.last.$1) {
@@ -2987,9 +3020,7 @@ class Mobile139Driver extends CloudDriver {
           }
           return j;
         }
-        errors.add(
-          '$formName: code=${j['code']} ${j['message'] ?? ''}'.trim(),
-        );
+        errors.add('$formName: code=${j['code']} ${j['message'] ?? ''}'.trim());
       } catch (e) {
         errors.add('$formName: $e');
       }
@@ -3009,10 +3040,19 @@ class Mobile139Driver extends CloudDriver {
     String fileName = '',
   }) async {
     final account139 = mobile139AccountOf(account.credential);
-    if (_token.isEmpty || account139.isEmpty) {
-      throw Exception('移动云盘未登录或 authorization 已失效，请到网盘页重新登录移动云盘');
+    // Guest chain (v0.28.36): no login or an expired token no
+    // longer dead-ends the share — listing + contentInfo are
+    // guest-readable and presentURL plays without an account.
+    // Only the original-quality dlFromOutLinkV3 needs auth.
+    var guestOnly = _token.isEmpty || account139.isEmpty;
+    if (!guestOnly) {
+      try {
+        await _maybeRefresh();
+      } catch (e) {
+        if (!e.toString().contains('已过期')) rethrow;
+        guestOnly = true;
+      }
     }
-    await _maybeRefresh();
     final linkId = normalizeShareId(shareId);
     if (linkId.isEmpty) {
       throw Exception(
@@ -3044,6 +3084,7 @@ class Mobile139Driver extends CloudDriver {
         ),
         what: '分享列目录',
         guestOk: true,
+        guestOnly: guestOnly,
       );
       final list = pan139ParseShareList(j);
       entryCount += list.entries.length;
@@ -3100,31 +3141,14 @@ class Mobile139Driver extends CloudDriver {
     if (chosen.downloadUrl.isNotEmpty) {
       return CloudStream(chosen.downloadUrl, streamHeaders);
     }
-    // Both link interfaces attempted; neither may skip the
-    // other by throwing (v0.28.35).
+    // contentInfo first (v0.28.36): it is guest-readable and
+    // its cdnDownloadUrl is a full direct link; dlFromOutLinkV3
+    // (auth-only, stricter) is the second attempt, and the
+    // preview presentURL only the last resort. Every interface
+    // code/message is collected into the final error （全回码）.
     final errors = <String>[];
-    try {
-      final dj = await _shareCall(
-        pan139ShareDownloadPath,
-        pan139ShareDownloadBody(
-          account: account139,
-          linkId: linkId,
-          passwd: code,
-          coIds: [chosen.id],
-        ),
-        what: '分享取直链',
-      );
-      final download = pan139ParseShareDownload(dj);
-      if (download.bestUrl.isNotEmpty) {
-        return CloudStream(download.bestUrl, streamHeaders);
-      }
-      errors.add(_shareErr('dlFromOutLinkV3', download.code, download.message));
-    } catch (e) {
-      errors.add('dlFromOutLinkV3 $e');
-    }
-    if (chosen.presentUrl.isNotEmpty) {
-      return CloudStream(chosen.presentUrl, streamHeaders);
-    }
+    if (guestOnly) errors.add('未登录/登录过期，仅游客链');
+    String? previewUrl = chosen.presentUrl.isEmpty ? null : chosen.presentUrl;
     try {
       final cj = await _shareCall(
         pan139ShareContentInfoPath,
@@ -3136,21 +3160,49 @@ class Mobile139Driver extends CloudDriver {
         ),
         what: '分享预览链',
         guestOk: true,
+        guestOnly: guestOnly,
       );
       final info = pan139ParseShareContentInfo(cj);
-      final url = info.cdnDownloadUrl.isNotEmpty
-          ? info.cdnDownloadUrl
-          : info.presentUrl;
-      if (url.isNotEmpty) return CloudStream(url, streamHeaders);
+      if (info.cdnDownloadUrl.isNotEmpty) {
+        return CloudStream(info.cdnDownloadUrl, streamHeaders);
+      }
+      if (info.presentUrl.isNotEmpty) previewUrl ??= info.presentUrl;
       errors.add(
         _shareErr('getContentInfoFromOutLink', info.code, info.message),
       );
     } catch (e) {
       errors.add('getContentInfoFromOutLink $e');
     }
+    if (!guestOnly) {
+      try {
+        final dj = await _shareCall(
+          pan139ShareDownloadPath,
+          pan139ShareDownloadBody(
+            account: account139,
+            linkId: linkId,
+            passwd: code,
+            coIds: [chosen.id],
+          ),
+          what: '分享取直链',
+        );
+        final download = pan139ParseShareDownload(dj);
+        if (download.bestUrl.isNotEmpty) {
+          return CloudStream(download.bestUrl, streamHeaders);
+        }
+        errors.add(
+          _shareErr('dlFromOutLinkV3', download.code, download.message),
+        );
+      } catch (e) {
+        errors.add('dlFromOutLinkV3 $e');
+      }
+    }
+    if (previewUrl != null && previewUrl.isNotEmpty) {
+      return CloudStream(previewUrl, streamHeaders);
+    }
     throw Exception(
       '移动云盘分享解析未返回直链（shareIdLen=${linkId.length}，'
-      'coIdLen=${chosen.id.length}）：${errors.join('；')}',
+      'coIdLen=${chosen.id.length}）：${errors.join('；')}'
+      '${guestOnly ? '。登录移动云盘后可取原画直链' : ''}',
     );
   }
 }
@@ -3955,12 +4007,18 @@ class XunleiDriver extends CloudDriver {
     String fileId = '',
     String fileName = '',
   }) async {
-    await _ensure();
+    // Guest chain (v0.28.36): listing is guest-readable and
+    // some shares carry a directUrl; only the transfer step
+    // needs an account. No usable credential = try guest
+    // instead of dead-ending on the login check.
+    final guestOnly = !_credential.canCallApi && !_credential.canRefresh;
+    if (!guestOnly) await _ensure();
     XlShareEntry? best;
+    var bestMatched = false;
     var passCodeToken = '';
     final queue = <(String, List<String>)>[('', const [])];
     var visited = 0;
-    while (queue.isNotEmpty && visited < 20) {
+    while (queue.isNotEmpty && visited < 20 && !bestMatched) {
       final (parentId, ancestors) = queue.removeAt(0);
       visited++;
       var pageToken = '';
@@ -4005,7 +4063,21 @@ class XunleiDriver extends CloudDriver {
               isDirectory: false,
               size: e.size,
             );
-            if (f.isVideo && (best == null || e.size > best.size)) {
+            // Episode matching (v0.28.36), same rule as 123:
+            // exact fileId > fileName > largest video.
+            if (fileId.isNotEmpty && e.id == fileId) {
+              best = e;
+              bestMatched = true;
+              _shareAncestors = ancestors;
+            } else if (!bestMatched &&
+                fileName.isNotEmpty &&
+                (e.name == fileName || e.name.contains(fileName))) {
+              best = e;
+              bestMatched = true;
+              _shareAncestors = ancestors;
+            } else if (f.isVideo &&
+                !bestMatched &&
+                (best == null || e.size > best.size)) {
               best = e;
               _shareAncestors = ancestors;
             }
@@ -4024,6 +4096,9 @@ class XunleiDriver extends CloudDriver {
         'User-Agent': _ua,
         'Referer': 'https://pan.xunlei.com/',
       });
+    }
+    if (guestOnly) {
+      throw Exception('迅雷分享需要登录后转存取直链，请到网盘页登录迅雷后重试');
     }
     // Transfer into own drive, then link + cleanup.
     final rj = await _callJson(

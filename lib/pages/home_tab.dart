@@ -42,6 +42,13 @@ class _HomeTabState extends State<HomeTab> {
   bool _memoHasUser = false;
   List<MediaEntry>? _memoOrdered;
 
+  // Site-home aggregation memo (v0.28.36): the where-filter +
+  // displayEntries identity scan ran on every build; keyed on
+  // the identical siteHomeItems list + hide flag instead.
+  List<MediaEntry>? _memoSiteHomeRaw;
+  bool _memoSiteHomeHide = false;
+  List<AggregatedEntry> _memoSiteItems = const [];
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
@@ -61,11 +68,17 @@ class _HomeTabState extends State<HomeTab> {
     final hasUserContent = _memoHasUser;
     // v0.18 display logic: hide no-poster/dead + optional
     // aggregate-by-title for site-home and VOD grids.
-    final siteItems = state.displayEntries(
-      state.siteHomeItems
-          .where((e) => !state.isHiddenNoPosterOrDead(e))
-          .toList(),
-    );
+    if (!identical(state.siteHomeItems, _memoSiteHomeRaw) ||
+        state.settings.hideNoPosterOrDead != _memoSiteHomeHide) {
+      _memoSiteHomeRaw = state.siteHomeItems;
+      _memoSiteHomeHide = state.settings.hideNoPosterOrDead;
+      _memoSiteItems = state.displayEntries(
+        state.siteHomeItems
+            .where((e) => !state.isHiddenNoPosterOrDead(e))
+            .toList(),
+      );
+    }
+    final siteItems = _memoSiteItems;
     final vodCards = state.displayEntries(vod);
     if (state.currentSite != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {

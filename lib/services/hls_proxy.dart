@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'perf_profile.dart';
@@ -279,7 +280,20 @@ class HlsProxy {
 
   HttpServer? _server;
   HttpClient? _client;
-  int _nextSession = 1;
+
+  /// Random session ids (v0.28.36): the proxy listens on
+  /// 127.0.0.1, reachable by any app on the device; sequential
+  /// ids (`/s/1/…`) let another app guess the playing session
+  /// and pull the stream (with its anti-hotlink headers applied
+  /// upstream). 128-bit random ids make sessions unguessable.
+  static String newSessionId([Random? random]) {
+    final rng = random ?? Random.secure();
+    return List.generate(
+      16,
+      (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
   final Map<String, _Session> _sessions = {};
 
   /// Sessions keyed by origin URL + header fingerprint, so prewarm()
@@ -304,6 +318,20 @@ class HlsProxy {
   bool get playbackDemandActive =>
       _lastDemandAt != null &&
       DateTime.now().difference(_lastDemandAt!) < const Duration(seconds: 25);
+
+  /// True when a session other than [self] served mpv demand
+  /// recently (v0.28.36 prewarm yield).
+  bool _otherSessionDemandActive(_Session self) {
+    final now = DateTime.now();
+    for (final s in _sessions.values) {
+      if (identical(s, self) || s.closed) continue;
+      final at = s.lastDemandAt;
+      if (at != null && now.difference(at) < const Duration(seconds: 25)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   HttpClient get _http {
     return _client ??= HttpClient()
@@ -459,7 +487,7 @@ class HlsProxy {
       if (session == null || session.closed || session.isFile != file) {
         if (session != null && !session.closed) _dropSession(session);
         session = _Session(
-          id: '${_nextSession++}',
+          id: newSessionId(),
           origin: uri,
           headers: headers,
           isLive: isLive,
@@ -2318,6 +2346,12 @@ class _Session {
   }
 
   void _pumpPrefetch() {
+    // Playback-active yield (v0.28.36): a warmed-only session
+    // (next-episode prewarm) must not prefetch while another
+    // session is serving mpv demand — the playing episode owns
+    // the pipe. The pump re-runs on serve/completion and on
+    // promotion (warmedOnly=false), so this only defers.
+    if (warmedOnly && proxy._otherSessionDemandActive(this)) return;
     // While mpv is blocked on a demand miss, start at most 2 new
     // prefetches: the waited-on segment gets the pipe first.
     // Live is exempt (see prefetchStartLimit).
@@ -2334,7 +2368,13 @@ class _Session {
       // serve/completion; opens as the playhead advances.
       if (!prefetchByteBudgetAllows(
         aheadBytes: _aheadCachedBytes(),
-        prefetchInFlight: _prefetchRunning,
+        // In-flight accounting (v0.28.36): demand downloads that
+        // are not prefetch-started also land in the cache; not
+        // counting them let the window overshoot the cap and
+        // LRU-evict the next needed segment.
+        prefetchInFlight: _inflight.length > _prefetchRunning
+            ? _inflight.length
+            : _prefetchRunning,
         estSegmentBytes: _estSegmentBytes,
         cacheCapBytes: cache.capBytes,
       )) {

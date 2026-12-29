@@ -4,7 +4,10 @@
 /// - paths: `//tag`, `/tag`, relative `tag`, `.`, `..`, `*`
 /// - axes: `following-sibling::`, `preceding-sibling::`, `parent::`,
 ///   `child::`, `descendant::`, `descendant-or-self::`, `self::`,
-///   `ancestor::`
+///   `ancestor::`, `ancestor-or-self::`, `following::`, `preceding::`
+/// - parenthesised primaries: `(//a)[1]`, `(//a)[last()]`,
+///   `(//div)[2]/span` — predicates apply to the whole node-set,
+///   unlike `//a[1]` which is per-parent
 /// - predicates: `[@a='v']`, `[@a]`, `[contains(@a,'v')]`,
 ///   `[contains(text(),'v')]`, `[starts-with(@a,'v')]`, `[text()='v']`,
 ///   `[normalize-space()='v']`, `[n]`, `[last()]`, `[position()=n]`,
@@ -95,6 +98,43 @@ class XPath {
     required bool scoped,
   }) {
     if (expr.isEmpty) return const [];
+    // Parenthesised primary (v0.28.36): `(expr)[pred]/step…`.
+    // The inner node-set is evaluated whole, predicates filter
+    // it as one list (positional = global position), then any
+    // trailing steps continue from the survivors.
+    if (expr.startsWith('(')) {
+      final close = _matchingParen(expr, 0);
+      if (close > 0) {
+        final inner = expr.substring(1, close).trim();
+        var values = evaluate(inner, context, scoped: scoped);
+        var tail = expr.substring(close + 1).trim();
+        while (tail.startsWith('[')) {
+          final end = _matchingBracket(tail, 0);
+          if (end < 0) break;
+          final pred = tail.substring(1, end).trim();
+          values = _applyPredicate(pred, values);
+          tail = tail.substring(end + 1).trim();
+        }
+        if (tail.isEmpty) return values;
+        if (tail.startsWith('/')) {
+          final descendant = tail.startsWith('//');
+          final steps = _splitSteps(tail.substring(descendant ? 2 : 1));
+          for (var i = 0; i < steps.length; i++) {
+            final (step, stepDescendant) = steps[i];
+            values = _evalStep(
+              step,
+              values,
+              descendant: i == 0
+                  ? descendant || stepDescendant
+                  : stepDescendant,
+            );
+            if (values.isEmpty) break;
+          }
+          return values;
+        }
+        return values;
+      }
+    }
     var rest = expr;
     List<HtmlNode> current;
     var descendantNext = false;
@@ -127,6 +167,32 @@ class XPath {
       if (values.isEmpty) break;
     }
     return values;
+  }
+
+  static int _matchingParen(String s, int start) =>
+      _matching(s, start, '(', ')');
+  static int _matchingBracket(String s, int start) =>
+      _matching(s, start, '[', ']');
+
+  static int _matching(String s, int start, String open, String close) {
+    var depth = 0;
+    String? quote;
+    for (var i = start; i < s.length; i++) {
+      final ch = s[i];
+      if (quote != null) {
+        if (ch == quote) quote = null;
+        continue;
+      }
+      if (ch == "'" || ch == '"') {
+        quote = ch;
+      } else if (ch == open) {
+        depth++;
+      } else if (ch == close) {
+        depth--;
+        if (depth == 0) return i;
+      }
+    }
+    return -1;
   }
 
   /// Split a path into (step, precededByDoubleSlash) pairs.
@@ -263,6 +329,12 @@ class XPath {
         pool = _siblings(node, after: false);
       case 'ancestor':
         pool = _ancestors(node);
+      case 'ancestor-or-self':
+        pool = [node, ..._ancestors(node)];
+      case 'following':
+        pool = _following(node);
+      case 'preceding':
+        pool = _preceding(node);
       case 'attribute':
         if (node is HtmlElement) {
           final value = node.attr(test);
@@ -292,6 +364,40 @@ class XPath {
     return after
         ? parent.children.sublist(index + 1)
         : parent.children.sublist(0, index).reversed.toList();
+  }
+
+  /// Document-order elements after [node]'s subtree (following::).
+  static List<HtmlNode> _following(HtmlNode node) {
+    final root = node.root;
+    final all = [root, ...root.descendants];
+    final subtree = <HtmlNode>{
+      node,
+      if (node is HtmlElement) ...node.descendants,
+    };
+    var past = false;
+    final out = <HtmlNode>[];
+    for (final e in all) {
+      if (identical(e, node)) {
+        past = true;
+        continue;
+      }
+      if (past && !subtree.contains(e)) out.add(e);
+    }
+    return out;
+  }
+
+  /// Document-order elements before [node], nearest first
+  /// (preceding:: is a reverse axis), ancestors excluded.
+  static List<HtmlNode> _preceding(HtmlNode node) {
+    final root = node.root;
+    final all = [root, ...root.descendants];
+    final ancestors = _ancestors(node).toSet();
+    final out = <HtmlNode>[];
+    for (final e in all) {
+      if (identical(e, node)) break;
+      if (!ancestors.contains(e)) out.add(e);
+    }
+    return out.reversed.toList();
   }
 
   static List<HtmlNode> _ancestors(HtmlNode node) {

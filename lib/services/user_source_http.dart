@@ -167,3 +167,67 @@ String humanizeNetworkError(Object error) {
   if (msg.isEmpty) return '未知错误';
   return msg.length > 80 ? '${msg.substring(0, 80)}…' : msg;
 }
+
+/// Per-host circuit breaker with TTL (v0.28.36).
+///
+/// Screening / aggregate search can fire dozens of requests at
+/// a dead host, each paying the full connect timeout. After
+/// [failureThreshold] consecutive network/5xx failures the host
+/// opens for [openTtl]: calls fail fast with a readable reason.
+/// After the TTL one half-open probe is allowed; success closes
+/// the circuit, failure re-opens it. 4xx answers prove the host
+/// is alive and never count as failures.
+class HostCircuitBreaker {
+  HostCircuitBreaker({
+    this.failureThreshold = 5,
+    this.openTtl = const Duration(seconds: 60),
+  });
+
+  final int failureThreshold;
+  final Duration openTtl;
+  final Map<String, ({int failures, DateTime? openedAt})> _hosts = {};
+
+  /// Remaining open time for [host], or null when calls may pass.
+  Duration? openRemaining(String host, {DateTime? now}) {
+    final state = _hosts[host.toLowerCase()];
+    final openedAt = state?.openedAt;
+    if (openedAt == null) return null;
+    final elapsed = (now ?? DateTime.now()).difference(openedAt);
+    if (elapsed >= openTtl) return null; // half-open probe allowed
+    return openTtl - elapsed;
+  }
+
+  bool isOpen(String host, {DateTime? now}) =>
+      openRemaining(host, now: now) != null;
+
+  void recordSuccess(String host) => _hosts.remove(host.toLowerCase());
+
+  void recordFailure(String host, {DateTime? now}) {
+    final key = host.toLowerCase();
+    final at = now ?? DateTime.now();
+    final prev = _hosts[key];
+    // A failure after the TTL was the half-open probe: re-open.
+    if (prev?.openedAt != null && at.difference(prev!.openedAt!) >= openTtl) {
+      _hosts[key] = (failures: failureThreshold, openedAt: at);
+      return;
+    }
+    final failures = (prev?.failures ?? 0) + 1;
+    _hosts[key] = (
+      failures: failures,
+      openedAt: failures >= failureThreshold ? at : prev?.openedAt,
+    );
+    if (_hosts.length > 512) {
+      _hosts.removeWhere((_, v) => v.openedAt == null && v.failures < 2);
+    }
+  }
+
+  void clear() => _hosts.clear();
+}
+
+/// Shared breaker for browsing/screening fetches.
+final HostCircuitBreaker sharedHostCircuitBreaker = HostCircuitBreaker();
+
+/// Whether an HTTP status counts toward the circuit: 5xx and
+/// 429 are host distress; other 4xx prove the host answers.
+bool hostFailureStatus(int statusCode) =>
+    statusCode >= 500 || statusCode == 429;

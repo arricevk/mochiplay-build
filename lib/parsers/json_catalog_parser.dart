@@ -85,6 +85,43 @@ class TvBoxConfigExtras {
     );
   }
 
+  /// Headers declared for [host] by the top-level TVBox
+  /// `headers` extras (v0.28.36: parsed since v0.28.13 but
+  /// never applied). Entry shape: `{host, header:{...}}`;
+  /// host may be a bare domain, a URL, or a `*.domain`
+  /// wildcard. Later entries win per header name.
+  Map<String, String> headersForHost(String host) {
+    final h = host.trim().toLowerCase();
+    if (h.isEmpty || headers.isEmpty) return const {};
+    final out = <String, String>{};
+    for (final entry in headers) {
+      var declared = (entry['host'] ?? entry['domain'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
+      if (declared.isEmpty) continue;
+      final uri = Uri.tryParse(
+        declared.contains('://') ? declared : 'https://$declared',
+      );
+      if (uri != null && uri.host.isNotEmpty) declared = uri.host;
+      final wildcard = declared.startsWith('*.');
+      final domain = wildcard ? declared.substring(2) : declared;
+      final matches = wildcard
+          ? h == domain || h.endsWith('.$domain')
+          : h == domain;
+      if (!matches) continue;
+      final header = entry['header'] ?? entry['headers'];
+      if (header is Map) {
+        header.forEach((k, v) {
+          final name = k.toString().trim();
+          final value = v.toString().trim();
+          if (name.isNotEmpty && value.isNotEmpty) out[name] = value;
+        });
+      }
+    }
+    return out;
+  }
+
   /// Fetch every pending external ref (bounded, concurrent)
   /// and merge the returned JSON arrays into their fields.
   /// A fetched payload may itself contain string-URL elements
@@ -2107,17 +2144,11 @@ class JsonCatalogParser {
           // inheriting the global md5 for a site-level jar URL made
           // ensureJar reject the download on md5 mismatch.
           jarUrl: () {
-            final (u, _) = parseSpiderField(
-              _str(m, ['jar']),
-              baseUrl: baseUrl,
-            );
+            final (u, _) = parseSpiderField(_str(m, ['jar']), baseUrl: baseUrl);
             return u.isNotEmpty ? u : spiderJarUrl;
           }(),
           jarMd5: () {
-            final (u, d) = parseSpiderField(
-              _str(m, ['jar']),
-              baseUrl: baseUrl,
-            );
+            final (u, d) = parseSpiderField(_str(m, ['jar']), baseUrl: baseUrl);
             return u.isNotEmpty ? d : spiderJarMd5;
           }(),
           vipFlags: {
@@ -2219,10 +2250,7 @@ class JsonCatalogParser {
   /// `url;md5;xxxx`, `url;xxxx` or a bare URL. Relative jar paths
   /// (`./jar/fty.jar`, common in FongMi configs) resolve against
   /// [baseUrl] (v0.28.1). Returns (url, md5-lowercase).
-  static (String, String) parseSpiderField(
-    String raw, {
-    String baseUrl = '',
-  }) {
+  static (String, String) parseSpiderField(String raw, {String baseUrl = ''}) {
     final text = raw.trim();
     if (text.isEmpty) return ('', '');
     final parts = text.split(';').map((e) => e.trim()).toList();
@@ -2464,7 +2492,10 @@ class JsonCatalogParser {
 
   static List<WarehouseRef> _dedupeWarehouses(List<WarehouseRef> all) {
     final seen = <String>{};
-    return [for (final w in all) if (seen.add(w.url)) w];
+    return [
+      for (final w in all)
+        if (seen.add(w.url)) w,
+    ];
   }
 
   /// A bare top-level list is a warehouse index when every element is
@@ -2495,9 +2526,7 @@ class JsonCatalogParser {
       if (!refs.any((w) => w.url == url)) {
         refs.add(
           WarehouseRef(
-            name: name.isNotEmpty
-                ? name
-                : (Uri.tryParse(url)?.host ?? url),
+            name: name.isNotEmpty ? name : (Uri.tryParse(url)?.host ?? url),
             url: url,
           ),
         );

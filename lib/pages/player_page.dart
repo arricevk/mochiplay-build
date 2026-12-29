@@ -2339,7 +2339,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   bool _disposed = false;
   bool _playerDisposed = false;
   bool _pipActive = false;
+  DateTime? _pipEnteredAt;
   bool _pausedByLifecycle = false;
+
+  /// Serial mpv op queue (v0.28.36): seeks coalesce, play/pause
+  /// keep order against seeks instead of racing the demuxer.
+  final MpvOpQueue _mpvOps = MpvOpQueue();
+  Timer? _prewarmNextTimer;
+  DateTime? _lastHistorySaveAt;
+  int _lastHistorySaveMs = -1;
   int _openSeq = 0;
   Duration? _dragTarget;
   final List<StreamSubscription<dynamic>> _subs = [];
@@ -2514,6 +2522,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           _enforcePendingStartAt(v);
           _maybeEarnRecoveryReset(v);
           _maybeSkipOutro(v);
+          _maybeSaveHistoryThrottled(v);
         });
       }),
       _player.stream.duration.listen((v) {
@@ -2668,7 +2677,25 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_disposed || _pipActive) return;
+    if (_disposed) return;
+    // PiP flag (v0.28.36): only the paused/inactive that the
+    // PiP *entry transition itself* fires (within seconds of
+    // entering) is ignored. The old sticky flag swallowed every
+    // later lifecycle event, so dismissing the PiP window left
+    // audio playing in background with no way to pause it.
+    if (_pipActive &&
+        (state == AppLifecycleState.paused ||
+            state == AppLifecycleState.inactive) &&
+        _pipEnteredAt != null &&
+        DateTime.now().difference(_pipEnteredAt!) <
+            const Duration(seconds: 3)) {
+      return;
+    }
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _pipActive = false;
+      _pipEnteredAt = null;
+    }
     switch (state) {
       case AppLifecycleState.paused:
       case AppLifecycleState.inactive:
@@ -2680,6 +2707,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         }
       case AppLifecycleState.resumed:
         _pipActive = false;
+        _pipEnteredAt = null;
         if (_pausedByLifecycle && _isActivePlayer) {
           _pausedByLifecycle = false;
           // ignore: unawaited_futures
@@ -2795,6 +2823,28 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _handlePlaybackError(e);
   }
 
+  /// Periodic resume-position save, throttled (v0.28.36):
+  /// history used to persist only on open/dispose, so a crash
+  /// or kill lost the whole session's progress. At most one
+  /// save per 15s and only after >=10s of movement; AppState
+  /// additionally coalesces the notify/persist.
+  void _maybeSaveHistoryThrottled(Duration v) {
+    if (_disposed || entry.isLive || !_startedPlaying || _opening) return;
+    final now = DateTime.now();
+    final ms = v.inMilliseconds;
+    if (ms < 5000) return;
+    if (_lastHistorySaveAt != null &&
+        now.difference(_lastHistorySaveAt!) < const Duration(seconds: 15)) {
+      return;
+    }
+    if ((ms - _lastHistorySaveMs).abs() < 10000) return;
+    _lastHistorySaveAt = now;
+    _lastHistorySaveMs = ms;
+    unawaited(
+      _appState.recordHistory(entry, episode.name, ms).catchError((_) {}),
+    );
+  }
+
   /// Single seek path: update UI instantly, tell the proxy to
   /// rebuild its prefetch window at the target, then seek mpv.
   /// A manual seek is user intent: it cancels any pending
@@ -2819,10 +2869,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // Proxy window rebuild is best-effort; the mpv seek below
       // is the user-visible action and must still happen.
     }
-    // ignore: unawaited_futures
-    _player.seek(t).catchError((Object e, StackTrace st) {
-      unawaited(ErrorLog.record('seek', e, st));
-    });
+    _mpvOps.enqueue(
+      () => _player.seek(t).catchError((Object e, StackTrace st) {
+        unawaited(ErrorLog.record('seek', e, st));
+      }),
+      coalesceKey: 'seek',
+    );
   }
 
   /// Verify the open's start position actually landed
@@ -2892,10 +2944,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // Best-effort, as in _seekTo.
     }
     if (_playerDisposed) return;
-    // ignore: unawaited_futures
-    _player.seek(t).catchError((Object e, StackTrace st) {
-      unawaited(ErrorLog.record('seek', e, st));
-    });
+    _mpvOps.enqueue(
+      () => _player.seek(t).catchError((Object e, StackTrace st) {
+        unawaited(ErrorLog.record('seek', e, st));
+      }),
+      coalesceKey: 'seek',
+    );
   }
 
   /// Shared auto-advance for 片尾 skip and natural EOF:
@@ -2947,6 +3001,19 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// Warm the next episode's playlist + first segments in the local
   /// proxy so switching episodes starts without network wait.
   void _prewarmNextEpisode() {
+    // Deferred (v0.28.36): first frame is exactly when the
+    // current episode needs the whole pipe to build its buffer;
+    // warming the next episode then competed with it. Wait
+    // until playback is established (or the user switches —
+    // the timer is cancelled on open/dispose).
+    _prewarmNextTimer?.cancel();
+    _prewarmNextTimer = Timer(const Duration(seconds: 25), () {
+      if (_disposed || !_startedPlaying) return;
+      _prewarmNextEpisodeNow();
+    });
+  }
+
+  void _prewarmNextEpisodeNow() {
     if (entry.isLive) return;
     final settings = _appState.settings;
     if (!settings.localProxy) return;
@@ -3805,6 +3872,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     bool forceProxyRefresh = false,
   }) async {
     final seq = ++_openSeq;
+    _prewarmNextTimer?.cancel();
+    _mpvOps.clear();
     _loadCancelled = false;
     _disarmStallTimer();
     _awaitingFirstFrame = false;
@@ -4197,19 +4266,33 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         )
         .map((h) => h.positionMs)
         .firstOrNull;
+    // Recompute at open time (v0.28.36): positionBeforeOpen was
+    // captured before the resolve chain ran; on a manual line
+    // switch the old stream kept playing during those seconds,
+    // so resuming from the stale capture rewound playback.
+    final livePosition = resume && !newEpisode ? _position : positionBeforeOpen;
     final decision = resolveStartAt(
       isLive: entry.isLive,
       fromStart: fromStart,
       resume: resume,
       historyResumeMs: historyMs,
-      currentPositionMs: positionBeforeOpen.inMilliseconds,
+      currentPositionMs: livePosition.inMilliseconds,
       introSeconds: _skipMark.introSeconds,
       preservedStartMs: resume ? _pendingStartAt?.inMilliseconds : null,
     );
     // Belt and braces (v0.25): [resolveStartAt] already returns
     // null for live, but Media.start is a seek — never let any
     // future decision path hand a start target to a live open.
-    final startAt = entry.isLive ? null : decision.startAt;
+    // Clamp into the known duration (same-episode reopen): a
+    // history/preserved target past the end (shorter cut on the
+    // new line) must not start at/past EOF.
+    final rawStartAt = entry.isLive ? null : decision.startAt;
+    final startAt = rawStartAt == null
+        ? null
+        : clampSeekTarget(
+            rawStartAt,
+            resume && !newEpisode ? _duration : Duration.zero,
+          );
     if (startAt != null) _proxyPlayback?.onSeek(startAt, null);
     // First-frame baseline (v0.24): position must advance past
     // where this open starts, not just be non-zero.
@@ -4664,15 +4747,20 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // PiP puts the activity in paused state; lifecycle handler must
     // not pause playback for it.
     _pipActive = true;
+    _pipEnteredAt = DateTime.now();
     try {
       final ok = await _pipChannel.invokeMethod<bool>('enterPip');
-      if (ok != true) _pipActive = false;
+      if (ok != true) {
+        _pipActive = false;
+        _pipEnteredAt = null;
+      }
       if (ok != true && mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('当前设备不支持画中画')));
       }
     } catch (_) {
       _pipActive = false;
+      _pipEnteredAt = null;
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(const SnackBar(content: Text('画中画不可用')));
@@ -5481,6 +5569,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // ignore: unawaited_futures
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
+    _prewarmNextTimer?.cancel();
+    _mpvOps.clear();
     _hideTimer?.cancel();
     _hintTimer?.cancel();
     _watchdog?.cancel();

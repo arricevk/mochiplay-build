@@ -109,7 +109,7 @@ void main() {
             maxDeep: PerfProfile.standard.screeningDeepConcurrencyCap,
           );
       expect(plan.quickConcurrency, 12); // v0.27 peak trim
-      expect(plan.deepConcurrency, 4);
+      expect(plan.deepConcurrency, 2); // cap trimmed after v0.25
     });
 
     test('screening downgrade halves then restores image caps', () {

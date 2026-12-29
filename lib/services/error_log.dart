@@ -16,6 +16,42 @@ import 'package:flutter/services.dart';
 /// The same channel backs config JSON file export/import in
 /// settings, so large payloads never ride the clipboard.
 class ErrorLog {
+  /// Secret redaction (v0.28.36): exception strings routinely
+  /// embed request headers / signed URLs / pan tokens, and the
+  /// log is exportable/shareable from settings. Applied to
+  /// every record + breadcrumb before it touches disk.
+  static String redactSecrets(String text) {
+    var out = text;
+    // Bearer / Basic first: `Authorization=Bearer <token>` would
+    // otherwise redact only the word Bearer and leave the token.
+    out = out.replaceAllMapped(
+      RegExp(r'\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}'),
+      (m) => '${m.group(1)} <redacted>',
+    );
+    // key=value / key: value credential pairs.
+    out = out.replaceAllMapped(
+      RegExp(
+        r'\b(cookie|authorization|token|access_token|refresh_token|password|passwd|secret|api[_-]?key|sessionid|__puus|__pus)\b(\s*[:=]\s*)([^\s;,&\]]+)',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}${m.group(2)}<redacted:${m.group(3)!.length}>',
+    );
+    // 139 pc:account:token shape.
+    out = out.replaceAllMapped(
+      RegExp(r'\b(pc|mobile):(\d{5,}):([^\s;,&\]]+)'),
+      (m) => '${m.group(1)}:${m.group(2)}:<redacted>',
+    );
+    // Signed URL query values.
+    out = out.replaceAllMapped(
+      RegExp(
+        r'([?&](?:token|sign|signature|auth|key|pwd|password|access_token)=)([^&\s]+)',
+        caseSensitive: false,
+      ),
+      (m) => '${m.group(1)}<redacted>',
+    );
+    return out;
+  }
+
   static const _safChannel = MethodChannel('mochiplay/saf_file');
   static const _appInfoChannel = MethodChannel('mochiplay/app_info');
 
@@ -155,10 +191,10 @@ class ErrorLog {
           : '';
       final ctx = [
         if (currentRoute.isNotEmpty) 'route=$currentRoute',
-        if (context != null && context.isNotEmpty) context,
+        if (context != null && context.isNotEmpty) redactSecrets(context),
       ].join(' ');
       var line =
-          '[${at.toIso8601String()}] $kind: $e$note'
+          '[${at.toIso8601String()}] $kind: ${redactSecrets('$e')}$note'
           '${ctx.isEmpty ? '' : '\n上下文: $ctx'}\n${st ?? ''}\n---\n';
       if (line.length > maxEntryChars) {
         line = '${line.substring(0, maxEntryChars)}\n…（已截断）\n---\n';
@@ -203,7 +239,7 @@ class ErrorLog {
       }
       final line =
           '[${DateTime.now().toIso8601String()}] breadcrumb: $stage'
-          '${detail.isEmpty ? '' : ' $detail'}\n---\n';
+          '${detail.isEmpty ? '' : ' ${redactSecrets(detail)}'}\n---\n';
       // No fsync (v0.28.23): the append lands in the OS page
       // cache synchronously, which survives a process crash
       // (SIGSEGV) — only power loss could drop it. flush:true
@@ -258,7 +294,7 @@ class ErrorLog {
         'App 版本：${(version == null || version.isEmpty) ? '未知' : version}\n'
         '机型：${(device == null || device.isEmpty) ? '未知' : device}\n'
         '日志文件：$filePath\n'
-        '----\n$log\n';
+        '----\n${redactSecrets(log)}\n';
   }
 
   /// Export payload: header + full log, so a shared file is

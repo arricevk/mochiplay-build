@@ -188,6 +188,35 @@ class MochiButton extends StatelessWidget {
 
 /// Poster image with a soft gradient placeholder fallback.
 /// 流畅模式: flat placeholder colour, no gradient.
+/// Negative image cache (v0.28.36): a dead poster URL used to
+/// re-request on every scroll pass / rebuild (Image.network
+/// retries per mount), hammering dead hosts and flickering.
+/// Failures are remembered for [posterNegativeTtl]; the
+/// placeholder shows immediately instead.
+const posterNegativeTtl = Duration(minutes: 10);
+final Map<String, DateTime> _posterFailures = {};
+
+bool posterRecentlyFailed(String url, {DateTime? now}) {
+  final at = _posterFailures[url];
+  if (at == null) return false;
+  if ((now ?? DateTime.now()).difference(at) >= posterNegativeTtl) {
+    _posterFailures.remove(url);
+    return false;
+  }
+  return true;
+}
+
+void notePosterFailure(String url, {DateTime? now}) {
+  _posterFailures[url] = now ?? DateTime.now();
+  if (_posterFailures.length > 512) {
+    final cutoff = (now ?? DateTime.now()).subtract(posterNegativeTtl);
+    _posterFailures.removeWhere((_, at) => at.isBefore(cutoff));
+    while (_posterFailures.length > 512) {
+      _posterFailures.remove(_posterFailures.keys.first);
+    }
+  }
+}
+
 class PosterImage extends StatelessWidget {
   const PosterImage({
     super.key,
@@ -231,6 +260,7 @@ class PosterImage extends StatelessWidget {
       ),
     );
     if (url == null || url!.isEmpty) return placeholder;
+    if (posterRecentlyFailed(url!)) return placeholder;
     return Image.network(
       url!,
       fit: BoxFit.cover,
@@ -242,7 +272,10 @@ class PosterImage extends StatelessWidget {
                 : PerfProfileService.instance.current.posterDecodeWidth),
       gaplessPlayback: true,
       filterQuality: FilterQuality.low,
-      errorBuilder: (_, _, _) => placeholder,
+      errorBuilder: (_, _, _) {
+        notePosterFailure(url!);
+        return placeholder;
+      },
       loadingBuilder: (context, child, progress) =>
           progress == null ? child : placeholder,
     );

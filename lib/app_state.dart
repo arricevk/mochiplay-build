@@ -1292,8 +1292,9 @@ class AppState extends ChangeNotifier {
     required String label,
     required Duration timeout,
     int errorBodyCapBytes = 64 * 1024,
+    http.Client? client,
   }) async {
-    final resp = await _client.send(request).timeout(timeout);
+    final resp = await (client ?? _client).send(request).timeout(timeout);
     final isError = resp.statusCode < 200 || resp.statusCode >= 300;
     final cap = isError && errorBodyCapBytes < maxBytes
         ? errorBodyCapBytes
@@ -1324,12 +1325,26 @@ class AppState extends ChangeNotifier {
     Map<String, String> headers = const {},
     String? body,
   }) async {
+    _throwIfHostCircuitOpen(uri);
     final request = http.Request(body == null ? 'GET' : 'POST', uri)
-      ..headers.addAll({..._fetchHeaders, ...headers});
+      ..headers.addAll({
+        ..._fetchHeaders,
+        ...allConfigExtras.headersForHost(uri.host),
+        ...headers,
+      });
     if (body != null) request.body = body;
-    final resp = await _client
-        .send(request)
-        .timeout(const Duration(seconds: 10));
+    final http.StreamedResponse resp;
+    try {
+      resp = await _client.send(request).timeout(const Duration(seconds: 10));
+    } catch (e) {
+      sharedHostCircuitBreaker.recordFailure(uri.host);
+      rethrow;
+    }
+    if (hostFailureStatus(resp.statusCode)) {
+      sharedHostCircuitBreaker.recordFailure(uri.host);
+    } else {
+      sharedHostCircuitBreaker.recordSuccess(uri.host);
+    }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       // Drain-cancel so the socket is released promptly.
       // ignore: unawaited_futures
@@ -1347,27 +1362,124 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  /// Browsing fetch, byte-capped (v0.28.22): [maxBytes] defaults
-  /// to the tier site cap; config-shaped callers （子仓配置/EPG)
-  /// pass the larger config cap + their own [label] so an
-  /// oversized abort reads correctly.
+  void _throwIfHostCircuitOpen(Uri uri) {
+    final remaining = sharedHostCircuitBreaker.openRemaining(uri.host);
+    if (remaining != null) {
+      throw Exception(
+        '站点主机 ${uri.host} 连续请求失败已暂时熔断，'
+        '${remaining.inSeconds + 1} 秒后自动重试，可换个站点',
+      );
+    }
+  }
+
+  /// In-flight + short-TTL GET coalescing (v0.28.36): home,
+  /// category and detail paths routinely request the same URL
+  /// within a second of each other (tab rebuild + prewarm +
+  /// tap); identical GETs share one request, and a success is
+  /// reused for [siteFetchTtl]. POSTs and screening fetches
+  /// (which measure the host) never coalesce.
+  static const siteFetchTtl = Duration(seconds: 3);
+  final Map<String, Future<String>> _siteFetchInFlight = {};
+  final Map<String, ({String text, DateTime at})> _siteFetchCache = {};
+
   Future<String> _siteFetch(
     Uri uri, {
     Map<String, String> headers = const {},
     String? body,
     int? maxBytes,
     String label = '站点返回',
-  }) async {
-    final request = http.Request(body == null ? 'GET' : 'POST', uri)
-      ..headers.addAll({..._fetchHeaders, ...headers});
-    if (body != null) request.body = body;
-    final resp = await _sendCapped(
-      request,
-      maxBytes:
-          maxBytes ?? PerfProfileService.instance.current.siteFetchMaxBytes,
+  }) {
+    if (body != null) {
+      return _siteFetchNow(
+        uri,
+        headers: headers,
+        body: body,
+        maxBytes: maxBytes,
+        label: label,
+      );
+    }
+    final key =
+        '$uri|${(headers.entries.toList()..sort((a, b) => a.key.compareTo(b.key))).map((e) => '${e.key}=${e.value}').join('&')}';
+    final cached = _siteFetchCache[key];
+    if (cached != null && DateTime.now().difference(cached.at) < siteFetchTtl) {
+      return Future.value(cached.text);
+    }
+    final inFlight = _siteFetchInFlight[key];
+    if (inFlight != null) return inFlight;
+    final future = _siteFetchNow(
+      uri,
+      headers: headers,
+      maxBytes: maxBytes,
       label: label,
-      timeout: const Duration(seconds: 10),
     );
+    _siteFetchInFlight[key] = future;
+    unawaited(
+      future
+          .then<void>((text) {
+            if (text.length < 2 * 1024 * 1024) {
+              _siteFetchCache[key] = (text: text, at: DateTime.now());
+              while (_siteFetchCache.length > 128) {
+                _siteFetchCache.remove(_siteFetchCache.keys.first);
+              }
+            }
+          }, onError: (_) {})
+          .whenComplete(() {
+            if (identical(_siteFetchInFlight[key], future)) {
+              _siteFetchInFlight.remove(key);
+            }
+          }),
+    );
+    return future;
+  }
+
+  Future<String> _siteFetchNow(
+    Uri uri, {
+    Map<String, String> headers = const {},
+    String? body,
+    int? maxBytes,
+    String label = '站点返回',
+    bool strict = false,
+  }) async {
+    if (!strict) _throwIfHostCircuitOpen(uri);
+    final request = http.Request(body == null ? 'GET' : 'POST', uri)
+      ..headers.addAll({
+        ..._fetchHeaders,
+        // TVBox top-level headers extras (v0.28.36): host-matched
+        // declared headers apply under explicit caller headers.
+        ...allConfigExtras.headersForHost(uri.host),
+        ...headers,
+      });
+    if (body != null) request.body = body;
+    final ({
+      int statusCode,
+      List<int> bodyBytes,
+      Map<String, String> headers,
+      Uri? finalUrl,
+    })
+    resp;
+    try {
+      resp = await _sendCapped(
+        request,
+        maxBytes:
+            maxBytes ?? PerfProfileService.instance.current.siteFetchMaxBytes,
+        label: label,
+        timeout: const Duration(seconds: 10),
+        // Code-bearing fetches (config / jar-adjacent rules) use
+        // strict TLS (v0.28.36); content fetches keep the
+        // user-source tolerance for broken-cert source servers.
+        client: strict ? sharedStrictClient : null,
+      );
+    } catch (e) {
+      if (!strict) sharedHostCircuitBreaker.recordFailure(uri.host);
+      rethrow;
+    }
+    if (!strict) {
+      if (hostFailureStatus(resp.statusCode)) {
+        sharedHostCircuitBreaker.recordFailure(uri.host);
+      } else {
+        sharedHostCircuitBreaker.recordSuccess(uri.host);
+      }
+    }
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw Exception('站点返回 HTTP ${resp.statusCode}，可换个站点试试');
     }
@@ -1376,6 +1488,17 @@ class AppState extends ChangeNotifier {
       contentType: resp.headers['content-type'],
     );
   }
+
+  /// Strict-TLS fetch for code-bearing payloads (v0.28.36):
+  /// drpy JS rules and XPath rule JSON. A MITM swapping a rule
+  /// gets code execution in the WebView engine, so these never
+  /// ride the trust-all user-source client. (Jar downloads are
+  /// native HttpURLConnection — already strict.)
+  Future<String> _strictSiteFetch(
+    Uri uri, {
+    Map<String, String> headers = const {},
+    String? body,
+  }) => _siteFetchNow(uri, headers: headers, body: body, strict: true);
 
   /// Browsing client for any site kind. [screening] routes its
   /// fetches through the byte-capped screening fetch (v0.25);
@@ -1425,6 +1548,7 @@ class AppState extends ChangeNotifier {
         : SiteEngine.clientFor(
             site,
             fetch: screening ? _screeningSiteFetch : _siteFetch,
+            strictFetch: _strictSiteFetch,
           );
     return _SlotProxyClient(site, wrap(inner));
   }
@@ -2222,6 +2346,7 @@ class AppState extends ChangeNotifier {
     Map<String, String>? headers,
     required int maxBytes,
     required String label,
+    bool strict = false,
   }) async {
     Object? lastError;
     for (var attempt = 0; attempt <= settings.retries; attempt++) {
@@ -2233,6 +2358,7 @@ class AppState extends ChangeNotifier {
           maxBytes: maxBytes,
           label: label,
           timeout: Duration(seconds: settings.timeoutSeconds),
+          client: strict ? sharedStrictClient : null,
         );
       } on OversizedBodyException {
         rethrow;
@@ -2264,10 +2390,13 @@ class AppState extends ChangeNotifier {
     // Config download byte cap (v0.28.22): generous tier cap,
     // abort mid-stream past it; the stored config stays intact
     // because the refresh fails before parsing anything.
+    // Config is code-bearing (sites/jar/rule addresses): strict
+    // TLS, no trust-all (v0.28.36).
     final resp = await _getWithRetry(
       uri,
       maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
       label: '配置',
+      strict: true,
     );
     final finalUrl = resp.finalUrl;
     final info =
@@ -2413,7 +2542,9 @@ class AppState extends ChangeNotifier {
       // just that ref with a note — never block the refresh.
       var extraNotes = const <String>[];
       if (!parsed.extras.isEmpty) {
-        final resolved = await parsed.extras.resolvePending(fetch: _siteFetch);
+        final resolved = await parsed.extras.resolvePending(
+          fetch: _strictSiteFetch,
+        );
         _extrasBySource[source.id] = resolved.extras;
         extraNotes = resolved.notes;
       } else {
@@ -2809,6 +2940,9 @@ class AppState extends ChangeNotifier {
   }
 
   /// History is strictly capped at 10 entries.
+  DateTime? _lastHistoryPersistAt;
+  String _lastHistoryPersistKey = '';
+
   Future<void> recordHistory(
     MediaEntry entry,
     String episodeName,
@@ -2823,6 +2957,20 @@ class AppState extends ChangeNotifier {
       ),
       ...history.where((h) => h.entry.id != entry.id),
     ].take(10).toList();
+    // Throttle (v0.28.36): periodic position saves during
+    // playback update memory every call but persist + notify
+    // at most every 10s for the same entry/episode — a disk
+    // write + full-app rebuild per save is pure jank. Episode
+    // switches and first saves always persist immediately.
+    final key = '${entry.id}|$episodeName';
+    final now = DateTime.now();
+    if (key == _lastHistoryPersistKey &&
+        _lastHistoryPersistAt != null &&
+        now.difference(_lastHistoryPersistAt!) < const Duration(seconds: 10)) {
+      return;
+    }
+    _lastHistoryPersistKey = key;
+    _lastHistoryPersistAt = now;
     try {
       await _store.saveHistory(history);
     } catch (_) {}
@@ -3053,11 +3201,23 @@ class AppState extends ChangeNotifier {
     required bool includePasswords,
     bool includeScreening = true,
   }) {
+    // Export stripping (v0.28.36): without includePasswords the
+    // settings cookie/proxy (which may embed credentials) and
+    // spider approval lists must not ride along — previously
+    // only cloud/webdav passwords were gated, so a "safe"
+    // export still leaked the global Cookie header.
+    final settingsJson = settings.toJson();
+    if (!includePasswords) {
+      settingsJson['cookie'] = '';
+      settingsJson['proxy'] = '';
+      settingsJson['spiderJarApproved'] = const <String>[];
+      settingsJson['spiderJsApproved'] = const <String>[];
+    }
     return const JsonEncoder.withIndent('  ').convert({
       'app': 'mochiplay',
       'version': 1,
       'exportedAt': DateTime.now().toIso8601String(),
-      'settings': settings.toJson(),
+      'settings': settingsJson,
       'sources': sources
           .where((s) => !s.builtin)
           .map((s) => s.toJson())
@@ -3197,14 +3357,37 @@ class AppState extends ChangeNotifier {
   final Map<String, ({String text, String? etag, String? lastMod, DateTime at})>
   _nestedCache = {};
 
+  final Map<String, Future<String>> _nestedInFlight = {};
+
   Future<String> _fetchNestedCached(
     String rawUrl, [
     Map<String, String> entryHeaders = const {},
-  ]) async {
+  ]) {
     final url = normalizeHostUrl(rawUrl);
     final cacheKey = entryHeaders.isEmpty
         ? url
         : '$url|${entryHeaders.entries.map((e) => '${e.key}=${e.value}').join('&')}';
+    // Coalesce (v0.28.36): parallel warehouse expansion asked
+    // for the same nested list several times at once.
+    final inFlight = _nestedInFlight[cacheKey];
+    if (inFlight != null) return inFlight;
+    final future = _fetchNestedCachedNow(url, cacheKey, entryHeaders);
+    _nestedInFlight[cacheKey] = future;
+    unawaited(
+      future.then<void>((_) {}, onError: (_) {}).whenComplete(() {
+        if (identical(_nestedInFlight[cacheKey], future)) {
+          _nestedInFlight.remove(cacheKey);
+        }
+      }),
+    );
+    return future;
+  }
+
+  Future<String> _fetchNestedCachedNow(
+    String url,
+    String cacheKey,
+    Map<String, String> entryHeaders,
+  ) async {
     final cached = _nestedCache[cacheKey];
     if (cached != null &&
         DateTime.now().difference(cached.at) < const Duration(hours: 6)) {
@@ -3227,6 +3410,8 @@ class AppState extends ChangeNotifier {
       maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
       label: '嵌套列表',
       timeout: const Duration(seconds: 8),
+      // Nested lists are config (v0.28.36 strict TLS).
+      client: sharedStrictClient,
     );
     if (resp.statusCode == 304 && cached != null) {
       _nestedCache[cacheKey] = (

@@ -1,6 +1,7 @@
 /// Cloud-drive share lines (v0.20): recognition + resolve skeleton.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -8,6 +9,7 @@ import 'package:http/http.dart' as http;
 import '../models.dart';
 import 'cloud_drives.dart';
 import 'error_log.dart';
+import 'pan_host_client.dart' show MyPanHostClient;
 
 /// A recognised cloud-drive share line. [driveId] aligns with
 /// `CloudKind.name` / `CloudAccount.id` in cloud_drives.dart:
@@ -749,33 +751,44 @@ class PanShare {
   /// surface the driver's readable reason instead of a generic
   /// "not wired yet" (the v0.20 skeleton that blocked every pan
   /// line on every drive).
+  /// Drives whose share listing/link chain has a guest path
+  /// (v0.28.36): 139 contentInfo/presentURL, 123 share list +
+  /// download/info, 迅雷 guest list + directUrl. Without a
+  /// usable account these still get one guest attempt before
+  /// the needLogin guidance.
+  static const guestCapableDrives = {'mobile139', 'pan123', 'xunlei'};
+
+  /// Overall resolve deadline (v0.28.36): each driver call has
+  /// its own timeout, but a BFS over 20 directories x pages x
+  /// retries could stack minutes behind the resolve dialog.
+  static const resolveDeadline = Duration(seconds: 40);
+
   static Future<PanResolveResult> resolve(
     PanShareInfo info, {
     required List<CloudAccount> accounts,
     http.Client? client,
+    Duration deadline = resolveDeadline,
   }) async {
     final label = info.driveLabel;
+    // Account usability (v0.28.36): first *usable* row wins —
+    // a stored-but-incomplete row (token-only 123, 139 cookie
+    // without authorization, 迅雷 JSON without access/refresh)
+    // used to shadow a later working account and fail vaguely
+    // inside the driver.
     CloudAccount? account;
+    var storedUnusable = false;
     for (final a in accounts) {
-      // 123 web login keeps its token in extra['token'].
-      if (a.kind.name == info.driveId &&
-          (a.credential.trim().isNotEmpty ||
-              (a.extra['token']?.trim().isNotEmpty ?? false))) {
+      if (a.kind.name != info.driveId) continue;
+      if (MyPanHostClient.accountUsable(a)) {
         account = a;
         break;
       }
+      if (a.credential.trim().isNotEmpty ||
+          (a.extra['token']?.trim().isNotEmpty ?? false)) {
+        storedUnusable = true;
+      }
     }
     final codeNote = info.code.isEmpty ? '' : '（提取码 ${info.code}）';
-    if (account == null) {
-      return PanResolveResult(
-        status: PanResolveStatus.needLogin,
-        info: info,
-        message:
-            '这是$label线路，播放条件是先登录$label$codeNote：'
-            '请到网盘页登录$label后重试，宿主会用你的登录凭据自解析，'
-            '不需要去站点配置中心再登一次',
-      );
-    }
     if (info.shareId.isEmpty) {
       return PanResolveResult(
         status: PanResolveStatus.failed,
@@ -787,24 +800,58 @@ class PanShare {
             '请换一条带分享链接的线路或换个站点',
       );
     }
-    final driver = CloudDriver.of(account, client);
-    try {
-      final stream = await driver.resolveShare(
-        info.shareId,
-        info.code,
-        fileId: info.fileId,
-        fileName: info.fileName,
+    final guest = account == null && guestCapableDrives.contains(info.driveId);
+    if (account == null && !guest) {
+      return PanResolveResult(
+        status: PanResolveStatus.needLogin,
+        info: info,
+        message: storedUnusable
+            ? '$label登录凭据不完整，无法自解析$codeNote：'
+                  '请到网盘页重新登录$label后重试'
+            : '这是$label线路，播放条件是先登录$label$codeNote：'
+                  '请到网盘页登录$label后重试，宿主会用你的登录凭据自解析，'
+                  '不需要去站点配置中心再登一次',
       );
+    }
+    final kind = info.kind;
+    final driver = CloudDriver.of(
+      account ?? CloudAccount(kind: kind!, credential: ''),
+      client,
+    );
+    try {
+      final stream = await driver
+          .resolveShare(
+            info.shareId,
+            info.code,
+            fileId: info.fileId,
+            fileName: info.fileName,
+          )
+          .timeout(
+            deadline,
+            onTimeout: () => throw TimeoutException(
+              '$label分享解析超过${deadline.inSeconds}秒未返回（目录过多或接口慢），'
+              '可重试或换一条线路',
+            ),
+          );
       return PanResolveResult(
         status: PanResolveStatus.ready,
         info: info,
-        message: '$label解析成功',
+        message: guest ? '$label游客解析成功' : '$label解析成功',
         url: stream.url,
         headers: stream.headers,
-        account: driver.account,
+        account: guest ? null : driver.account,
       );
     } catch (e) {
       final reason = e.toString().replaceFirst('Exception: ', '');
+      if (guest) {
+        return PanResolveResult(
+          status: PanResolveStatus.needLogin,
+          info: info,
+          message:
+              '游客解析$label分享未成功（$reason）$codeNote：'
+              '请到网盘页登录$label后重试，登录一次即可宿主自解析',
+        );
+      }
       return PanResolveResult(
         status: PanResolveStatus.failed,
         info: info,

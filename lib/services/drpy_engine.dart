@@ -303,6 +303,7 @@ class DrpyRuleClient extends SiteClient {
   DrpyRuleClient(
     this.site, {
     required this.fetch,
+    this.strictFetch,
     DrpyJsExecutor? executor,
     String? sessionId,
   }) : _executor = executor ?? MethodChannelDrpyJsExecutor.instance,
@@ -312,6 +313,10 @@ class DrpyRuleClient extends SiteClient {
 
   final VodSite site;
   final SiteFetch fetch;
+
+  /// Strict-TLS fetch for the JS rule source (v0.28.36): the
+  /// rule executes, so its download never rides trust-all.
+  final SiteFetch? strictFetch;
   final DrpyJsExecutor _executor;
   final String _session;
 
@@ -361,7 +366,7 @@ class DrpyRuleClient extends SiteClient {
     }
     final String js;
     try {
-      js = await fetch(
+      js = await (strictFetch ?? fetch)(
         Uri.parse(ruleUrl),
         headers: JsonCatalogParser.siteRequestHeaders(site),
       );
@@ -490,9 +495,23 @@ class DrpyRuleClient extends SiteClient {
   }
 
   @override
-  Future<MacCmsPage> list({String? typeId, int page = 1}) async {
+  Future<MacCmsPage> list({String? typeId, int page = 1}) =>
+      listFiltered(typeId: typeId, page: page);
+
+  /// Filter hints reach the rule (v0.28.36): previously the
+  /// inherited default dropped [filter] entirely, so drpy
+  /// sites always listed unfiltered and only the local
+  /// re-filter applied. The extend map rides into the JS
+  /// category action, where it overrides filter_def defaults
+  /// in __mochiFilterString (fyfilter / {{fl.*}} templates).
+  @override
+  Future<MacCmsPage> listFiltered({
+    String? typeId,
+    int page = 1,
+    Map<String, String>? filter,
+  }) async {
     final tid = typeId ?? '';
-    if (tid.isEmpty && page <= 1) {
+    if (tid.isEmpty && page <= 1 && (filter == null || filter.isEmpty)) {
       final home = await _home();
       if (home.items.isNotEmpty || home.categories.isEmpty) return home;
       // No 推荐 content: show the first category instead of a
@@ -502,6 +521,7 @@ class DrpyRuleClient extends SiteClient {
     final map = await _action('category', {
       'tid': tid,
       'pg': page,
+      if (filter != null && filter.isNotEmpty) 'extend': filter,
     }, '列表(category)');
     return _pageFrom(map, page);
   }
@@ -1678,12 +1698,17 @@ function __mochiJoinHost(template) {
   if (!host) return t;
   return t.charAt(0) === '/' ? host + t : host + '/' + t;
 }
+var __mochiExtend = {};
 function __mochiFilterString(tid) {
   var fl = {};
   var defs = (rule.filter_def && (rule.filter_def[tid] || rule.filter_def)) || {};
   if (defs && typeof defs === 'object') {
     Object.keys(defs).forEach(function (k) { fl[k] = defs[k]; });
   }
+  // Caller filter hints (v0.28.36) override rule defaults.
+  Object.keys(__mochiExtend || {}).forEach(function (k) {
+    if (__mochiExtend[k] != null && __mochiExtend[k] !== '') fl[k] = __mochiExtend[k];
+  });
   var filter = rule.filter && (rule.filter[tid] || rule.filter['*']);
   if (Array.isArray(filter)) {
     filter.forEach(function (f) {
@@ -2066,6 +2091,7 @@ var __mochiDrpy = {
       result = { 'class': cats, list: list, page: 1, pagecount: 1 };
     } else if (name === 'category') {
       TYPE = 'cate';
+      __mochiExtend = (params.extend && typeof params.extend === 'object') ? params.extend : {};
       MY_CATE = String(params.tid == null ? '' : params.tid);
       MY_PAGE = parseInt(params.pg, 10) || 1;
       var cateUrl = __mochiBuildUrl(rule.url, MY_CATE, MY_PAGE, null);

@@ -1806,14 +1806,8 @@ public final class SpiderNativeFix {
             }
             roots.add(new File(ctx.getCacheDir(), "TVBox"));
             roots.add(new File(ctx.getCacheDir(), "files/TV"));
-            try {
-                File ext = ctx.getExternalFilesDir(null);
-                if (ext != null) {
-                    roots.add(new File(ext, "TVBox"));
-                    roots.add(new File(ext, "TV"));
-                }
-            } catch (Throwable ignored) {
-            }
+            // v0.28.36: external-files credential roots removed
+            // (see SpiderJarEngine.kt) — internal storage only.
             for (String[] entry : fileNames) {
                 String value = provider.get(entry[0]);
                 for (File root : roots) {

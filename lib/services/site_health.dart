@@ -2671,34 +2671,39 @@ List<VodSite> sortSitesByHealth(
   required DateTime now,
   Duration ttl = const Duration(hours: 6),
 }) {
-  final indexed = [for (var i = 0; i < sites.length; i++) (i, sites[i])];
-  int tier(VodSite s) => siteHealthTier(healthOf(s), now, ttl);
-  int latency(VodSite s) => healthOf(s).latencyMs ?? 1 << 30;
-  double rate(VodSite s) => healthOf(s).successRate ?? 0.5;
-  indexed.sort((a, b) {
-    // Non-content pseudo-sites sink below every real site
-    // (v0.28.12) unless the user favourited one deliberately.
-    final na = isNonContentSite(a.$2) && !favoriteKeys.contains(a.$2.key)
-        ? 1
-        : 0;
-    final nb = isNonContentSite(b.$2) && !favoriteKeys.contains(b.$2.key)
-        ? 1
-        : 0;
-    if (na != nb) return na.compareTo(nb);
-    final fa = favoriteKeys.contains(a.$2.key) ? 0 : 1;
-    final fb = favoriteKeys.contains(b.$2.key) ? 0 : 1;
-    if (fa != fb) return fa.compareTo(fb);
-    final ta = tier(a.$2), tb = tier(b.$2);
-    if (ta != tb) return ta.compareTo(tb);
-    if (ta <= SiteHealthLevel.hasContent.index) {
-      final byRate = rate(b.$2).compareTo(rate(a.$2));
-      if (byRate != 0) return byRate;
-      final byLatency = latency(a.$2).compareTo(latency(b.$2));
-      if (byLatency != 0) return byLatency;
+  // Decorate-sort-undecorate (v0.28.36): healthOf() hashes the
+  // site fingerprint; calling it inside the comparator repeated
+  // that O(n log n) times per picker build. Compute every sort
+  // key once per site instead.
+  final decorated = [
+    for (var i = 0; i < sites.length; i++)
+      (
+        index: i,
+        site: sites[i],
+        nonContent:
+            isNonContentSite(sites[i]) && !favoriteKeys.contains(sites[i].key)
+            ? 1
+            : 0,
+        favorite: favoriteKeys.contains(sites[i].key) ? 0 : 1,
+        tier: siteHealthTier(healthOf(sites[i]), now, ttl),
+        rate: healthOf(sites[i]).successRate ?? 0.5,
+        latency: healthOf(sites[i]).latencyMs ?? 1 << 30,
+      ),
+  ];
+  decorated.sort((a, b) {
+    if (a.nonContent != b.nonContent) {
+      return a.nonContent.compareTo(b.nonContent);
     }
-    return a.$1.compareTo(b.$1);
+    if (a.favorite != b.favorite) return a.favorite.compareTo(b.favorite);
+    if (a.tier != b.tier) return a.tier.compareTo(b.tier);
+    if (a.tier <= SiteHealthLevel.hasContent.index) {
+      final byRate = b.rate.compareTo(a.rate);
+      if (byRate != 0) return byRate;
+      if (a.latency != b.latency) return a.latency.compareTo(b.latency);
+    }
+    return a.index.compareTo(b.index);
   });
-  return [for (final e in indexed) e.$2];
+  return [for (final e in decorated) e.site];
 }
 
 /// Auto-switch candidates after the current site failed: fresh
@@ -2738,15 +2743,23 @@ List<VodSite> fallbackCandidates(
     buckets[tier]?.add(site); // noResource: skipped
   }
   for (final tier in [0, 1]) {
-    buckets[tier]!.sort((a, b) {
-      final byRate = (healthOf(b).successRate ?? 0.5).compareTo(
-        healthOf(a).successRate ?? 0.5,
-      );
-      if (byRate != 0) return byRate;
-      return (healthOf(a).latencyMs ?? 1 << 30).compareTo(
-        healthOf(b).latencyMs ?? 1 << 30,
-      );
-    });
+    // Decorated (v0.28.36): one healthOf per site, not per compare.
+    final decorated =
+        [
+          for (var i = 0; i < buckets[tier]!.length; i++)
+            (
+              index: i,
+              site: buckets[tier]![i],
+              rate: healthOf(buckets[tier]![i]).successRate ?? 0.5,
+              latency: healthOf(buckets[tier]![i]).latencyMs ?? 1 << 30,
+            ),
+        ]..sort((a, b) {
+          final byRate = b.rate.compareTo(a.rate);
+          if (byRate != 0) return byRate;
+          final byLatency = a.latency.compareTo(b.latency);
+          return byLatency != 0 ? byLatency : a.index.compareTo(b.index);
+        });
+    buckets[tier]!.setAll(0, [for (final e in decorated) e.site]);
   }
   // Verified sites exist: never gamble on pending (v0.28.12).
   final verified = [...buckets[0]!, ...buckets[1]!];

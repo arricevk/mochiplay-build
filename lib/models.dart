@@ -489,7 +489,15 @@ class VodSite {
   /// the site's api/ext/jar changes, the fingerprint changes and
   /// the old verdict no longer applies (site reads as 待测 until
   /// the next manual 梳理）. FNV-1a 64-bit, hex.
+  /// v0.28.36: fingerprint memoised per instance (Expando keeps
+  /// the const constructor). healthOf() runs inside sort
+  /// comparators, so the uncached getter re-hashed the whole
+  /// ext (often KBs of JSON) O(n log n) times per picker build.
+  static final _fingerprintCache = Expando<String>('vodSiteFingerprint');
+
   String get fingerprint {
+    final cached = _fingerprintCache[this];
+    if (cached != null) return cached;
     final raw =
         '$sourceId\u0000$key\u0000$api\u0000$type\u0000$ext'
         '\u0000$jarUrl\u0000$jarMd5\u0000$probedApi\u0000$probedType';
@@ -500,8 +508,11 @@ class VodSite {
       h2 = ((h2 ^ ((unit >> 8) & 0xff)) * 0x85ebca6b) & 0xffffffff;
       h2 = ((h2 ^ (unit & 0xff)) * 0xc2b2ae35) & 0xffffffff;
     }
-    return 'fp:${h1.toRadixString(16).padLeft(8, '0')}'
+    final value =
+        'fp:${h1.toRadixString(16).padLeft(8, '0')}'
         '${h2.toRadixString(16).padLeft(8, '0')}';
+    _fingerprintCache[this] = value;
+    return value;
   }
 
   /// Approval identity for the jar: its declared md5 when present,

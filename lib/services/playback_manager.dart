@@ -27,6 +27,18 @@ class PlaybackManager {
   Future<void> Function()? _stopActive;
   int _generation = 0;
 
+  /// Serialises acquire/stopActive (v0.28.36): two pages racing
+  /// to acquire both stopped the previous owner and the loser
+  /// could install its token after the winner, leaving the
+  /// audible player registered as superseded (or vice versa).
+  Future<void> _acquireChain = Future.value();
+
+  Future<T> _serialised<T>(Future<T> Function() body) {
+    final run = _acquireChain.then((_) => body());
+    _acquireChain = run.then<void>((_) {}, onError: (_) {});
+    return run;
+  }
+
   bool get hasActive => _activeToken != null;
   int get generation => _generation;
 
@@ -37,7 +49,10 @@ class PlaybackManager {
   /// (if any, and if it is not [token] itself) is stopped via its
   /// registered callback first; a hanging stop is timed out so the
   /// new page never waits forever on a wedged native player.
-  Future<Object> acquire({required Future<void> Function() onStop}) async {
+  Future<Object> acquire({required Future<void> Function() onStop}) =>
+      _serialised(() => _acquire(onStop: onStop));
+
+  Future<Object> _acquire({required Future<void> Function() onStop}) async {
     final previousStop = _stopActive;
     // Clear ownership BEFORE stopping: the old page's stream
     // listeners (error/playing) fire during stop and must already
@@ -71,7 +86,9 @@ class PlaybackManager {
   }
 
   /// Stop whoever is active (app lifecycle / tab switch safety net).
-  Future<void> stopActive() async {
+  Future<void> stopActive() => _serialised(_stopActiveNow);
+
+  Future<void> _stopActiveNow() async {
     final stop = _stopActive;
     _activeToken = null;
     _stopActive = null;
@@ -104,4 +121,49 @@ class PlaybackManager {
       await player.dispose().timeout(const Duration(seconds: 3));
     } catch (_) {}
   }
+}
+
+/// Serial mpv operation queue (v0.28.36).
+///
+/// media_kit forwards each call to libmpv immediately; a seek
+/// burst (scrub / ±10s double-taps / skip-mark 微调) plus a
+/// pause/play toggle could land on the demuxer out of order or
+/// pile onto a window still rebuilding from the previous seek.
+/// Ops run one at a time in issue order; a pending op with the
+/// same [coalesceKey] is replaced by the newest (only the final
+/// seek/volume/rate of a burst matters), while keyless ops
+/// (play/pause) always run. A failing op never breaks the queue.
+class MpvOpQueue {
+  final List<({String? key, Future<void> Function() op})> _pending = [];
+  bool _running = false;
+
+  int get pendingCount => _pending.length;
+  bool get isRunning => _running;
+
+  void enqueue(Future<void> Function() op, {String? coalesceKey}) {
+    if (coalesceKey != null) {
+      _pending.removeWhere((e) => e.key == coalesceKey);
+    }
+    _pending.add((key: coalesceKey, op: op));
+    if (!_running) {
+      _running = true;
+      // ignore: unawaited_futures
+      _drain();
+    }
+  }
+
+  Future<void> _drain() async {
+    while (_pending.isNotEmpty) {
+      final next = _pending.removeAt(0);
+      try {
+        await next.op();
+      } catch (_) {
+        // Callers log their own failures; the queue must go on.
+      }
+    }
+    _running = false;
+  }
+
+  /// Drop queued (not yet running) ops — episode switch / dispose.
+  void clear() => _pending.clear();
 }
