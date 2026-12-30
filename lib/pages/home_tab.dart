@@ -115,7 +115,7 @@ class _HomeTabState extends State<HomeTab> {
                   siteItems[i],
                   open: (entry) async {
                     try {
-                      final full = await state.resolveSiteEntry(entry);
+                      final full = await state.resolveEntryWithCrossSource(entry);
                       if (context.mounted) openPlayer(context, full);
                     } catch (e) {
                       if (context.mounted) {

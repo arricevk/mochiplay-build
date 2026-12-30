@@ -2009,6 +2009,78 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  /// Resolve, and on ANY failure (detail error / timeout / no
+  /// lines — v0.28.42 user rule: 影片无法播放一律搜寻其它源）
+  /// aggregate-search other sources for the same title and
+  /// return that entry instead of erroring before the player
+  /// even opens. Batches of 20 health-ranked sites, up to 3,
+  /// mirroring the player's cross-site recovery. Original
+  /// error rethrown only when no other source has it.
+  Future<MediaEntry> resolveEntryWithCrossSource(MediaEntry entry) async {
+    try {
+      final full = await resolveSiteEntry(entry);
+      if (full.episodes.isNotEmpty) return full;
+      throw Exception('详情没有可播放线路');
+    } catch (e) {
+      if (entry.isLive || entry.isAction || entry.title.trim().isEmpty) {
+        rethrow;
+      }
+      ErrorLog.breadcrumb(
+        'cross-source',
+        '详情失败，搜寻其它源《${entry.title}》：$e',
+      );
+      final visited = <String>{entry.siteKey};
+      for (var batch = 0; batch < 3; batch++) {
+        final candidates =
+            supportedSites.where((s) => !visited.contains(s.key)).toList();
+        if (candidates.isEmpty) break;
+        CrossSiteMatch? match;
+        try {
+          match = await searchAcrossSites(
+            title: entry.title,
+            episodeName: '',
+            episodeIndex: 0,
+            sites: candidates,
+            clientFactory: siteClient,
+            excludeSiteKey: entry.siteKey,
+            rankOf: (s) => siteHealthTier(
+              siteHealth.healthOf(s),
+              DateTime.now(),
+              siteHealth.ttl,
+            ),
+          );
+        } catch (_) {
+          match = null;
+        }
+        final ranked = candidates
+            .where((s) => s.searchable && s.isChangeable)
+            .toList()
+          ..sort(
+            (a, b) => siteHealthTier(
+              siteHealth.healthOf(a),
+              DateTime.now(),
+              siteHealth.ttl,
+            ).compareTo(
+              siteHealthTier(
+                siteHealth.healthOf(b),
+                DateTime.now(),
+                siteHealth.ttl,
+              ),
+            ),
+          );
+        visited.addAll(ranked.take(20).map((s) => s.key));
+        if (match != null) {
+          ErrorLog.breadcrumb(
+            'cross-source',
+            '已切到「${match.site.name}」同名影片',
+          );
+          return match.entry;
+        }
+      }
+      rethrow;
+    }
+  }
+
   bool get darkMode => settings.darkMode;
 
   List<MediaEntry> get _rawEntries =>

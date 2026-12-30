@@ -25,6 +25,7 @@ import '../services/pan_share.dart';
 import '../services/perf_profile.dart';
 import '../services/playback_manager.dart';
 import '../services/quality.dart';
+import '../services/site_health.dart' show siteHealthTier;
 import '../services/sniff_service.dart';
 import '../services/user_source_http.dart';
 import '../theme.dart';
@@ -2173,6 +2174,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// failures inside open bypassed the attempt cap entirely:
   /// together they looped source switching forever.)
   bool _recovering = false;
+  bool _crossSearchDone = false;
   RecoverySession _recovery = RecoverySession();
   final List<String> _recoveryNotes = [];
 
@@ -2619,6 +2621,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// claim-once termination (see [RecoverySession]) breaks.
   void _resetRecoverySession() {
     _recovery = RecoverySession();
+    _crossSearchDone = false;
     _handledErrorFingerprints.clear();
     _recoveryNotes.clear();
     _parseFailureNotes.clear();
@@ -3222,6 +3225,20 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (_lines.length > 1 || lineCount > 1) {
       PlaybackFallbackStats.recordFailure(FallbackStage.alternateLine);
     }
+    // 1.5) ANY playback failure (v0.28.42 user rule: 影片无法
+    // 播放一律搜寻其它源）: aggregate-search other sources
+    // before parses/soft-decode/reconnect. On a miss the
+    // ladder continues below (_crossSearchDone prevents a
+    // second search this round).
+    if (!_crossSearchDone &&
+        !entry.isLive &&
+        _recovery.crossSiteAllowed &&
+        entry.title.trim().isNotEmpty &&
+        _appState.supportedSites.length > 1) {
+      // ignore: unawaited_futures
+      _recoverViaCrossSite(e);
+      return;
+    }
     // 2) Untried user-configured parses interfaces, flag-matched
     // first. Each interface is claimed once per round, across
     // line switches too. Resolve failures fall through.
@@ -3260,7 +3277,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 5) Cross-site: same title + episode on another usable
     // site, each site searched/switched at most once per
     // round, switches capped (see RecoverySession).
-    if (!entry.isLive &&
+    if (!_crossSearchDone &&
+        !entry.isLive &&
         _recovery.crossSiteAllowed &&
         entry.title.trim().isNotEmpty &&
         _appState.supportedSites.length > 1) {
@@ -3488,26 +3506,55 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _watchdog?.cancel();
     _noteRecoveryReason('跨站兜底', originalError);
     if (!_recoveryNotes.contains('跨站兜底')) _recoveryNotes.add('跨站兜底');
-    _showHint('正在其他站点找同名集数…', duration: const Duration(seconds: 3));
     final fromSiteKey = entry.siteKey;
     final title = entry.title;
+    _showHint('播放失败，正在聚合搜寻其它源《$title》…',
+        duration: const Duration(seconds: 4));
     final epName = episode.name;
     final epIndex = _episodeIndex;
     CrossSiteMatch? match;
-    final candidateSites = _appState.supportedSites
-        .where((s) => !_recovery.visitedSiteKeys.contains(s.key))
-        .toList();
-    try {
-      match = await searchAcrossSites(
-        title: title,
-        episodeName: epName,
-        episodeIndex: epIndex,
-        sites: candidateSites,
-        clientFactory: _appState.siteClient,
-        excludeSiteKey: fromSiteKey,
-      );
-    } catch (_) {
-      match = null;
+    // Batch loop (v0.28.41): 20 health-ranked sites per batch, up
+    // to 3 batches — a miss in the first batch keeps searching the
+    // next sources instead of giving up.
+    for (var batch = 0; batch < 3 && match == null; batch++) {
+      final candidateSites = _appState.supportedSites
+          .where((s) => !_recovery.visitedSiteKeys.contains(s.key))
+          .toList();
+      if (candidateSites.length <= 1) break;
+      try {
+        match = await searchAcrossSites(
+          title: title,
+          episodeName: epName,
+          episodeIndex: epIndex,
+          sites: candidateSites,
+          clientFactory: _appState.siteClient,
+          excludeSiteKey: fromSiteKey,
+          rankOf: (s) => siteHealthTier(
+            _appState.siteHealth.healthOf(s),
+            DateTime.now(),
+            _appState.siteHealth.ttl,
+          ),
+        );
+      } catch (_) {
+        match = null;
+      }
+      // Mark this batch searched (mirror searchAcrossSites pick).
+      final ranked = candidateSites
+          .where((s) => s.key != fromSiteKey && s.searchable && s.isChangeable)
+          .toList()
+        ..sort((a, b) => siteHealthTier(
+              _appState.siteHealth.healthOf(a),
+              DateTime.now(),
+              _appState.siteHealth.ttl,
+            ).compareTo(siteHealthTier(
+              _appState.siteHealth.healthOf(b),
+              DateTime.now(),
+              _appState.siteHealth.ttl,
+            )));
+      for (final site in ranked.take(20)) {
+        _recovery.visitedSiteKeys.add(site.key);
+      }
+      if (!mounted || _disposed || !identical(_recovery, session)) break;
     }
     _recovering = false;
     if (!mounted || _disposed) return;
@@ -3529,20 +3576,16 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // 12) have had their one search this round and are never
     // searched again; unsearched sites remain for a later
     // round stage, bounded by the switch cap.
-    for (final site
-        in candidateSites
-            .where(
-              (s) => s.key != fromSiteKey && s.searchable && s.isChangeable,
-            )
-            .take(12)) {
-      _recovery.visitedSiteKeys.add(site.key);
-    }
     if (fromSiteKey.isNotEmpty) _recovery.visitedSiteKeys.add(fromSiteKey);
     if (match == null) {
       PlaybackFallbackStats.recordFailure(FallbackStage.crossSite);
-      _giveUpPlayback(originalError);
+      _crossSearchDone = true;
+      // No other source has it: continue the ladder
+      // (parses / soft-decode / reconnect / panel).
+      _handlePlaybackError(originalError);
       return;
     }
+    _crossSearchDone = false;
     PlaybackFallbackStats.recordSuccess(FallbackStage.crossSite);
     setState(() {
       _entryOverride = match!.entry;

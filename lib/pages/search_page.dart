@@ -14,7 +14,11 @@ import '../widgets/entry_card.dart';
 import '../widgets/mochi_mascot.dart';
 
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key});
+  const SearchPage({super.key, this.embedded = false});
+
+  /// Bottom-tab form (v0.28.42, replaces 抓取): no back button,
+  /// no autofocus (keyboard must not pop on tab switch).
+  final bool embedded;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -129,7 +133,7 @@ class _SearchPageState extends State<SearchPage> {
       final full = await showCancellableResolveDialog<MediaEntry>(
         context,
         label: '正在获取播放地址…',
-        task: () => state.resolveSiteEntry(entry),
+        task: () => state.resolveEntryWithCrossSource(entry),
       );
       if (!mounted || full == null) return;
       openPlayer(context, full);
@@ -162,14 +166,15 @@ class _SearchPageState extends State<SearchPage> {
                 padding: const EdgeInsets.fromLTRB(8, 10, 16, 10),
                 child: Row(
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.arrow_back_rounded),
-                      onPressed: () => Navigator.of(context).pop(),
-                    ),
+                    if (!widget.embedded)
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back_rounded),
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
                     Expanded(
                       child: TextField(
                         controller: _ctrl,
-                        autofocus: true,
+                        autofocus: !widget.embedded,
                         onChanged: _onChanged,
                         onSubmitted: _submit,
                         decoration: const InputDecoration(

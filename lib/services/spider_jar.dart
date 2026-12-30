@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -763,19 +764,21 @@ class SpiderJarClient extends SiteClient {
     final text = await _call('detailContent', {
       'ids': [id],
     });
-    final full = SpiderJarParser.parseDetail(text, site);
+    // Parse in a background isolate for large replies so the
+    // resolve dialog never freezes into an ANR (v0.28.42).
+    final args = (text, site.toJson(), entry.url, entry.remoteId);
+    final parsed = text.length > 20000
+        ? await compute(_parseSpiderDetailIsolate, args)
+        : _parseSpiderDetailIsolate(args);
+    final fullJson = parsed['full'];
+    final full = fullJson is Map
+        ? MediaEntry.fromJson(fullJson.cast<String, dynamic>())
+        : null;
+    final parseEpisodes = [
+      for (final e in (parsed['parseEpisodes'] as List? ?? const []))
+        Episode.fromJson((e as Map).cast<String, dynamic>()),
+    ];
     if (full == null) {
-      // Parse/jx-type reply (v0.23): detailContent answered
-      // playerContent-shaped — synthesise lines for the
-      // parse/scrape chain instead of reporting 没有详情.
-      final root = _decodeOrNull(text);
-      final parseEpisodes = JsonCatalogParser.parseTypeDetailEpisodes(
-        root,
-        baseUrl: JsonCatalogParser.siteBaseUrl(site),
-        fallbackPageUrl: entry.url.startsWith('http')
-            ? entry.url
-            : (entry.remoteId.startsWith('http') ? entry.remoteId : ''),
-      );
       if (parseEpisodes.isNotEmpty) {
         return entry.copyWith(
           url: parseEpisodes.first.url,
@@ -783,25 +786,11 @@ class SpiderJarClient extends SiteClient {
         );
       }
       if (entry.episodes.isNotEmpty) return entry;
-      throw Exception(
-        JsonCatalogParser.detailEmptyMessage(
-          root,
-          head: JsonCatalogParser.isParseTypeDetail(root)
-              ? '站点返回的是解析型响应（parse/jx），但没有给出可播放的页面地址'
-              : '站点没有返回该影片的详情',
-        ),
-      );
+      throw Exception(parsed['emptyMsg']?.toString() ?? '站点没有返回该影片的详情');
     }
     if (full.episodes.isEmpty) {
-      final parseEpisodes = JsonCatalogParser.parseTypeDetailEpisodes(
-        _decodeOrNull(text),
-        baseUrl: JsonCatalogParser.siteBaseUrl(site),
-        fallbackPageUrl: entry.url.startsWith('http')
-            ? entry.url
-            : (entry.remoteId.startsWith('http') ? entry.remoteId : ''),
-      );
       if (parseEpisodes.isEmpty) {
-        throw Exception(JsonCatalogParser.noLineMessage(_decodeOrNull(text)));
+        throw Exception(parsed['noLineMsg']?.toString() ?? '没有可播放线路');
       }
       return entry.copyWith(
         title: full.title,
@@ -830,13 +819,6 @@ class SpiderJarClient extends SiteClient {
     );
   }
 
-  dynamic _decodeOrNull(String text) {
-    try {
-      return SpiderJarParser.decodeMap(text);
-    } catch (_) {
-      return null;
-    }
-  }
 
   @override
   Future<Episode> play(MediaEntry entry, Episode episode) async {
@@ -995,6 +977,42 @@ class SpiderActionResult {
 /// strings, `{parse,url,header}` play results — but field spelling
 /// and types vary by spider, so everything here is tolerant: wrong
 /// types degrade to defaults, one malformed item never kills a page.
+/// Detail-reply parse off the UI isolate (v0.28.42 ANR fix):
+/// a multi-MB detailContent JSON decoded + episode-scanned
+/// synchronously froze the 获取播放地址 dialog (system ANR).
+/// Returns plain JSON maps so it can cross the isolate port.
+Map<String, Object?> _parseSpiderDetailIsolate(
+  (String, Map<String, dynamic>, String, String) args,
+) {
+  final (text, siteJson, entryUrl, remoteId) = args;
+  final site = VodSite.fromJson(siteJson);
+  final full = SpiderJarParser.parseDetail(text, site);
+  dynamic root;
+  try {
+    root = SpiderJarParser.decodeMap(text);
+  } catch (_) {
+    root = null;
+  }
+  final parseEpisodes = JsonCatalogParser.parseTypeDetailEpisodes(
+    root,
+    baseUrl: JsonCatalogParser.siteBaseUrl(site),
+    fallbackPageUrl: entryUrl.startsWith('http')
+        ? entryUrl
+        : (remoteId.startsWith('http') ? remoteId : ''),
+  );
+  return {
+    'full': full?.toJson(),
+    'parseEpisodes': [for (final e in parseEpisodes) e.toJson()],
+    'emptyMsg': JsonCatalogParser.detailEmptyMessage(
+      root,
+      head: JsonCatalogParser.isParseTypeDetail(root)
+          ? '站点返回的是解析型响应（parse/jx），但没有给出可播放的页面地址'
+          : '站点没有返回该影片的详情',
+    ),
+    'noLineMsg': JsonCatalogParser.noLineMessage(root),
+  };
+}
+
 class SpiderJarParser {
   static bool isDirectMedia(String url) => RegExp(
     r'\.(?:m3u8|mp4|flv|mkv|mpd|mov|webm)(?:\?|#|$)',

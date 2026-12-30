@@ -1479,7 +1479,7 @@ class _VodTabState extends State<VodTab> {
       final full = await showCancellableResolveDialog<MediaEntry>(
         context,
         label: '正在获取播放地址…',
-        task: () => state.resolveSiteEntry(entry),
+        task: () => state.resolveEntryWithCrossSource(entry),
       );
       if (!mounted || full == null) return;
       openPlayer(context, full);

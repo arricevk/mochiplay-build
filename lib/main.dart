@@ -10,7 +10,7 @@ import 'app_state.dart';
 import 'pages/home_tab.dart';
 import 'pages/live_tab.dart';
 import 'pages/mine_tab.dart';
-import 'pages/sniff_tab.dart';
+import 'pages/search_page.dart';
 import 'pages/sources_tab.dart';
 import 'pages/vod_tab.dart';
 import 'services/error_log.dart';
@@ -351,7 +351,7 @@ class _ShellState extends State<_Shell> {
       ),
       LiveTab(onGoSources: () => _go(3)),
       const SourcesTab(),
-      const SniffTab(),
+      const SearchPage(embedded: true),
       const MineTab(),
     ];
     return Scaffold(
@@ -401,7 +401,7 @@ class _FloatingNav extends StatelessWidget {
     (Icons.movie_rounded, '点播'),
     (Icons.live_tv_rounded, '直播'),
     (Icons.rss_feed_rounded, '订阅'),
-    (Icons.travel_explore_rounded, '抓取'),
+    (Icons.search_rounded, '搜索'),
     (Icons.favorite_rounded, '我的'),
   ];
 

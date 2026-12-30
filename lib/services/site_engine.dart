@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show compute;
+
 import '../models.dart';
 import '../parsers/header_utils.dart';
 import '../parsers/html_dom.dart';
@@ -394,7 +396,11 @@ class _RemoteClient extends SiteClient {
           },
           body: body,
         );
-        final decoded = JsonCatalogParser.decodeTolerant(text);
+        // Large replies decode in a background isolate: sync
+        // jsonDecode of a multi-MB detail froze the UI (ANR).
+        final decoded = text.length > 20000
+            ? await compute(JsonCatalogParser.decodeTolerant, text)
+            : JsonCatalogParser.decodeTolerant(text);
         final map = _recognisable(decoded);
         if (map != null) {
           _mode = mode;
