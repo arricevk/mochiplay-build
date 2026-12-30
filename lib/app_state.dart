@@ -2019,7 +2019,7 @@ class AppState extends ChangeNotifier {
   Future<MediaEntry> resolveEntryWithCrossSource(MediaEntry entry) async {
     try {
       final full = await resolveSiteEntry(entry);
-      if (full.episodes.isNotEmpty) return full;
+      if (full.playableEpisodes.isNotEmpty) return full;
       throw Exception('详情没有可播放线路');
     } catch (e) {
       if (entry.isLive || entry.isAction || entry.title.trim().isEmpty) {
@@ -2030,7 +2030,7 @@ class AppState extends ChangeNotifier {
         '详情失败，搜寻其它源《${entry.title}》：$e',
       );
       final visited = <String>{entry.siteKey};
-      for (var batch = 0; batch < 3; batch++) {
+      for (var batch = 0; batch < 5; batch++) {
         final candidates =
             supportedSites.where((s) => !visited.contains(s.key)).toList();
         if (candidates.isEmpty) break;
@@ -2043,6 +2043,13 @@ class AppState extends ChangeNotifier {
             sites: candidates,
             clientFactory: siteClient,
             excludeSiteKey: entry.siteKey,
+            // Jar calls are globally serial: 6 concurrent searches
+            // queue behind one slot and the 6s timeout burns while
+            // queued, so every site 'times out' before running
+            // (v0.28.42 screenshot: cross-source looked untriggered).
+            // 2 workers + 15s matches aggregate search.
+            concurrency: 2,
+            perSiteTimeout: const Duration(seconds: 15),
             rankOf: (s) => siteHealthTier(
               siteHealth.healthOf(s),
               DateTime.now(),

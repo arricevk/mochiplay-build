@@ -3516,7 +3516,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // Batch loop (v0.28.41): 20 health-ranked sites per batch, up
     // to 3 batches — a miss in the first batch keeps searching the
     // next sources instead of giving up.
-    for (var batch = 0; batch < 3 && match == null; batch++) {
+    for (var batch = 0; batch < 5 && match == null; batch++) {
       final candidateSites = _appState.supportedSites
           .where((s) => !_recovery.visitedSiteKeys.contains(s.key))
           .toList();
@@ -3529,6 +3529,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           sites: candidateSites,
           clientFactory: _appState.siteClient,
           excludeSiteKey: fromSiteKey,
+          concurrency: 2,
+          perSiteTimeout: const Duration(seconds: 15),
           rankOf: (s) => siteHealthTier(
             _appState.siteHealth.healthOf(s),
             DateTime.now(),

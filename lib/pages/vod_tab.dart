@@ -1469,7 +1469,7 @@ class _VodTabState extends State<VodTab> {
       await _openActionEntry(state, entry);
       return;
     }
-    if (entry.episodes.isNotEmpty) {
+    if (entry.playableEpisodes.isNotEmpty) {
       openPlayer(context, entry);
       return;
     }
@@ -1478,7 +1478,7 @@ class _VodTabState extends State<VodTab> {
     try {
       final full = await showCancellableResolveDialog<MediaEntry>(
         context,
-        label: '正在获取播放地址…',
+        label: '正在获取播放地址，失败将搜寻其它源…',
         task: () => state.resolveEntryWithCrossSource(entry),
       );
       if (!mounted || full == null) return;
@@ -1486,7 +1486,7 @@ class _VodTabState extends State<VodTab> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('获取播放地址失败：${humanizeNetworkError(e)}，可换个站点')),
+        SnackBar(content: Text('已搜寻其它源仍失败：${humanizeNetworkError(e)}')),
       );
     }
   }

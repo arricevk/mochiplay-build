@@ -123,7 +123,7 @@ class _SearchPageState extends State<SearchPage> {
 
   Future<void> _openSiteResult(MediaEntry entry) async {
     final state = context.read<AppState>();
-    if (entry.episodes.isNotEmpty) {
+    if (entry.playableEpisodes.isNotEmpty) {
       openPlayer(context, entry);
       return;
     }
@@ -132,7 +132,7 @@ class _SearchPageState extends State<SearchPage> {
     try {
       final full = await showCancellableResolveDialog<MediaEntry>(
         context,
-        label: '正在获取播放地址…',
+        label: '正在获取播放地址，失败将搜寻其它源…',
         task: () => state.resolveEntryWithCrossSource(entry),
       );
       if (!mounted || full == null) return;
