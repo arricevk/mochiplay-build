@@ -1469,7 +1469,7 @@ class _VodTabState extends State<VodTab> {
       await _openActionEntry(state, entry);
       return;
     }
-    if (entry.playableEpisodes.isNotEmpty) {
+    if (entry.hasPlayableAddress) {
       openPlayer(context, entry);
       return;
     }

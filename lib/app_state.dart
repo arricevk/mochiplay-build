@@ -2019,7 +2019,7 @@ class AppState extends ChangeNotifier {
   Future<MediaEntry> resolveEntryWithCrossSource(MediaEntry entry) async {
     try {
       final full = await resolveSiteEntry(entry);
-      if (full.playableEpisodes.isNotEmpty) return full;
+      if (full.hasPlayableAddress) return full;
       throw Exception('详情没有可播放线路');
     } catch (e) {
       if (entry.isLive || entry.isAction || entry.title.trim().isEmpty) {

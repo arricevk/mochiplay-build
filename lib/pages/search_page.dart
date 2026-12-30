@@ -123,7 +123,7 @@ class _SearchPageState extends State<SearchPage> {
 
   Future<void> _openSiteResult(MediaEntry entry) async {
     final state = context.read<AppState>();
-    if (entry.playableEpisodes.isNotEmpty) {
+    if (entry.hasPlayableAddress) {
       openPlayer(context, entry);
       return;
     }

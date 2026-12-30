@@ -23,7 +23,7 @@ void openPlayer(
   // vod/search resolve wrappers — screenshot still showed
   // 该内容没有可播放地址 with no search. Guard here, the
   // single funnel all cards/tiles/hero/history/favorites use.
-  if (entry.playableEpisodes.isEmpty &&
+  if (!entry.hasPlayableAddress &&
       !entry.isLive &&
       !entry.isAction &&
       entry.title.trim().isNotEmpty) {
@@ -88,7 +88,7 @@ Future<void> _resolveThenOpen(
       task: () => state.resolveEntryWithCrossSource(entry),
     );
     if (!context.mounted || full == null) return;
-    if (full.playableEpisodes.isEmpty) {
+    if (!full.hasPlayableAddress) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('已搜寻其它源仍失败：没有可播放地址')));
       return;

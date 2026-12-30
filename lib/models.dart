@@ -230,6 +230,18 @@ class MediaEntry {
   List<Episode> get playableEpisodes =>
       episodes.isNotEmpty ? episodes : [Episode(name: '播放', url: url)];
 
+  /// True only when a real address/id exists. playableEpisodes is
+  /// NEVER empty (it synthesises Episode(url: url) even when url
+  /// is ''), so emptiness checks on it silently short-circuit
+  /// detail resolution — v0.28.43/44 regression: every catalog
+  /// card opened the player with an empty address and nothing
+  /// played. Use this for any "has lines?" decision.
+  bool get hasPlayableAddress =>
+      url.trim().isNotEmpty ||
+      episodes.any((e) =>
+          e.url.trim().isNotEmpty ||
+          e.alternates.any((u) => u.trim().isNotEmpty));
+
   MediaEntry copyWith({
     String? id,
     String? title,
