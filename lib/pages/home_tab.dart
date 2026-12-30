@@ -122,7 +122,7 @@ class _HomeTabState extends State<HomeTab> {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
-                              '获取播放地址失败：${humanizeNetworkError(e)}',
+                              '已搜寻其它源仍失败：${humanizeNetworkError(e)}',
                             ),
                           ),
                         );

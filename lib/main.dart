@@ -342,16 +342,16 @@ class _ShellState extends State<_Shell> {
       HomeTab(
         onGoVod: () => _go(1),
         onGoLive: () => _go(2),
-        onGoSources: () => _go(3),
+        onGoSources: () => _go(4),
         onGoMine: () => _go(5),
       ),
       VodTab(
-        onGoSources: () => _go(3),
+        onGoSources: () => _go(4),
         swipeRegistrar: (handler) => _vodSwipeHandler = handler,
       ),
       LiveTab(onGoSources: () => _go(3)),
-      const SourcesTab(),
       const SearchPage(embedded: true),
+      const SourcesTab(),
       const MineTab(),
     ];
     return Scaffold(
@@ -400,8 +400,8 @@ class _FloatingNav extends StatelessWidget {
     (Icons.home_rounded, '首页'),
     (Icons.movie_rounded, '点播'),
     (Icons.live_tv_rounded, '直播'),
-    (Icons.rss_feed_rounded, '订阅'),
     (Icons.search_rounded, '搜索'),
+    (Icons.rss_feed_rounded, '订阅'),
     (Icons.favorite_rounded, '我的'),
   ];
 

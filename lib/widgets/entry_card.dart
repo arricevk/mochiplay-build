@@ -6,7 +6,9 @@ import '../app_state.dart';
 import '../models.dart';
 import '../services/hls_proxy.dart';
 import '../pages/player_page.dart';
+import '../services/user_source_http.dart';
 import '../theme.dart';
+import 'cancellable_resolve_dialog.dart';
 import 'glass.dart';
 
 void openPlayer(
@@ -15,9 +17,24 @@ void openPlayer(
   String? externalSubtitleUrl,
   Map<String, String> externalSubtitleHeaders = const {},
 }) {
+  // v0.28.44: EVERY no-address path cross-source searches.
+  // Aggregated/catalog cards reach openPlayer directly with
+  // empty url+episodes (detail never fetched), bypassing the
+  // vod/search resolve wrappers — screenshot still showed
+  // 该内容没有可播放地址 with no search. Guard here, the
+  // single funnel all cards/tiles/hero/history/favorites use.
+  if (entry.playableEpisodes.isEmpty &&
+      !entry.isLive &&
+      !entry.isAction &&
+      entry.title.trim().isNotEmpty) {
+    _resolveThenOpen(context, entry,
+        externalSubtitleUrl: externalSubtitleUrl,
+        externalSubtitleHeaders: externalSubtitleHeaders);
+    return;
+  }
   if (entry.url.trim().isEmpty && entry.episodes.isEmpty) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('该内容没有可播放地址')));
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已搜寻其它源仍失败：该内容没有可播放地址')));
     return;
   }
   // Prewarm the local HLS proxy (playlist + first segments) in
@@ -55,6 +72,35 @@ void openPlayer(
       ),
     ),
   );
+}
+
+Future<void> _resolveThenOpen(
+  BuildContext context,
+  MediaEntry entry, {
+  String? externalSubtitleUrl,
+  Map<String, String> externalSubtitleHeaders = const {},
+}) async {
+  final state = context.read<AppState>();
+  try {
+    final full = await showCancellableResolveDialog<MediaEntry>(
+      context,
+      label: '正在获取播放地址，失败将搜寻其它源…',
+      task: () => state.resolveEntryWithCrossSource(entry),
+    );
+    if (!context.mounted || full == null) return;
+    if (full.playableEpisodes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('已搜寻其它源仍失败：没有可播放地址')));
+      return;
+    }
+    openPlayer(context, full,
+        externalSubtitleUrl: externalSubtitleUrl,
+        externalSubtitleHeaders: externalSubtitleHeaders);
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('已搜寻其它源仍失败：${humanizeNetworkError(e)}')));
+  }
 }
 
 /// Grid cell aspect (width / height) for poster cards (v0.19).

@@ -140,7 +140,7 @@ class _SearchPageState extends State<SearchPage> {
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('获取播放地址失败，可换个结果试试')));
+          .showSnackBar(SnackBar(content: Text('已搜寻其它源仍失败，可换个结果试试')));
     }
   }
 
@@ -162,30 +162,6 @@ class _SearchPageState extends State<SearchPage> {
         child: SafeArea(
           child: Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(8, 10, 16, 10),
-                child: Row(
-                  children: [
-                    if (!widget.embedded)
-                      IconButton(
-                        icon: const Icon(Icons.arrow_back_rounded),
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
-                    Expanded(
-                      child: TextField(
-                        controller: _ctrl,
-                        autofocus: !widget.embedded,
-                        onChanged: _onChanged,
-                        onSubmitted: _submit,
-                        decoration: const InputDecoration(
-                          hintText: '搜电影 / 电视剧名，跨站聚合搜索…',
-                          prefixIcon: Icon(Icons.search_rounded),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
               Expanded(
                 child: _query.trim().isEmpty
                     ? _historyView(context, state)
@@ -195,7 +171,7 @@ class _SearchPageState extends State<SearchPage> {
                     // frame. Only viewport + cacheExtent tiles
                     // exist now; scrolling builds the rest.
                     : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(16, 6, 16, 32),
+                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
                         scrollCacheExtent: ScrollCacheExtent.pixels(
                           PerfProfileService.instance.current.listCacheExtent,
                         ),
@@ -241,6 +217,30 @@ class _SearchPageState extends State<SearchPage> {
                           return MochiEmpty(message: '没找到「$_query」相关的内容');
                         },
                       ),
+              ),
+              Padding(
+                padding: EdgeInsets.fromLTRB(8, 8, 16, widget.embedded ? 84 : 12),
+                child: Row(
+                  children: [
+                    if (!widget.embedded)
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back_rounded),
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                    Expanded(
+                      child: TextField(
+                        controller: _ctrl,
+                        autofocus: !widget.embedded,
+                        onChanged: _onChanged,
+                        onSubmitted: _submit,
+                        decoration: const InputDecoration(
+                          hintText: '搜电影 / 电视剧名，跨站聚合搜索…',
+                          prefixIcon: Icon(Icons.search_rounded),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
