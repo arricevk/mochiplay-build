@@ -142,7 +142,8 @@ val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
         }
     }
 }
-tasks.named("preBuild") {
-    dependsOn(downloadAsrModel)
-    dependsOn(downloadSherpaLibs)
-}
+// TEMP BISECT: download tasks disabled to isolate CI failure
+// tasks.named("preBuild") {
+//     dependsOn(downloadAsrModel)
+//     dependsOn(downloadSherpaLibs)
+// }
