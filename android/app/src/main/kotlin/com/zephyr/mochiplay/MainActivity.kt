@@ -1,6 +1,7 @@
 package com.zephyr.mochiplay
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
@@ -481,6 +482,8 @@ class MainActivity : FlutterActivity() {
         return dir.absolutePath
     }
 
+    // Permission is checked in Dart flow via ensurePermission.
+    @SuppressLint("MissingPermission")
     private fun startVoiceRecording() {
         if (voiceRecording) return
         voiceRecording = true
