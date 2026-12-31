@@ -418,6 +418,12 @@ class _SearchPageState extends State<SearchPage> {
                           prefixIcon: const Icon(Icons.search_rounded),
                           suffixIcon: IconButton(
                             tooltip: '语音搜索',
+                            iconSize: 32,
+                            padding: const EdgeInsets.all(10),
+                            constraints: const BoxConstraints(
+                              minWidth: 56,
+                              minHeight: 56,
+                            ),
                             icon: Icon(
                               _listening
                                   ? Icons.mic_rounded
