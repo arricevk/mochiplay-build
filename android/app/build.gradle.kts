@@ -1,3 +1,6 @@
+import HttpURLConnection
+import URI
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -92,8 +95,8 @@ val downloadAsrModel = tasks.register("downloadAsrModel") {
             val dest = File(dir, local)
             if (dest.exists() && dest.length() == size) continue
             println("Downloading ASR model $remote")
-            val conn = java.net.URI(base + remote).toURL()
-                .openConnection() as java.net.HttpURLConnection
+            val conn = URI(base + remote).toURL()
+                .openConnection() as HttpURLConnection
             conn.setRequestProperty("User-Agent", "MochiPlay-CI")
             conn.inputStream.use { input ->
                 dest.outputStream().use { input.copyTo(it) }
@@ -118,10 +121,10 @@ val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
         }
         val archive = File(dir, "sherpa-arm64.tar.gz")
         println("Downloading sherpa-onnx Android arm64 native libs")
-        val conn = java.net.URI(
+        val conn = URI(
             "https://pub.dev/api/archives/" +
                 "sherpa_onnx_android_arm64-2.0.4.tar.gz"
-        ).toURL().openConnection() as java.net.HttpURLConnection
+        ).toURL().openConnection() as HttpURLConnection
         conn.setRequestProperty("User-Agent", "MochiPlay-CI")
         conn.inputStream.use { input ->
             archive.outputStream().use { input.copyTo(it) }
