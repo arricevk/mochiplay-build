@@ -183,7 +183,12 @@ class _SearchPageState extends State<SearchPage> {
     setState(() => _listening = false);
     if (text == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('没听清或本机无语音识别，可打字搜索')),
+        SnackBar(
+          content: Text(
+            VoiceSearch.lastError ?? '没听清，可打字搜索',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
       );
       return;
     }

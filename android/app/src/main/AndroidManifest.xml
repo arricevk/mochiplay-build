@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <!-- v0.28.52 voice search: direct domestic RecognitionService -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <application
         android:label="MochiPlay"
         android:allowBackup="false"
@@ -72,8 +74,8 @@
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
         </intent>
-        <!-- v0.28.49 voice search: system speech recognizer UI
-             (RecognizerIntent; no RECORD_AUDIO needed). -->
+        <!-- v0.28.52 voice search: enumerate RecognitionService
+             providers, domestic first, Google excluded. -->
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH"/>
         </intent>
