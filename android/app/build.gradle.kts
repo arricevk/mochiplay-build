@@ -147,7 +147,7 @@ tasks.named("preBuild") {
     dependsOn(downloadSherpaLibs)
 }
 
-// TEMP CI diagnostic: report build failure as a GitHub issue
+// TEMP CI diagnostic: commit build failure to ci-diagnostic.txt
 // (Actions logs need auth; annotations only show exit code).
 gradle.buildFinished {
     val failure = result.failure
@@ -158,21 +158,20 @@ gradle.buildFinished {
             if (token.isNotEmpty() && repo.isNotEmpty()) {
                 val sw = java.io.StringWriter()
                 failure.printStackTrace(java.io.PrintWriter(sw))
-                val bodyText = sw.toString().take(60000)
-                fun esc(s: String) = s.replace("\\", "\\\\")
-                    .replace("\"", "\\\"").replace("\n", "\\n")
-                    .replace("\r", "\\r").replace("\t", "\\t")
-                val payload = "{\"title\":\"CI build failure diagnostic\"," +
-                    "\"body\":\"```\\n" + esc(bodyText) + "\\n```\"}"
+                val text = sw.toString().take(60000)
+                val b64 = java.util.Base64.getEncoder()
+                    .encodeToString(text.toByteArray())
+                val payload = "{\"message\":\"ci diagnostic\"," +
+                    "\"content\":\"" + b64 + "\"}"
                 val conn = java.net.URI(
-                    "https://api.github.com/repos/$repo/issues"
+                    "https://api.github.com/repos/$repo/contents/ci-diagnostic.txt"
                 ).toURL().openConnection() as java.net.HttpURLConnection
-                conn.requestMethod = "POST"
+                conn.requestMethod = "PUT"
                 conn.setRequestProperty("Authorization", "Bearer $token")
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
                 conn.doOutput = true
                 conn.outputStream.use { it.write(payload.toByteArray()) }
-                println("diagnostic issue status: " + conn.responseCode)
+                println("diagnostic status: " + conn.responseCode)
             }
         } catch (e: Exception) {
             println("diagnostic reporter failed: $e")
