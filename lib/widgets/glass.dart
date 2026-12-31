@@ -224,7 +224,6 @@ void notePosterFailure(String url, {DateTime? now}) {
   }
 }
 
-
 /// Poster download concurrency gate (v0.28.56): a fast scroll
 /// used to fire every visible + cacheExtent poster at once,
 /// competing with playback/detail traffic for sockets and
@@ -287,14 +286,27 @@ class _PosterImageState extends State<PosterImage> {
   bool _granted = false;
   Completer<void>? _waiter;
 
-  int get _cacheWidth {
-    final profile = PerfProfileService.instance.current;
-    return widget.decodeWidth > 400
-        ? profile.heroDecodeWidth
-        : (widget.decodeWidth < profile.posterDecodeWidth
-              ? widget.decodeWidth
-              : profile.posterDecodeWidth);
-  }
+  /// Layout width (dp) from the last build, for decode sizing.
+  double? _layoutWidthDp;
+
+  /// Decode width (v0.28.57 海报解码降采样): sized from the
+  /// actual layout width × DPR (quantized to 32px steps so
+  /// small resizes don't mint new cache variants), clamped by
+  /// both the caller's request and the tier cap. Previously
+  /// every grid poster decoded at the tier cap (260/160) even
+  /// when shown ~90dp wide, and small tiles at their fixed
+  /// request regardless of DPR. Unknown layout (first frame,
+  /// unbounded) falls back to the old fixed-request rule.
+  int get _cacheWidth => PerfProfileService.instance.current.sizedDecodeWidth(
+    requested: widget.decodeWidth,
+    layoutWidthDp: _layoutWidthDp,
+    devicePixelRatio: WidgetsBinding
+        .instance
+        .platformDispatcher
+        .views
+        .firstOrNull
+        ?.devicePixelRatio,
+  );
 
   ImageProvider get _provider =>
       ResizeImage(NetworkImage(widget.url!), width: _cacheWidth);
@@ -405,22 +417,27 @@ class _PosterImageState extends State<PosterImage> {
     if (widget.url == null || widget.url!.isEmpty) return placeholder;
     if (posterRecentlyFailed(widget.url!)) return placeholder;
     if (!_granted) return placeholder;
-    return Image(
-      image: _provider,
-      fit: BoxFit.cover,
-      gaplessPlayback: true,
-      filterQuality: FilterQuality.low,
-      errorBuilder: (_, _, _) {
-        notePosterFailure(widget.url!);
-        _onLoaded();
-        return placeholder;
-      },
-      loadingBuilder: (context, child, progress) {
-        if (progress == null) {
-          _onLoaded();
-          return child;
-        }
-        return placeholder;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        _layoutWidthDp = constraints.maxWidth;
+        return Image(
+          image: _provider,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.low,
+          errorBuilder: (_, _, _) {
+            notePosterFailure(widget.url!);
+            _onLoaded();
+            return placeholder;
+          },
+          loadingBuilder: (context, child, progress) {
+            if (progress == null) {
+              _onLoaded();
+              return child;
+            }
+            return placeholder;
+          },
+        );
       },
     );
   }

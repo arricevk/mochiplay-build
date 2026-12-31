@@ -49,6 +49,10 @@ class _HomeTabState extends State<HomeTab> {
   bool _memoSiteHomeHide = false;
   List<AggregatedEntry> _memoSiteItems = const [];
 
+  /// Identity of the site-home list already idle-prefetched
+  /// (v0.28.57), so rebuilds don't reschedule.
+  List<AggregatedEntry>? _idlePrefetchedFor;
+
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
@@ -85,6 +89,18 @@ class _HomeTabState extends State<HomeTab> {
         if (mounted) state.ensureSiteHome();
       });
     }
+    // Idle detail prefetch (v0.28.57): once site-home settles,
+    // warm only the first entry's detail in the background
+    // zone (yields to interactive jar calls). Bounded to one
+    // entry per list identity — background chains competing
+    // with the user caused the v0.28.37 picker lag.
+    if (siteItems.isNotEmpty && !identical(siteItems, _idlePrefetchedFor)) {
+      _idlePrefetchedFor = siteItems;
+      final first = siteItems.first.representative;
+      Future<void>.delayed(const Duration(seconds: 4), () {
+        if (mounted) state.prefetchEntryDetail(first, idle: true);
+      });
+    }
     return CustomScrollView(
       scrollCacheExtent: ScrollCacheExtent.pixels(
         PerfProfileService.instance.current.listCacheExtent,
@@ -115,7 +131,9 @@ class _HomeTabState extends State<HomeTab> {
                   siteItems[i],
                   open: (entry) async {
                     try {
-                      final full = await state.resolveEntryWithCrossSource(entry);
+                      final full = await state.resolveEntryWithCrossSource(
+                        entry,
+                      );
                       if (context.mounted) openPlayer(context, full);
                     } catch (e) {
                       if (context.mounted) {

@@ -236,6 +236,29 @@ class PerfProfile {
   /// Clamp a caller's fixed decode-width request to this tier
   /// (the rule glass.dart PosterImage applies inline today:
   /// requests above 400 are hero-class, the rest poster-class).
+  /// Layout-aware decode width (v0.28.57): the smaller of the
+  /// caller's [requested] width and layout×DPR, both clamped
+  /// to the tier cap, quantized up to 32px steps so small
+  /// resizes don't mint new image-cache variants. Unknown
+  /// layout falls back to the clamped request.
+  int sizedDecodeWidth({
+    required int requested,
+    required double? layoutWidthDp,
+    required double? devicePixelRatio,
+  }) {
+    final hero = requested > 400;
+    final cap = hero ? heroDecodeWidth : posterDecodeWidth;
+    final req = requested < cap ? requested : cap;
+    final w = layoutWidthDp;
+    if (w == null || !w.isFinite || w <= 0) return req;
+    final byLayout = hero
+        ? heroDecodeWidthFor(w, devicePixelRatio ?? 2)
+        : posterDecodeWidthFor(w, devicePixelRatio ?? 2);
+    final sized = byLayout < req ? byLayout : req;
+    final quantized = ((sized + 31) ~/ 32) * 32;
+    return quantized < req ? quantized : req;
+  }
+
   int clampDecodeWidth(int requested) {
     if (requested <= 0) return posterDecodeWidth;
     final cap = requested > 400 ? heroDecodeWidth : posterDecodeWidth;

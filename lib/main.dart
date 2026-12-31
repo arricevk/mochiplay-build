@@ -19,6 +19,7 @@ import 'services/perf_profile.dart';
 import 'services/playback_manager.dart';
 import 'services/site_engine.dart';
 import 'services/store.dart';
+import 'settings.dart' show ThemeStyle;
 import 'theme.dart';
 
 Future<void> main() async {
@@ -204,15 +205,26 @@ class MochiPlayApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
-    final dark = state.darkMode;
+    // v0.28.57 状态保留： root used to watch all of AppState, so
+    // every notify (health verdicts, history, screening…) rebuilt
+    // MaterialApp + shell + every visited tab. Select only the
+    // four values the root actually renders from; tabs keep
+    // their own subscriptions and state.
+    final dark = context.select<AppState, bool>((s) => s.darkMode);
+    final fontScale = context.select<AppState, double>(
+      (s) => s.settings.fontScale,
+    );
+    final themeStyle = context.select<AppState, ThemeStyle>(
+      (s) => s.settings.themeStyle,
+    );
+    final smooth = context.select<AppState, bool>(
+      (s) => smoothVisualsEnabled(s.settings),
+    );
     return MaterialApp(
       builder: (context, child) {
         final mq = MediaQuery.of(context);
         return MediaQuery(
-          data: mq.copyWith(
-            textScaler: TextScaler.linear(state.settings.fontScale),
-          ),
+          data: mq.copyWith(textScaler: TextScaler.linear(fontScale)),
           child: child ?? const SizedBox.shrink(),
         );
       },
@@ -241,16 +253,8 @@ class MochiPlayApp extends StatelessWidget {
           },
         ),
       ],
-      theme: mochiTheme(
-        dark: false,
-        style: state.settings.themeStyle,
-        smooth: smoothVisualsEnabled(state.settings),
-      ),
-      darkTheme: mochiTheme(
-        dark: true,
-        style: state.settings.themeStyle,
-        smooth: smoothVisualsEnabled(state.settings),
-      ),
+      theme: mochiTheme(dark: false, style: themeStyle, smooth: smooth),
+      darkTheme: mochiTheme(dark: true, style: themeStyle, smooth: smooth),
       themeMode: dark ? ThemeMode.dark : ThemeMode.light,
       home: const _Shell(),
     );
@@ -336,25 +340,32 @@ class _ShellState extends State<_Shell> {
     setState(() => _index = i);
   }
 
+  /// Tab widget instances cached for the shell's lifetime
+  /// (v0.28.57): recreating them on every shell rebuild made
+  /// identical-widget short-circuiting impossible. Combined
+  /// with IndexedStack keep-alive, switching tabs now neither
+  /// reloads data nor resets scroll/state, and hidden tabs
+  /// get TickerMode off so their animations stop ticking.
+  late final List<Widget> _pages = [
+    HomeTab(
+      onGoVod: () => _go(1),
+      onGoLive: () => _go(2),
+      onGoSources: () => _go(4),
+      onGoMine: () => _go(5),
+    ),
+    VodTab(
+      onGoSources: () => _go(4),
+      swipeRegistrar: (handler) => _vodSwipeHandler = handler,
+    ),
+    LiveTab(onGoSources: () => _go(3)),
+    const SearchPage(embedded: true),
+    const SourcesTab(),
+    const MineTab(),
+  ];
 
   @override
   Widget build(BuildContext context) {
-    final pages = [
-      HomeTab(
-        onGoVod: () => _go(1),
-        onGoLive: () => _go(2),
-        onGoSources: () => _go(4),
-        onGoMine: () => _go(5),
-      ),
-      VodTab(
-        onGoSources: () => _go(4),
-        swipeRegistrar: (handler) => _vodSwipeHandler = handler,
-      ),
-      LiveTab(onGoSources: () => _go(3)),
-      const SearchPage(embedded: true),
-      const SourcesTab(),
-      const MineTab(),
-    ];
+    final pages = _pages;
     return Scaffold(
       body: Listener(
         behavior: HitTestBehavior.translucent,
@@ -374,7 +385,10 @@ class _ShellState extends State<_Shell> {
                 children: [
                   for (var i = 0; i < pages.length; i++)
                     if (_visited.contains(i))
-                      RepaintBoundary(child: pages[i])
+                      TickerMode(
+                        enabled: i == _index,
+                        child: RepaintBoundary(child: pages[i]),
+                      )
                     else
                       const SizedBox.shrink(),
                 ],

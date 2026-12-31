@@ -1,7 +1,7 @@
 name: mochiplay
 description: "MochiPlay — a cute, glassy open-source player for your own subscriptions and web streams."
 publish_to: 'none'
-version: 0.28.56+2084
+version: 0.28.57+2085
 
 environment:
   sdk: ^3.14.4
