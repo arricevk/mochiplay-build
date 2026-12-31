@@ -107,6 +107,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         installNativeCrashLog()
+        checkVoiceStageMarker()
         logPreviousExitReason()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "mochiplay/pip")
             .setMethodCallHandler { call, result ->
@@ -211,6 +212,25 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "ensurePermission" -> ensureRecordPermission(result)
+                "stage" -> {
+                    // Breadcrumb before each native-risky voice
+                    // step; a sherpa abort cannot be caught in
+                    // Dart, so the marker names the crash stage
+                    // on next launch (see checkVoiceStageMarker).
+                    val stage = call.arguments as? String ?: ""
+                    try {
+                        val f = File(filesDir, "voice_stage.txt")
+                        if (stage.isEmpty()) f.delete()
+                        else f.writeText(stage)
+                    } catch (_: Throwable) {
+                    }
+                    if (stage.isNotEmpty()) {
+                        NativeErrorLog.append(
+                            codeCacheDir, "VoiceStage", stage
+                        )
+                    }
+                    result.success(null)
+                }
                 "copyModel" -> {
                     Thread {
                         try {
@@ -463,22 +483,58 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    /** If the previous process died mid-voice (native abort in
+     * sherpa/recording), the stage marker survives; log it so
+     * 设置 → 错误日志 names the exact crash stage. */
+    private fun checkVoiceStageMarker() {
+        try {
+            val f = File(filesDir, "voice_stage.txt")
+            val stage = if (f.exists()) f.readText().trim() else ""
+            if (stage.isNotEmpty()) {
+                NativeErrorLog.append(
+                    codeCacheDir,
+                    "VoiceCrashStage",
+                    "上次语音闪退阶段=$stage"
+                )
+                f.delete()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun copyAsrModelAssets(): String {
         val dir = File(filesDir, "asr")
         dir.mkdirs()
+        // Exact sizes where known; decoder is float32 upstream
+        // (encoder/joiner int8), size checked as a floor only.
         val expected = mapOf(
             "encoder.int8.onnx" to 21621684L,
-            "decoder.int8.onnx" to 1888682L,
+            "decoder.onnx" to -1000000L,
             "joiner.int8.onnx" to 1795562L,
             "tokens.txt" to 48697L
         )
         for ((name, size) in expected) {
             val dest = File(dir, name)
-            if (dest.exists() && dest.length() == size) continue
-            assets.open("asr/$name").use { input ->
-                dest.outputStream().use { input.copyTo(it) }
+            val ok = if (size > 0) {
+                dest.exists() && dest.length() == size
+            } else {
+                dest.exists() && dest.length() > -size
             }
-            check(dest.length() == size) { "$name 大小不对" }
+            if (ok) continue
+            // Atomic copy: a crash mid-copy must not leave a
+            // truncated model that sherpa aborts on next time.
+            val tmp = File(dir, "$name.tmp")
+            assets.open("asr/$name").use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+            }
+            val tmpOk = if (size > 0) {
+                tmp.length() == size
+            } else {
+                tmp.length() > -size
+            }
+            check(tmpOk) { "$name 大小不对" }
+            if (dest.exists()) dest.delete()
+            check(tmp.renameTo(dest)) { "$name 复制失败" }
         }
         return dir.absolutePath
     }

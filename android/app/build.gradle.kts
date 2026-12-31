@@ -77,8 +77,10 @@ dependencies {
 val asrModelFiles = mapOf(
     "encoder.int8.onnx" to
         ("encoder-epoch-99-avg-1.int8.onnx" to 21621684L),
-    "decoder.int8.onnx" to
-        ("decoder-epoch-99-avg-1.int8.onnx" to 1888682L),
+    // Upstream zh-14M config: encoder/joiner int8, decoder
+    // float32. Size 0 = no exact check (float decoder).
+    "decoder.onnx" to
+        ("decoder-epoch-99-avg-1.onnx" to 0L),
     "joiner.int8.onnx" to
         ("joiner-epoch-99-avg-1.int8.onnx" to 1795562L),
     "tokens.txt" to ("tokens.txt" to 48697L)
@@ -93,7 +95,9 @@ val downloadAsrModel = tasks.register("downloadAsrModel") {
         for ((local, remoteAndSize) in asrModelFiles) {
             val (remote, size) = remoteAndSize
             val dest = File(dir, local)
-            if (dest.exists() && dest.length() == size) continue
+            if (dest.exists() &&
+                (if (size > 0) dest.length() == size
+                 else dest.length() > 1000000)) continue
             println("Downloading ASR model $remote")
             val conn = URI(base + remote).toURL()
                 .openConnection() as HttpURLConnection
@@ -101,7 +105,10 @@ val downloadAsrModel = tasks.register("downloadAsrModel") {
             conn.inputStream.use { input ->
                 dest.outputStream().use { input.copyTo(it) }
             }
-            check(dest.length() == size) {
+            check(
+                if (size > 0) dest.length() == size
+                else dest.length() > 1000000
+            ) {
                 "ASR model $local size mismatch: ${dest.length()} != $size"
             }
         }

@@ -40,22 +40,24 @@ class VoiceSearch {
     if (dirPath.isEmpty) {
       throw StateError('无法准备离线语音模型');
     }
+    await _stage('initBindings');
     if (!_bindingsReady) {
       sherpa.initBindings();
       _bindingsReady = true;
     }
+    await _stage('createRecognizer');
     final recognizer = sherpa.OnlineRecognizer(
       sherpa.OnlineRecognizerConfig(
         model: sherpa.OnlineModelConfig(
           transducer: sherpa.OnlineTransducerModelConfig(
             encoder: '$dirPath/encoder.int8.onnx',
-            decoder: '$dirPath/decoder.int8.onnx',
+            decoder: '$dirPath/decoder.onnx',
             joiner: '$dirPath/joiner.int8.onnx',
           ),
           tokens: '$dirPath/tokens.txt',
           numThreads: 2,
           debug: false,
-          modelType: 'zipformer2',
+          modelType: 'zipformer',
         ),
         enableEndpoint: true,
         rule1MinTrailingSilence: 2.4,
@@ -94,6 +96,7 @@ class VoiceSearch {
       }
       final recognizer = await _ensureRecognizer(onStatusFn);
       if (_pending != completer) return await completer.future;
+      await _stage('createStream');
       final stream = recognizer.createStream();
       _stream = stream;
       onStatusFn('正在听…说出片名');
@@ -124,6 +127,7 @@ class VoiceSearch {
           _complete(null);
         },
       );
+      await _stage('recording');
       await _channel.invokeMethod<void>('startRecording');
       _maxTimer = Timer(const Duration(seconds: 15), () {
         _complete(_partial.isEmpty ? null : _partial);
@@ -156,7 +160,14 @@ class VoiceSearch {
     if (!completer.isCompleted) completer.complete(text);
   }
 
+  static Future<void> _stage(String stage) async {
+    try {
+      await _channel.invokeMethod<void>('stage', stage);
+    } catch (_) {}
+  }
+
   static void _cleanup() {
+    _stage('');
     _pending = null;
     _maxTimer?.cancel();
     _maxTimer = null;
