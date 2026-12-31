@@ -3,8 +3,6 @@ package com.zephyr.mochiplay
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
-import android.app.AlertDialog
-import android.content.ComponentName
 import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.ApplicationExitInfo
 import android.app.PictureInPictureParams
@@ -18,14 +16,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
-import android.speech.RecognitionListener
-import android.speech.RecognitionService
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.util.Rational
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.PrintWriter
@@ -43,12 +41,9 @@ class MainActivity : FlutterActivity() {
     private var pendingSafCreateText: String? = null
     private var pendingSafOpenResult: MethodChannel.Result? = null
     private var pendingVoiceResult: MethodChannel.Result? = null
-    private var voiceRecognizer: SpeechRecognizer? = null
-    private var voiceDialog: AlertDialog? = null
-    private var voiceCandidates: List<ComponentName> = emptyList()
-    private var voiceCandidateIndex: Int = 0
-    private var voiceAllPackages: List<String> = emptyList()
-    private var voiceTimeout: Runnable? = null
+    private var voiceAudioSink: EventChannel.EventSink? = null
+    @Volatile private var voiceRecording = false
+    private var voiceRecordThread: Thread? = null
     private var perfChannel: MethodChannel? = null
 
     /** SAF / file-picker IO off the main thread (v0.24): reading a
@@ -202,17 +197,48 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
-        // v0.28.49: voice search via the system recognizer UI
-        // (RecognizerIntent; no RECORD_AUDIO permission).
+        // v0.28.53: offline voice search. Dart runs the bundled
+        // sherpa-onnx zh-14M model; native only handles the mic
+        // permission, the model directory, and streaming 16 kHz
+        // mono PCM16 to Dart. No system recognizer (the phone
+        // has no domestic RecognitionService and Google speech
+        // needs a VPN), no native dialog.
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "mochiplay/voice_search"
         ).setMethodCallHandler { call, result ->
             when (call.method) {
-                "recognize" -> recognizeSpeech(result)
+                "ensurePermission" -> ensureRecordPermission(result)
+                "modelDir" -> result.success(
+                    File(filesDir, "asr").absolutePath
+                )
+                "startRecording" -> {
+                    startVoiceRecording()
+                    result.success(null)
+                }
+                "stopRecording" -> {
+                    stopVoiceRecording()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "mochiplay/voice_audio"
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(
+                arguments: Any?,
+                events: EventChannel.EventSink?
+            ) {
+                voiceAudioSink = events
+            }
+
+            override fun onCancel(arguments: Any?) {
+                voiceAudioSink = null
+                stopVoiceRecording()
+            }
+        })
         // v0.18: SAF file export/import/share (config JSON, error
         // log) so large payloads never ride the clipboard.
         MethodChannel(
@@ -387,32 +413,25 @@ class MainActivity : FlutterActivity() {
     }
 
     /**
-     * Voice search (v0.28.52): enumerate on-device
-     * RecognitionService providers and drive a domestic one
-     * (Honor/Huawei/iFlytek/Baidu/...) directly via
-     * SpeechRecognizer. The previous ACTION_RECOGNIZE_SPEECH
-     * intent silently picked Google, which needs a VPN in
-     * mainland China ("未连接到网络"). Google packages are
-     * excluded; a network/client error on one provider falls
-     * through to the next. When only Google exists we say so
-     * and list what was found instead of opening Google.
+     * Offline voice search (v0.28.53): permission + raw PCM
+     * capture for the bundled sherpa-onnx model in Dart.
      */
-    private fun recognizeSpeech(result: MethodChannel.Result) {
+    private fun ensureRecordPermission(result: MethodChannel.Result) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(true)
+            return
+        }
         if (pendingVoiceResult != null) {
-            result.error("busy", "语音识别已打开", null)
+            result.success(false)
             return
         }
         pendingVoiceResult = result
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(
-                arrayOf(Manifest.permission.RECORD_AUDIO),
-                REQUEST_RECORD_AUDIO
-            )
-            return
-        }
-        startVoiceRecognition()
+        requestPermissions(
+            arrayOf(Manifest.permission.RECORD_AUDIO),
+            REQUEST_RECORD_AUDIO
+        )
     }
 
     override fun onRequestPermissionsResult(
@@ -423,226 +442,73 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQUEST_RECORD_AUDIO) return
         val result = pendingVoiceResult ?: return
-        if (grantResults.firstOrNull() ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            startVoiceRecognition()
-        } else {
-            pendingVoiceResult = null
-            result.error(
-                "permission_denied",
-                "语音搜索需要录音权限，请在系统设置里允许 MochiPlay 使用麦克风",
-                null
-            )
-        }
-    }
-
-    private fun voicePriority(packageName: String): Int {
-        val domestic = listOf(
-            "com.hihonor", "com.huawei", "com.iflytek",
-            "com.baidu", "com.sogou", "com.tencent",
-            "com.xiaomi", "com.miui", "com.oppo",
-            "com.coloros", "com.vivo", "com.bbk",
-            "com.samsung", "com.meizu", "com.oneplus",
-            "com.realme", "com.nubia", "com.zte"
+        pendingVoiceResult = null
+        result.success(
+            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
         )
-        val idx = domestic.indexOfFirst { packageName.startsWith(it) }
-        return if (idx >= 0) idx else domestic.size
     }
 
-    private fun startVoiceRecognition() {
-        val result = pendingVoiceResult ?: return
-        val services = try {
-            @Suppress("DEPRECATION")
-            packageManager.queryIntentServices(
-                Intent(RecognitionService.SERVICE_INTERFACE), 0
+    private fun startVoiceRecording() {
+        if (voiceRecording) return
+        voiceRecording = true
+        voiceRecordThread = Thread {
+            val sampleRate = 16000
+            val minBuffer = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
             )
-        } catch (_: Exception) {
-            emptyList()
-        }
-        val activities = try {
-            @Suppress("DEPRECATION")
-            packageManager.queryIntentActivities(
-                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH), 0
-            )
-        } catch (_: Exception) {
-            emptyList()
-        }
-        voiceAllPackages = (
-            services.map { it.serviceInfo.packageName } +
-                activities.map { it.activityInfo.packageName }
-            ).distinct().sorted()
-        voiceCandidates = services
-            .map {
-                ComponentName(
-                    it.serviceInfo.packageName, it.serviceInfo.name
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuffer, sampleRate * 2)
                 )
-            }
-            .filter { !it.packageName.startsWith("com.google") }
-            .distinct()
-            .sortedWith(
-                compareBy(
-                    { voicePriority(it.packageName) },
-                    { it.packageName }
-                )
-            )
-        if (voiceCandidates.isEmpty()) {
-            pendingVoiceResult = null
-            val found = if (voiceAllPackages.isEmpty()) {
-                "未枚举到任何语音服务"
-            } else {
-                "本机语音服务：${voiceAllPackages.joinToString("、")}"
-            }
-            result.error(
-                "no_domestic_recognizer",
-                "本机只有 Google 语音（需开梯子），或荣耀语音未开放给第三方。" +
-                    "可装讯飞输入法等国内语音后再试。$found",
+            } catch (_: Exception) {
                 null
-            )
-            return
-        }
-        voiceCandidateIndex = 0
-        tryVoiceCandidate()
-    }
-
-    private fun tryVoiceCandidate() {
-        val result = pendingVoiceResult ?: return
-        if (voiceCandidateIndex >= voiceCandidates.size) {
-            finishVoiceError(
-                "国内语音服务都连不上（已试 " +
-                    voiceCandidates.joinToString("、") { it.packageName } +
-                    "）。本机语音服务：" +
-                    voiceAllPackages.joinToString("、")
-            )
-            return
-        }
-        val component = voiceCandidates[voiceCandidateIndex]
-        val recognizer = try {
-            SpeechRecognizer.createSpeechRecognizer(this, component)
-        } catch (e: Exception) {
-            voiceCandidateIndex++
-            tryVoiceCandidate()
-            return
-        }
-        voiceRecognizer = recognizer
-        showVoiceDialog(component.packageName, "正在听…说出片名")
-        val timeout = Runnable {
-            // A hung provider must not trap the user: move on.
-            voiceCandidateIndex++
-            destroyVoiceRecognizer()
-            tryVoiceCandidate()
-        }
-        voiceTimeout = timeout
-        mainHandler.postDelayed(timeout, 15000)
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                voiceDialog?.setMessage("识别中…")
             }
-            override fun onError(error: Int) {
-                val retryable = error ==
-                    SpeechRecognizer.ERROR_NETWORK ||
-                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
-                    error == SpeechRecognizer.ERROR_CLIENT ||
-                    error == SpeechRecognizer.ERROR_SERVER ||
-                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                    error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
-                destroyVoiceRecognizer()
-                if (retryable &&
-                    voiceCandidateIndex + 1 < voiceCandidates.size
-                ) {
-                    voiceCandidateIndex++
-                    tryVoiceCandidate()
-                } else if (retryable) {
-                    finishVoiceError(
-                        "国内语音服务连不上（${component.packageName} " +
-                            "错误码 $error）。本机语音服务：" +
-                            voiceAllPackages.joinToString("、")
+            if (recorder == null ||
+                recorder.state != AudioRecord.STATE_INITIALIZED
+            ) {
+                recorder?.release()
+                voiceRecording = false
+                mainHandler.post {
+                    voiceAudioSink?.error(
+                        "record_failed", "麦克风初始化失败", null
                     )
-                } else {
-                    // No match / speech timeout: nothing heard.
-                    finishVoice(null)
                 }
+                return@Thread
             }
-            override fun onResults(results: Bundle?) {
-                val text = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                destroyVoiceRecognizer()
-                finishVoice(text)
-            }
-            override fun onPartialResults(partialResults: Bundle?) {
-                val text = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                if (!text.isNullOrBlank()) {
-                    voiceDialog?.setMessage("正在听…$text")
+            try {
+                recorder.startRecording()
+                val buffer = ByteArray(3200) // 100 ms of PCM16
+                while (voiceRecording) {
+                    val read = recorder.read(buffer, 0, buffer.size)
+                    if (read > 0) {
+                        val chunk = buffer.copyOf(read)
+                        mainHandler.post { voiceAudioSink?.success(chunk) }
+                    } else if (read < 0) {
+                        break
+                    }
                 }
+            } catch (_: Exception) {
+                // Stopped or mic taken by another app; Dart times out.
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                recorder.release()
+                voiceRecording = false
             }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-            )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        }
-        try {
-            recognizer.startListening(intent)
-        } catch (e: Exception) {
-            destroyVoiceRecognizer()
-            voiceCandidateIndex++
-            tryVoiceCandidate()
-        }
+        }.apply { isDaemon = true; start() }
     }
 
-    private fun showVoiceDialog(packageName: String, message: String) {
-        voiceDialog?.dismiss()
-        voiceDialog = AlertDialog.Builder(this)
-            .setTitle("语音搜索（$packageName）")
-            .setMessage(message)
-            .setNegativeButton("取消") { _, _ ->
-                destroyVoiceRecognizer()
-                finishVoice(null)
-            }
-            .setOnCancelListener {
-                destroyVoiceRecognizer()
-                finishVoice(null)
-            }
-            .show()
-    }
-
-    private fun destroyVoiceRecognizer() {
-        voiceTimeout?.let { mainHandler.removeCallbacks(it) }
-        voiceTimeout = null
-        try {
-            voiceRecognizer?.cancel()
-            voiceRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
-        voiceRecognizer = null
-    }
-
-    private fun finishVoice(text: String?) {
-        val result = pendingVoiceResult ?: return
-        pendingVoiceResult = null
-        voiceDialog?.dismiss()
-        voiceDialog = null
-        result.success(text)
-    }
-
-    private fun finishVoiceError(message: String) {
-        val result = pendingVoiceResult ?: return
-        pendingVoiceResult = null
-        voiceDialog?.dismiss()
-        voiceDialog = null
-        result.error("voice_failed", message, null)
+    private fun stopVoiceRecording() {
+        voiceRecording = false
+        voiceRecordThread = null
     }
 
     private fun pickFile(result: MethodChannel.Result) {
@@ -859,9 +725,7 @@ class MainActivity : FlutterActivity() {
         pendingSafCreateText = null
         pendingSafOpenResult = null
         pendingVoiceResult = null
-        destroyVoiceRecognizer()
-        voiceDialog?.dismiss()
-        voiceDialog = null
+        stopVoiceRecording()
         for (pending in pendings) {
             try {
                 pending.error("destroyed", "页面已关闭，操作已取消", null)

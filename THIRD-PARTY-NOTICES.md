@@ -33,3 +33,11 @@ MIT。本清单记录的借鉴限于互操作接口事实与行为结论，代�
 
 OpenList 为 AGPL-3.0；上表借鉴同样限于互操作接口事实（域名、路径、
 字段名、请求头、签名算法参数），代码为自行实现，未复制上游代码。
+
+## 离线语音识别（v0.28.53）
+
+- sherpa-onnx（k2-fsa/sherpa-onnx，Apache-2.0）：Flutter 包
+  `sherpa_onnx` 2.0.4 及其 Android arm64 原生库，随包分发。
+- 中文流式模型 `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`
+  int8 版（encoder/decoder/joiner/tokens，约 25 MB，Apache-2.0），
+  置于 `assets/asr/`，首次使用复制到应用 filesDir 后离线运行。

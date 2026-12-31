@@ -49,3 +49,6 @@ app.*.map.json
 dist/
 
 /android/build/
+
+# Offline ASR model binaries (fetched by tools/restore_assets.py)
+assets/asr/
