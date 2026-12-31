@@ -406,7 +406,9 @@ class _SourceCardState extends State<_SourceCard> {
     final state = context.watch<AppState>();
     final refreshing = state.refreshing.contains(source.id);
     final updated = source.lastUpdated;
+    final isCurrent = state.isCurrentSource(source.id);
     return GlassCard(
+      highlighted: isCurrent,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -431,14 +433,52 @@ class _SourceCardState extends State<_SourceCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      source.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 16,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            source.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 16,
+                            ),
+                          ),
+                        ),
+                        if (isCurrent) ...[
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE50914),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.check_rounded,
+                                  size: 13,
+                                  color: Colors.white,
+                                ),
+                                SizedBox(width: 3),
+                                Text(
+                                  '当前源',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Text(
@@ -570,6 +610,29 @@ class _SourceCardState extends State<_SourceCard> {
                   '仓库选择（已启用 ${source.enabledWarehouses.length}'
                   '/${source.warehouses.length}）',
                 ),
+              ),
+            ),
+          ],
+          if (!isCurrent && state.siteCountForSource(source.id) > 0) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  final messenger = ScaffoldMessenger.of(context);
+                  final site = await state.selectSource(source);
+                  messenger.showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        site == null
+                            ? '「${source.name}」暂无可用站点'
+                            : '已切换到「${source.name}」· ${site.name}',
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.swap_horiz_rounded, size: 16),
+                label: const Text('设为当前源'),
               ),
             ),
           ],

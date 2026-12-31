@@ -16,6 +16,7 @@ import '../models.dart';
 import '../parsers/header_utils.dart';
 import '../parsers/url_normalizer.dart';
 import '../settings.dart';
+import '../services/header_retry.dart';
 import '../services/dlna.dart';
 import '../services/download_service.dart';
 import '../services/error_log.dart';
@@ -2175,6 +2176,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   /// together they looped source switching forever.)
   bool _recovering = false;
   bool _crossSearchDone = false;
+
+  /// Local header retry (v0.28.49, AI removed): on 403/401
+  /// anti-hotlink rejections, retry with up to two alternate
+  /// UA/Referer variants before the cross-source ladder.
+  Map<String, String>? _headerOverride;
+  int _headerVariantIndex = 0;
   RecoverySession _recovery = RecoverySession();
   final List<String> _recoveryNotes = [];
 
@@ -2351,6 +2358,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   DateTime? _lastHistorySaveAt;
   int _lastHistorySaveMs = -1;
   int _openSeq = 0;
+
+  /// Last applied mpv property signature (v0.28.48): reopen /
+  /// episode switch with identical settings skips ~25 platform
+  /// round trips on the first-frame path.
+  String? _lastMpvSignature;
+  bool _everOpened = false;
   Duration? _dragTarget;
   final List<StreamSubscription<dynamic>> _subs = [];
 
@@ -2622,6 +2635,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   void _resetRecoverySession() {
     _recovery = RecoverySession();
     _crossSearchDone = false;
+    _headerOverride = null;
+    _headerVariantIndex = 0;
     _handledErrorFingerprints.clear();
     _recoveryNotes.clear();
     _parseFailureNotes.clear();
@@ -3225,6 +3240,22 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (_lines.length > 1 || lineCount > 1) {
       PlaybackFallbackStats.recordFailure(FallbackStage.alternateLine);
     }
+    // 1.4) Local header retry (v0.28.49): 403/401 anti-hotlink
+    // rejections retry with alternate UA/Referer variants
+    // (desktop UA + origin Referer, then TV UA + no Referer)
+    // before cross-source search. Deterministic, no network
+    // diagnosis. Each variant once per round.
+    if (!reopenFutile &&
+        _headerVariantIndex < 2 &&
+        isHeaderRetryableError(e)) {
+      _headerOverride = headerRetryVariants(_currentUrl)[_headerVariantIndex];
+      _headerVariantIndex++;
+      _noteRecoveryReason('改请求头', e);
+      if (!_recoveryNotes.contains('改请求头')) _recoveryNotes.add('改请求头');
+      _showHint('源站拒绝访问，换请求头重试（$_headerVariantIndex/2）…');
+      _openCurrent(resume: true, keepLine: true, forceProxyRefresh: true);
+      return;
+    }
     // 1.5) ANY playback failure (v0.28.42 user rule: 影片无法
     // 播放一律搜寻其它源）: aggregate-search other sources
     // before parses/soft-decode/reconnect. On a miss the
@@ -3508,15 +3539,17 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (!_recoveryNotes.contains('跨站兜底')) _recoveryNotes.add('跨站兜底');
     final fromSiteKey = entry.siteKey;
     final title = entry.title;
-    _showHint('播放失败，正在聚合搜寻其它源《$title》…',
-        duration: const Duration(seconds: 4));
+    _showHint('播放失败，正在聚合搜寻其它源《$title》…', duration: const Duration(seconds: 4));
     final epName = episode.name;
     final epIndex = _episodeIndex;
     CrossSiteMatch? match;
     // Batch loop (v0.28.41): 20 health-ranked sites per batch, up
     // to 3 batches — a miss in the first batch keeps searching the
     // next sources instead of giving up.
+    final crossDeadline = DateTime.now().add(const Duration(seconds: 30));
     for (var batch = 0; batch < 5 && match == null; batch++) {
+      final left = crossDeadline.difference(DateTime.now());
+      if (left <= const Duration(seconds: 2)) break;
       final candidateSites = _appState.supportedSites
           .where((s) => !_recovery.visitedSiteKeys.contains(s.key))
           .toList();
@@ -3529,8 +3562,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           sites: candidateSites,
           clientFactory: _appState.siteClient,
           excludeSiteKey: fromSiteKey,
-          concurrency: 2,
-          perSiteTimeout: const Duration(seconds: 15),
+          concurrency: 3,
+          perSiteTimeout: const Duration(seconds: 10),
+          overallTimeout: left,
           rankOf: (s) => siteHealthTier(
             _appState.siteHealth.healthOf(s),
             DateTime.now(),
@@ -3541,18 +3575,26 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         match = null;
       }
       // Mark this batch searched (mirror searchAcrossSites pick).
-      final ranked = candidateSites
-          .where((s) => s.key != fromSiteKey && s.searchable && s.isChangeable)
-          .toList()
-        ..sort((a, b) => siteHealthTier(
-              _appState.siteHealth.healthOf(a),
-              DateTime.now(),
-              _appState.siteHealth.ttl,
-            ).compareTo(siteHealthTier(
-              _appState.siteHealth.healthOf(b),
-              DateTime.now(),
-              _appState.siteHealth.ttl,
-            )));
+      final ranked =
+          candidateSites
+              .where(
+                (s) => s.key != fromSiteKey && s.searchable && s.isChangeable,
+              )
+              .toList()
+            ..sort(
+              (a, b) =>
+                  siteHealthTier(
+                    _appState.siteHealth.healthOf(a),
+                    DateTime.now(),
+                    _appState.siteHealth.ttl,
+                  ).compareTo(
+                    siteHealthTier(
+                      _appState.siteHealth.healthOf(b),
+                      DateTime.now(),
+                      _appState.siteHealth.ttl,
+                    ),
+                  ),
+            );
       for (final site in ranked.take(20)) {
         _recovery.visitedSiteKeys.add(site.key);
       }
@@ -4152,7 +4194,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // Parse-interface headers win last (they belong to the
       // resolved direct link, e.g. its Referer/Cookie).
       if (parseOverride != null) ...parseOverride.headers,
+      // Local header-retry override wins over source headers.
+      ...?_headerOverride,
     });
+    if (_headerOverride?['Referer'] == '') headers.remove('Referer');
     // Probe in parallel with opening (never blocks first frame); the
     // result only feeds the error panel if playback fails.
     _probeInfo = null;
@@ -4202,7 +4247,13 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // Clarity: network type decides the mobile-saver cap; the
     // same effective quality drives mpv hls-bitrate (direct) and
     // the local proxy's variant filter, live included.
-    _networkKind = await NetworkTypeService.instance.current();
+    // 300ms cap (v0.28.48): network kind only picks the quality
+    // cap; a slow platform reply must not delay first frame.
+    // Stale/unknown is fine for one open, refresh lands for next.
+    _networkKind = await NetworkTypeService.instance.current().timeout(
+      const Duration(milliseconds: 300),
+      onTimeout: () => NetworkTypeService.instance.lastKnown,
+    );
     if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     // Low-end: free list poster memory before mpv owns the screen.
     if (PerfProfileService.instance.current.isSmooth) {
@@ -4258,7 +4309,22 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
     var playable = await _resolvePlayableUrl(effectiveUrl);
     if (proxyFuture != null) {
-      _proxyPlayback = await proxyFuture;
+      // Foreground cap (v0.28.48 首帧优先）: proxy prepare that
+      // has not answered in 6s loses to direct open instead of
+      // holding first frame hostage; the session is released
+      // when it eventually lands so prefetch stops competing.
+      _proxyPlayback = await proxyFuture.timeout(
+        const Duration(seconds: 6),
+        onTimeout: () {
+          unawaited(
+            proxyFuture.then(
+              (p) => HlsProxy.instance.release(p?.sessionId),
+              onError: (_) {},
+            ),
+          );
+          return null;
+        },
+      );
       if (_disposed || seq != _openSeq || !_isActivePlayer) {
         HlsProxy.instance.release(_proxyPlayback?.sessionId);
         _proxyPlayback = null;
@@ -4359,17 +4425,14 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _pendingStartAttempts = 0;
     _pendingStartSince = DateTime.now();
     _pendingStartLastAttempt = null;
+    // start-reset runs in parallel with stop() below (v0.28.48);
+    // both only need to land before open().
+    Future<void>? startReset;
     if (startAt == null) {
       final platform = _player.platform;
       if (platform is NativePlayer) {
-        try {
-          await platform.setProperty('start', 'none');
-        } catch (_) {
-          // Unsupported value on this backend; Media.start=null
-          // still avoids issuing a zero seek.
-        }
+        startReset = platform.setProperty('start', 'none').catchError((_) {});
       }
-      if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     }
     // Breadcrumb first (v0.28.6): if mpv/native crashes opening
     // this stream, the exported log still shows the last stage
@@ -4383,10 +4446,18 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // Stop the previous stream before opening the next line /
     // episode: rapid line rotation used to overlap two native
     // opens on the same player. Best-effort, never blocks open.
-    try {
-      await _player.stop().timeout(const Duration(seconds: 2));
-    } catch (_) {}
+    // First open has nothing to stop (v0.28.48); later opens cap
+    // stop at 800ms (was 2s) — open() replaces the stream anyway.
+    await Future.wait([
+      if (_everOpened)
+        _player
+            .stop()
+            .timeout(const Duration(milliseconds: 800))
+            .catchError((_) {}),
+      ?startReset,
+    ]);
     if (_disposed || seq != _openSeq || !_isActivePlayer) return;
+    _everOpened = true;
     await _player.open(
       Media(playable, httpHeaders: headers, start: startAt),
       play: true,
@@ -4533,10 +4604,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     Map<String, String> headers,
   ) async {
     if (!_extensionlessProbeInFlight.add(url)) return;
-    final client = createUserSourceHttpClient(
-      connectionTimeout: const Duration(seconds: 2),
-      userAgent: headers['User-Agent'],
-    );
+    final client = sharedUserSourceHttpClient;
     try {
       final request = await client
           .getUrl(Uri.parse(url))
@@ -4562,7 +4630,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       // Best-effort only; direct playback is unaffected.
     } finally {
       _extensionlessProbeInFlight.remove(url);
-      client.close(force: true);
+      // Shared client: never close (connection reuse).
     }
   }
 
@@ -4571,10 +4639,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // User-source stream probe: tolerate bad certs like mpv
     // (tls-verify=no) and AppState's client, else the probe reports
     // 证书异常 for streams that would actually play.
-    final client = createUserSourceHttpClient(
-      connectionTimeout: const Duration(seconds: 8),
-      userAgent: headers['User-Agent'],
-    );
+    final client = sharedUserSourceHttpClient;
     try {
       final request = await client
           .getUrl(Uri.parse(url))
@@ -4599,8 +4664,6 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       return '网络探测：请求超时（8 秒无响应，域名在当前网络可能不可达）';
     } catch (e) {
       return '网络探测：失败（${humanizeNetworkError(e)}）';
-    } finally {
-      client.close(force: true);
     }
   }
 
@@ -4631,24 +4694,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     final settings = _appState.settings;
     final platform = _player.platform;
     if (platform is! NativePlayer) return;
-    Future<void> set(String key, String value) async {
-      try {
-        await platform.setProperty(key, value);
-      } catch (_) {
-        // Property unsupported on this backend; ignore.
-      }
-    }
-
     final smooth =
         settings.perfMode == PerfMode.smooth ||
         PerfProfileService.instance.current.isSmooth;
     final live = entry.isLive;
-    await set('cache', 'yes');
-    // De-duplicated cache plan (v0.24, see [mpvCachePlan]): no
-    // perfMode doubling, proxy playback keeps mpv's cache small
-    // because the proxy already prefetches, tier multiplier
-    // retained under hard caps. The perf profile may clamp
-    // further on low-end devices.
     final plan = mpvCachePlan(
       live: live,
       viaProxy: effectiveViaProxy,
@@ -4660,99 +4709,74 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       plan.forwardMb,
     );
     final backMb = math.min(plan.backMb, (forwardMb / 2).ceil());
-    await set('demuxer-max-bytes', '${forwardMb * 1024 * 1024}');
-    await set('demuxer-max-back-bytes', '${backMb * 1024 * 1024}');
-    await set('cache-secs', '${plan.cacheSecs}');
-    await set('demuxer-readahead-secs', '${plan.readaheadSecs}');
-    // Never wait for a full cache before first frame (live HLS would
-    // sit buffering forever); resume quickly after underruns.
-    await set('cache-pause-initial', 'no');
-    // Accurate seek (safe on Honor; the v0.4 crash was vo/framedrop).
-    // Live is unseekable (v0.25): no hr-seek machinery, never
-    // force-seekable, and the demuxer cache must not pretend to be
-    // seekable — mpv-internal seek attempts on a live stream
-    // (demuxer probing at open) then stay refused instead of
-    // seeking the cache/underlying stream. Both branches written
-    // explicitly so a live open cannot leak into a later VOD open
-    // on the same handle (same lesson as hwdec below).
-    await set('hr-seek', live ? 'no' : 'yes');
-    await set('force-seekable', 'no');
-    await set('demuxer-seekable-cache', live ? 'no' : 'yes');
-    await set('cache-pause-wait', smooth ? '1' : '2');
-    await set('ytdl', 'no');
-    await set('hls-bitrate', _effectiveQuality.mpvHlsBitrate);
-    await set('audio-delay', (settings.audioDelayMs / 1000).toString());
     final referer =
         entry.headers['Referer'] ??
         episode.headers['Referer'] ??
         settings.referer;
-    if (referer.isNotEmpty) await set('referrer', referer);
-    // v0.5: v0.4's vo=gpu-next / display-resample / framedrop caused
-    // native crashes & no-play on Honor devices. Default back to the
-    // v0.3-verified config; aggressive tuning is opt-in only.
-    if (settings.experimentalPerf) {
-      await set('framedrop', smooth ? 'vo' : 'no');
-      await set('video-sync', smooth ? 'display-resample' : 'audio');
-      await set('hr-seek-framedrop', smooth ? 'yes' : 'no');
-      await set('vo', 'gpu-next,gpu');
-    }
-    await set(
-      'network-timeout',
-      '${settings.timeoutSeconds < 15 ? 15 : settings.timeoutSeconds}',
-    );
-    // The bundled libmpv has no CA certificate bundle on Android, so
-    // tls-verify=yes makes EVERY https stream fail with "failed to
-    // open" even though the network is fine (Dart fetches use the
-    // system store and succeed). This was the v0.1/v0.2 root cause.
-    await set('tls-verify', 'no');
-    // Always write hwdec (v0.24): a software-decode retry sets
-    // 'no' on the shared mpv handle, and pre-v0.24 nothing ever
-    // restored it, so every later open silently stayed software.
-    await set('hwdec', softwareDecode ? 'no' : settings.hwdec);
-    await set(
-      'user-agent',
-      settings.userAgent.isEmpty
+    final c = settings.subtitleColor;
+    // Property map applied in PARALLEL (v0.28.48 首帧优先）: the
+    // old code awaited ~25 setProperty platform round trips
+    // serially on every open. Identical signature (reopen /
+    // episode switch, same settings) skips entirely.
+    // Notes on values: cache-pause-initial=no + cache-pause-wait
+    // 0.5/1s (was 1/2) = first frame / resume as soon as any
+    // cache exists; hr-seek live off; tls-verify=no (bundled
+    // libmpv has no CA bundle); hwdec always written (soft-
+    // decode retry must not stick); http-proxy/referrer always
+    // written (empty clears a stale value on the shared handle
+    // — v0.28.48 playback-proxy migration relies on this);
+    // demuxer-lavf-o: reconnect without reconnect_streamed
+    // (per-segment EOF fake stall), persistent HTTP, small
+    // probe for fast format detection.
+    final props = <String, String>{
+      'cache': 'yes',
+      'demuxer-max-bytes': '${forwardMb * 1024 * 1024}',
+      'demuxer-max-back-bytes': '${backMb * 1024 * 1024}',
+      'cache-secs': '${plan.cacheSecs}',
+      'demuxer-readahead-secs': '${plan.readaheadSecs}',
+      'cache-pause-initial': 'no',
+      'cache-pause-wait': smooth ? '0.5' : '1',
+      'hr-seek': live ? 'no' : 'yes',
+      'force-seekable': 'no',
+      'demuxer-seekable-cache': live ? 'no' : 'yes',
+      'ytdl': 'no',
+      'hls-bitrate': _effectiveQuality.mpvHlsBitrate,
+      'audio-delay': (settings.audioDelayMs / 1000).toString(),
+      'referrer': referer,
+      if (settings.experimentalPerf) ...{
+        'framedrop': smooth ? 'vo' : 'no',
+        'video-sync': smooth ? 'display-resample' : 'audio',
+        'hr-seek-framedrop': smooth ? 'yes' : 'no',
+        'vo': 'gpu-next,gpu',
+      },
+      'network-timeout':
+          '${settings.timeoutSeconds < 15 ? 15 : settings.timeoutSeconds}',
+      'tls-verify': 'no',
+      'hwdec': softwareDecode ? 'no' : settings.hwdec,
+      'user-agent': settings.userAgent.isEmpty
           ? 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36'
           : settings.userAgent,
-    );
-    // No reconnect_streamed (v0.28): HLS segments are finite
-    // files, so every segment boundary is an EOF that
-    // reconnect_streamed misreads as a dropped connection and
-    // backs off on — a per-segment fake stall. Plain reconnect
-    // with a short delay cap covers real drops.
-    await set(
-      'demuxer-lavf-o',
-      'reconnect=1,reconnect_delay_max=1,'
+      'demuxer-lavf-o':
+          'reconnect=1,reconnect_delay_max=1,'
           'http_persistent=1,multiple_requests=1,'
-          'probesize=262144,analyzeduration=300000',
-    );
-    if (settings.proxy.isNotEmpty) {
-      await set('http-proxy', settings.proxy);
-    }
-    await set('sub-font-size', settings.subtitleSize.round().toString());
-    final c = settings.subtitleColor;
-    await set(
-      'sub-color',
-      '#${(c & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}',
-    );
-    await set('sub-delay', (settings.subtitleOffsetMs / 1000).toString());
-    // v0.13 format coverage, all best-effort via set() (unsupported
-    // properties are ignored, never fatal):
-    // - audio-spdif: pass AC3/DTS/EAC3 through to a receiver when
-    //   one is attached; without one mpv falls back to decoding.
-    // - sub-auto=fuzzy: pick up loosely-named external subtitles;
-    //   sub-codepage=auto: GBK/Big5 subtitle files decode sanely;
-    //   embeddedfonts: use fonts embedded in MKV attachments.
-    // Deliberately NOT set: vd-lavc-dr (direct rendering is a known
-    // crash/no-picture risk on some Android hwdec paths — hwdec
-    // stays auto-safe with the existing soft-decode retry),
-    // demuxer-lavf-format (never force a container; probing copes
-    // with mislabelled m3u8/mp4/ts), and ad (decoder choice left
-    // to mpv). vo/framedrop/video-sync remain experimental-only.
-    await set('audio-spdif', 'ac3,dts,eac3');
-    await set('sub-auto', 'fuzzy');
-    await set('sub-codepage', 'auto');
-    await set('embeddedfonts', 'yes');
+          'probesize=262144,analyzeduration=200000',
+      'http-proxy': settings.proxy,
+      'sub-font-size': settings.subtitleSize.round().toString(),
+      'sub-color':
+          '#${(c & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase()}',
+      'sub-delay': (settings.subtitleOffsetMs / 1000).toString(),
+      'audio-spdif': 'ac3,dts,eac3',
+      'sub-auto': 'fuzzy',
+      'sub-codepage': 'auto',
+      'embeddedfonts': 'yes',
+    };
+    final signature = props.entries.map((e) => '${e.key}=${e.value}').join('|');
+    if (signature == _lastMpvSignature) return;
+    _lastMpvSignature = signature;
+    await Future.wait([
+      for (final e in props.entries)
+        platform.setProperty(e.key, e.value).catchError((_) {}),
+    ]);
   }
 
   void _maybeSkipOutro(Duration position) {

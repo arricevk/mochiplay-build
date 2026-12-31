@@ -432,9 +432,14 @@ class VodSite {
   final bool filterable;
 
   /// Currently switchable-to (auto 换源/fallback/aggregate
-  /// targets): only tri-state 1. Both the config lock (0) and
-  /// the user's own close (2) exclude the site.
-  bool get isChangeable => changeable == 1;
+  /// targets). v0.28.47 correction: real configs (王二小 99站）
+  /// ship changeable:0 on 96 sites including nearly every
+  /// content site — 0 is the ecosystem default, not a lock.
+  /// Excluding it left aggregate search with 1 site （搜云初令
+  /// 1/1 找到0部）. Pseudo-sites are already excluded by
+  /// searchable:0 / isNonContentSite. Only the user's own
+  /// close (2) excludes a site now.
+  bool get isChangeable => changeable != 2;
 
   /// Config-locked (`changeable:0`): UI must not offer to
   /// re-enable switching, and the site must not become the

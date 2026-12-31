@@ -319,18 +319,32 @@ class AppState extends ChangeNotifier {
   /// Validator budgeted by the current screening timeout: the
   /// whole chain gets [screeningTimeout], each stage a share of
   /// it, so one dead site frees its worker slot on time.
+  SiteContentValidator? _validatorCache;
+  int? _validatorCacheTotalSeconds;
+
+  /// One validator instance per timeout setting (v0.28.49):
+  /// its home-entry cache lets the deep phase reuse the quick
+  /// phase's entries instead of re-walking home per site.
+  /// Sampling is 2 entries (was 3) and the stream probe caps
+  /// at 3s — the serial jar lane should not idle on probes.
   SiteContentValidator get _siteValidator {
     final total = screeningTimeout;
+    if (_validatorCache != null &&
+        _validatorCacheTotalSeconds == total.inSeconds) {
+      return _validatorCache!;
+    }
     final stageSeconds = (total.inSeconds ~/ 2).clamp(3, 8);
-    return SiteContentValidator(
+    _validatorCacheTotalSeconds = total.inSeconds;
+    return _validatorCache = SiteContentValidator(
       // Screening/validation fetches are byte-capped (v0.25);
       // browsing keeps the unbounded fetch.
       clientFor: (site) => siteClient(site, screening: true),
       resolveEpisode: _resolveForValidation,
       probeStream: _probeStreamUrl,
       stageTimeout: Duration(seconds: stageSeconds),
-      probeTimeout: Duration(seconds: stageSeconds.clamp(3, 5)),
+      probeTimeout: const Duration(seconds: 3),
       totalTimeout: total,
+      maxSamples: 2,
     );
   }
 
@@ -597,6 +611,35 @@ class AppState extends ChangeNotifier {
   int siteCountForSource(String sourceId) =>
       _sitesBySource[sourceId]?.length ?? 0;
 
+  /// Subscription source the current site belongs to
+  /// (v0.28.49): the 订阅 tab highlights it so switching
+  /// between multiple sources is unambiguous.
+  String? get currentSourceId => currentSite?.sourceId;
+
+  bool isCurrentSource(String sourceId) =>
+      sourceId.isNotEmpty && currentSourceId == sourceId;
+
+  /// Switch the current site to the best site of [source]
+  /// (health-ranked, non-content/crash suspects excluded).
+  /// Returns the chosen site, or null when the source has no
+  /// usable site.
+  Future<VodSite?> selectSource(SubscriptionSource source) async {
+    final sites = (_sitesBySource[source.id] ?? const <VodSite>[])
+        .where(siteSupported)
+        .toList();
+    if (sites.isEmpty) return null;
+    final best = fallbackCandidates(
+      sites,
+      excludeKeys: {?crashSuspectSiteKey},
+      healthOf: siteHealth.healthOf,
+      now: DateTime.now(),
+      limit: 1,
+    );
+    final target = best.isNotEmpty ? best.first : sites.first;
+    await selectSite(target);
+    return target;
+  }
+
   Future<void> _loadScreeningRecords() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -815,14 +858,14 @@ class AppState extends ChangeNotifier {
     // pending and manually-restored sites are (re-)evaluated.
     bool needsDeep(VodSite s) {
       if (s.key == crashSuspectSiteKey) return false;
-      if (force) return true;
-      final h = siteHealth.healthOf(s);
-      if (!h.isFresh(DateTime.now(), siteHealth.ttl) || h.restored) {
-        return true;
-      }
-      // Incremental cache (v0.28.40): any fresh verdict is
-      // reused; only pending/stale/restored sites re-walk.
-      return h.effectiveLevel == SiteHealthLevel.pending;
+      // v0.28.49: hasContent that was never deep-verified
+      // queues for 验播； stale verdicts expire (see
+      // screeningNeedsCheck). Fresh playable/noResource reuse.
+      return screeningNeedsCheck(
+        siteHealth.healthOf(s),
+        DateTime.now(),
+        force: force,
+      );
     }
 
     // Favorites + current first so the sites the user actually
@@ -900,7 +943,14 @@ class AppState extends ChangeNotifier {
     await siteHealth.checkAll(
       queue,
       force: force || mode == 'retryFailed' || mode == 'resume',
-      depth: SiteCheckDepth.quick,
+      // v0.28.49: manual 梳理 deep-verifies playback (quick
+      // home → deep detail/resolve/probe), jar sites included.
+      // Quick-only screening never produced a playable verdict,
+      // so 能播 counts were stale/zero and results did not match
+      // real playback. Fresh playable sites are skipped by
+      // checkAll; hasContent sites go straight to deep.
+      depth: SiteCheckDepth.deep,
+      deepCodeSites: true,
       plan: plan,
       isCancelled: () => _screeningCancel,
       // v0.20: 梳理 yields bandwidth to active playback.
@@ -1380,7 +1430,11 @@ class AppState extends ChangeNotifier {
   /// tap); identical GETs share one request, and a success is
   /// reused for [siteFetchTtl]. POSTs and screening fetches
   /// (which measure the host) never coalesce.
-  static const siteFetchTtl = Duration(seconds: 3);
+  // 30s (was 3s, v0.28.48): category switches / re-taps /
+  // search repeats within half a minute reuse the GET instead
+  // of repaying DNS+TCP+TLS+server time. Explicit source
+  // refresh after 30s still refetches; POSTs never cache.
+  static const siteFetchTtl = Duration(seconds: 30);
   final Map<String, Future<String>> _siteFetchInFlight = {};
   final Map<String, ({String text, DateTime at})> _siteFetchCache = {};
 
@@ -1913,12 +1967,15 @@ class AppState extends ChangeNotifier {
   }
 
   /// Foreground budget for one detail fetch behind the 获取播放
-  /// 地址 dialog: 15s (was 25s). The spider jar runs globally
+  /// 地址 dialog: 10s (was 15s, before that 25s; v0.28.48
+  /// tiered timeouts — a detail not answering in 10s hands
+  /// over to cross-source search instead of spinning, while
+  /// the fetch itself keeps running into the detail cache). The spider jar runs globally
   /// serial (cap 1, crash protection); interactive calls already
   /// jump the background queue and no new background call starts
   /// while one waits, so the only queue wait left is the single
   /// background call already running (capped at 10s). A detail
-  /// that has not answered in 15s is a slow/hung site, not a
+  /// that has not answered in 10s is a slow/hung site, not a
   /// queue problem — unblock the user instead of spinning.
   /// Timing out (or cancelling the dialog) does NOT abort the
   /// underlying fetch: it keeps running, joins via
@@ -1926,7 +1983,7 @@ class AppState extends ChangeNotifier {
   /// [_detailCache], so the retry the timeout message asks for
   /// usually opens instantly rather than queueing a second
   /// serial jar call behind the first.
-  static const resolveSiteEntryTimeout = Duration(seconds: 15);
+  static const resolveSiteEntryTimeout = Duration(seconds: 10);
 
   /// Detail-result cache (same entry re-tap = instant open, no
   /// spider queue at all). 10min TTL: detail lines are share
@@ -2025,14 +2082,18 @@ class AppState extends ChangeNotifier {
       if (entry.isLive || entry.isAction || entry.title.trim().isEmpty) {
         rethrow;
       }
-      ErrorLog.breadcrumb(
-        'cross-source',
-        '详情失败，搜寻其它源《${entry.title}》：$e',
-      );
+      ErrorLog.breadcrumb('cross-source', '详情失败，搜寻其它源《${entry.title}》：$e');
       final visited = <String>{entry.siteKey};
+      // Foreground deadline (v0.28.48): detail already burned
+      // up to 10s; cross-source gets 25s more across ALL
+      // batches, so the dialog can never stack to a minute.
+      final crossDeadline = DateTime.now().add(const Duration(seconds: 25));
       for (var batch = 0; batch < 5; batch++) {
-        final candidates =
-            supportedSites.where((s) => !visited.contains(s.key)).toList();
+        final left = crossDeadline.difference(DateTime.now());
+        if (left <= const Duration(seconds: 2)) break;
+        final candidates = supportedSites
+            .where((s) => !visited.contains(s.key))
+            .toList();
         if (candidates.isEmpty) break;
         CrossSiteMatch? match;
         try {
@@ -2048,8 +2109,9 @@ class AppState extends ChangeNotifier {
             // queued, so every site 'times out' before running
             // (v0.28.42 screenshot: cross-source looked untriggered).
             // 2 workers + 15s matches aggregate search.
-            concurrency: 2,
-            perSiteTimeout: const Duration(seconds: 15),
+            concurrency: 3,
+            perSiteTimeout: const Duration(seconds: 10),
+            overallTimeout: left,
             rankOf: (s) => siteHealthTier(
               siteHealth.healthOf(s),
               DateTime.now(),
@@ -2059,28 +2121,25 @@ class AppState extends ChangeNotifier {
         } catch (_) {
           match = null;
         }
-        final ranked = candidates
-            .where((s) => s.searchable && s.isChangeable)
-            .toList()
-          ..sort(
-            (a, b) => siteHealthTier(
-              siteHealth.healthOf(a),
-              DateTime.now(),
-              siteHealth.ttl,
-            ).compareTo(
-              siteHealthTier(
-                siteHealth.healthOf(b),
-                DateTime.now(),
-                siteHealth.ttl,
-              ),
-            ),
-          );
+        final ranked =
+            candidates.where((s) => s.searchable && s.isChangeable).toList()
+              ..sort(
+                (a, b) =>
+                    siteHealthTier(
+                      siteHealth.healthOf(a),
+                      DateTime.now(),
+                      siteHealth.ttl,
+                    ).compareTo(
+                      siteHealthTier(
+                        siteHealth.healthOf(b),
+                        DateTime.now(),
+                        siteHealth.ttl,
+                      ),
+                    ),
+              );
         visited.addAll(ranked.take(20).map((s) => s.key));
         if (match != null) {
-          ErrorLog.breadcrumb(
-            'cross-source',
-            '已切到「${match.site.name}」同名影片',
-          );
+          ErrorLog.breadcrumb('cross-source', '已切到「${match.site.name}」同名影片');
           return match.entry;
         }
       }
@@ -2772,38 +2831,54 @@ class AppState extends ChangeNotifier {
       for (final w in base.warehouses)
         if (!disabledUrls.contains(w.url)) w,
     ];
-    for (final url in enabled.map((w) => w.url).take(24)) {
-      try {
-        final text = await _siteFetch(
-          Uri.parse(url),
-          maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
-          label: '子仓配置',
-        );
-        final sub = text.length > 2000
-            ? await compute(_parseInIsolate, (
-                text,
-                source.id,
-                url,
-                SourceType.auto,
-              ))
-            : SourceAdapters.parse(
-                text,
-                sourceId: source.id,
-                url: Uri.tryParse(url) ?? Uri(),
-              );
-        entries.addAll(sub.entries);
-        sites.addAll(sub.sites);
-        parses.addAll(sub.parses);
-        epgUrls.addAll(sub.epgUrls);
-        extras = extras.merge(sub.extras);
-        ok++;
-      } on OversizedBodyException catch (e) {
-        // Oversized sub-config: note it (v0.28.22) instead of
-        // silently dropping the warehouse.
-        notes.add('子仓配置过大已跳过：$e');
-      } catch (_) {
-        // One dead warehouse never blocks the rest.
+    // Parallel fan-out (v0.28.48, was strictly sequential:
+    // 20 sub-configs x ~1-10s each dominated source refresh).
+    // 6 workers, results merged back in warehouse order so
+    // site ordering is unchanged.
+    final urls = enabled.map((w) => w.url).take(24).toList();
+    final subs = List<ParsedSource?>.filled(urls.length, null);
+    var nextWarehouse = 0;
+    Future<void> warehouseWorker() async {
+      while (nextWarehouse < urls.length) {
+        final i = nextWarehouse++;
+        final url = urls[i];
+        try {
+          final text = await _siteFetch(
+            Uri.parse(url),
+            maxBytes: PerfProfileService.instance.current.configFetchMaxBytes,
+            label: '子仓配置',
+          );
+          subs[i] = text.length > 2000
+              ? await compute(_parseInIsolate, (
+                  text,
+                  source.id,
+                  url,
+                  SourceType.auto,
+                ))
+              : SourceAdapters.parse(
+                  text,
+                  sourceId: source.id,
+                  url: Uri.tryParse(url) ?? Uri(),
+                );
+        } on OversizedBodyException catch (e) {
+          notes.add('子仓配置过大已跳过：$e');
+        } catch (_) {
+          // One dead warehouse never blocks the rest.
+        }
       }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 6 && i < urls.length; i++) warehouseWorker(),
+    ]);
+    for (final sub in subs) {
+      if (sub == null) continue;
+      entries.addAll(sub.entries);
+      sites.addAll(sub.sites);
+      parses.addAll(sub.parses);
+      epgUrls.addAll(sub.epgUrls);
+      extras = extras.merge(sub.extras);
+      ok++;
     }
     notes.add(
       '多仓配置：已启用 ${enabled.length}/${base.warehouses.length} 个子仓，'

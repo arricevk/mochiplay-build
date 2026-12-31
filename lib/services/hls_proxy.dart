@@ -1820,8 +1820,13 @@ class _Session {
     // servePlaylist joins the in-flight fetch instead.
     final variantFuture = _variantFuture;
     if (variantFuture != null && !isLive) {
+      // 600ms cap (was 4s, v0.28.48 首帧优先）: prepare() gates
+      // mpv open, so a slow variant playlist was pure startup
+      // latency. Prefetch starts the moment the variant lands
+      // (_rememberMediaPlaylist) and servePlaylist joins the
+      // same in-flight future, so waiting longer buys nothing.
       await variantFuture.timeout(
-        const Duration(seconds: 4),
+        const Duration(milliseconds: 600),
         onTimeout: () => null,
       );
     }
@@ -1838,7 +1843,7 @@ class _Session {
             range: 'bytes=0-0',
             onRequest: (r) => probe = r,
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 5));
       final type = response.headers.contentType?.mimeType ?? '';
       int? total;
       final contentRange = response.headers.value(
@@ -1886,10 +1891,16 @@ class _Session {
   /// (v0.24). Deterministic failures (4xx, oversized, not HLS)
   /// return immediately.
   Future<(String, Uri)?> _fetchPlaylist(Uri uri) async {
+    final sw = Stopwatch()..start();
     final first = await _fetchPlaylistOnce(uri);
     if (first.result != null || !first.retryable || closed) {
       return first.result;
     }
+    // Tiered retry (v0.28.48): only a FAST failure (reset/5xx)
+    // earns an immediate retry. A failure that already burned
+    // seconds (timeout) retrying serially doubled startup wait
+    // (10s+10s) before direct fallback; fail fast instead.
+    if (sw.elapsed > const Duration(seconds: 3)) return null;
     final second = await _fetchPlaylistOnce(uri);
     return second.result;
   }
@@ -1901,7 +1912,7 @@ class _Session {
     try {
       final (response, effective) = await proxy
           .fetch(uri, headers, acceptGzip: true, onRequest: (r) => request = r)
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 6));
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final code = response.statusCode;
         try {
@@ -1918,7 +1929,7 @@ class _Session {
         return (result: null, retryable: false);
       }
       final builder = BytesBuilder(copy: false);
-      await for (final chunk in response.timeout(const Duration(seconds: 10))) {
+      await for (final chunk in response.timeout(const Duration(seconds: 6))) {
         builder.add(chunk);
         if (builder.length > HlsProxy.playlistCapBytes) {
           try {

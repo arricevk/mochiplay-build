@@ -28,12 +28,17 @@ class GlassCard extends StatelessWidget {
     /// still mean a pill.
     this.radius = MochiRadius.card,
     this.onTap,
+    this.highlighted = false,
   });
 
   final Widget child;
   final EdgeInsets padding;
   final double radius;
   final VoidCallback? onTap;
+
+  /// Selected/current card (v0.28.49): Netflix-red border so
+  /// the active subscription source stands out in the list.
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
@@ -71,10 +76,12 @@ class GlassCard extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: borderRadius,
               border: Border.all(
-                color: dark
+                color: highlighted
+                    ? const Color(0xFFE50914)
+                    : dark
                     ? MochiColors.hairlineDark
                     : MochiColors.hairlineLight,
-                width: 0.5,
+                width: highlighted ? 1.6 : 0.5,
               ),
             ),
             child: child,

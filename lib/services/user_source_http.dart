@@ -92,6 +92,16 @@ HttpClient createStrictHttpClient() => HttpClient()
 /// point. Callers that need isolation (tests) inject their own.
 final http.Client sharedStrictClient = IOClient(createStrictHttpClient());
 
+/// Shared raw user-source client for stream probes (v0.28.48).
+/// Probes used to create + force-close a fresh HttpClient per
+/// call, repaying DNS+TCP+TLS every time and never reusing the
+/// connection the HLS proxy / next probe could have shared.
+/// Never close it. Per-request headers (UA etc.) are set on the
+/// request itself.
+final HttpClient sharedUserSourceHttpClient = createUserSourceHttpClient(
+  connectionTimeout: const Duration(seconds: 8),
+);
+
 /// Human-readable (Chinese) description of a user-source request
 /// failure, for the error panel. The raw exception is kept separately
 /// by callers (expandable 详情 / copy), never shown as the headline.

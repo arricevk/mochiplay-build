@@ -8,6 +8,7 @@ import '../models.dart';
 import '../services/aggregate_search.dart';
 import '../services/perf_profile.dart';
 import '../services/site_health.dart';
+import '../services/voice_search.dart';
 import '../theme.dart';
 import '../widgets/cancellable_resolve_dialog.dart';
 import '../widgets/entry_card.dart';
@@ -35,8 +36,15 @@ class _SearchPageState extends State<SearchPage> {
   final List<MediaEntry> _siteResults = [];
   bool _siteSearching = false;
   int _searchGen = 0;
+
+  /// Same-query result cache (v0.28.48): re-searching a title
+  /// within 5 minutes reuses site results instantly instead of
+  /// re-firing 40 site searches. Keyed by query, capped.
+  final Map<String, ({List<MediaEntry> results, int sites, DateTime at})>
+  _searchCache = {};
   String _siteSearchNote = '';
   final _ctrl = TextEditingController();
+  bool _listening = false;
 
   @override
   void dispose() {
@@ -64,22 +72,32 @@ class _SearchPageState extends State<SearchPage> {
     final state = context.read<AppState>();
     final sites = sortSitesByHealth(
       state.supportedSites
-          // searchable:0 / changeable:0 （配置中心） never join
-          // aggregate search (v0.28.13).
-          .where(
-            (s) => s.searchable && !s.changeableLocked && !isNonContentSite(s),
-          )
+          // searchable:0 / 配置中心 never join aggregate search.
+          // changeable:0 is the ecosystem default on content
+          // sites and must NOT exclude them (v0.28.47).
+          .where((s) => s.searchable && s.isChangeable && !isNonContentSite(s))
           .toList(),
       favoriteKeys: state.settings.favoriteSiteKeys.toSet(),
       healthOf: state.siteHealth.healthOf,
       now: DateTime.now(),
-    ).take(20).toList();
+    ).take(40).toList();
     setState(() {
       _siteResults.clear();
       _siteSearching = sites.isNotEmpty;
       _siteSearchNote = sites.isEmpty ? '' : '正在跨 ${sites.length} 个站点搜索…';
     });
     if (sites.isEmpty) return;
+    final cached = _searchCache[q];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < const Duration(minutes: 5)) {
+      setState(() {
+        _siteResults.addAll(cached.results);
+        _siteSearching = false;
+        _siteSearchNote =
+            '跨站搜索 ${cached.sites}/${cached.sites} · 已找到 ${_hits.length} 部（缓存）';
+      });
+      return;
+    }
     var next = 0;
     var answered = 0;
     Future<void> worker() async {
@@ -90,7 +108,7 @@ class _SearchPageState extends State<SearchPage> {
           final page = await state
               .siteClient(site)
               .search(q)
-              .timeout(const Duration(seconds: 12));
+              .timeout(const Duration(seconds: 10));
           if (gen != _searchGen || !mounted) return;
           answered++;
           if (page.items.isNotEmpty) {
@@ -108,9 +126,20 @@ class _SearchPageState extends State<SearchPage> {
       }
     }
 
-    // v0.28.17: 2 workers (was 4) — jar calls are globally
-    // serial now, extra workers only pile queued Guard calls.
-    await Future.wait([for (var i = 0; i < 2; i++) worker()]);
+    // 3 workers (v0.28.48, was 2): jar calls stay serial in
+    // their queue, but MacCMS/drpy sites search in parallel;
+    // per-site timeout 10s (was 15s) frees dead sites sooner.
+    await Future.wait([for (var i = 0; i < 3; i++) worker()]);
+    if (gen == _searchGen) {
+      _searchCache[q] = (
+        results: List.of(_siteResults),
+        sites: sites.length,
+        at: DateTime.now(),
+      );
+      while (_searchCache.length > 16) {
+        _searchCache.remove(_searchCache.keys.first);
+      }
+    }
     if (mounted && gen == _searchGen) {
       setState(() => _siteSearching = false);
     }
@@ -142,6 +171,25 @@ class _SearchPageState extends State<SearchPage> {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('已搜寻其它源仍失败，可换个结果试试')));
     }
+  }
+
+  /// Voice search (v0.28.49): system recognizer → fill the
+  /// box → search immediately.
+  Future<void> _voiceSearch() async {
+    if (_listening) return;
+    setState(() => _listening = true);
+    final text = await VoiceSearch.recognize();
+    if (!mounted) return;
+    setState(() => _listening = false);
+    if (text == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没听清或本机无语音识别，可打字搜索')),
+      );
+      return;
+    }
+    _ctrl.text = text;
+    _ctrl.selection = TextSelection.collapsed(offset: text.length);
+    _submit(text);
   }
 
   void _onChanged(String v) {
@@ -219,7 +267,12 @@ class _SearchPageState extends State<SearchPage> {
                       ),
               ),
               Padding(
-                padding: EdgeInsets.fromLTRB(8, 8, 16, widget.embedded ? 84 : 12),
+                padding: EdgeInsets.fromLTRB(
+                  8,
+                  8,
+                  16,
+                  widget.embedded ? 84 : 12,
+                ),
                 child: Row(
                   children: [
                     if (!widget.embedded)
@@ -233,9 +286,21 @@ class _SearchPageState extends State<SearchPage> {
                         autofocus: !widget.embedded,
                         onChanged: _onChanged,
                         onSubmitted: _submit,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           hintText: '搜电影 / 电视剧名，跨站聚合搜索…',
-                          prefixIcon: Icon(Icons.search_rounded),
+                          prefixIcon: const Icon(Icons.search_rounded),
+                          suffixIcon: IconButton(
+                            tooltip: '语音搜索',
+                            icon: Icon(
+                              _listening
+                                  ? Icons.mic_rounded
+                                  : Icons.mic_none_rounded,
+                              color: _listening
+                                  ? const Color(0xFFE50914)
+                                  : null,
+                            ),
+                            onPressed: _voiceSearch,
+                          ),
                         ),
                       ),
                     ),

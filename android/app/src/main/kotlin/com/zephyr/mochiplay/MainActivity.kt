@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
 import android.util.Rational
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -34,6 +35,7 @@ class MainActivity : FlutterActivity() {
     private var pendingSafCreateResult: MethodChannel.Result? = null
     private var pendingSafCreateText: String? = null
     private var pendingSafOpenResult: MethodChannel.Result? = null
+    private var pendingVoiceResult: MethodChannel.Result? = null
     private var perfChannel: MethodChannel? = null
 
     /** SAF / file-picker IO off the main thread (v0.24): reading a
@@ -185,6 +187,17 @@ class MainActivity : FlutterActivity() {
                     "getMemoryInfo" -> result.success(memoryInfo())
                     else -> result.notImplemented()
                 }
+            }
+        }
+        // v0.28.49: voice search via the system recognizer UI
+        // (RecognizerIntent; no RECORD_AUDIO permission).
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "mochiplay/voice_search"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "recognize" -> recognizeSpeech(result)
+                else -> result.notImplemented()
             }
         }
         // v0.18: SAF file export/import/share (config JSON, error
@@ -360,6 +373,30 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun recognizeSpeech(result: MethodChannel.Result) {
+        if (pendingVoiceResult != null) {
+            result.error("busy", "语音识别已打开", null)
+            return
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "说出片名")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+        // No resolveActivity check: package-visibility rules
+        // hide recognizers from queries on Android 11+, but
+        // starting the intent still works; launchForResult
+        // reports launch_failed when no recognizer exists.
+        pendingVoiceResult = result
+        launchForResult(intent, REQUEST_VOICE_SEARCH, result) {
+            pendingVoiceResult = null
+        }
+    }
+
     private fun pickFile(result: MethodChannel.Result) {
         if (pendingFileResult != null) {
             result.error("busy", "文件选择器已打开", null)
@@ -493,6 +530,18 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (requestCode == REQUEST_VOICE_SEARCH) {
+            val result = pendingVoiceResult ?: return
+            pendingVoiceResult = null
+            val text = if (resultCode == Activity.RESULT_OK && data != null) {
+                data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()
+            } else {
+                null // cancelled / nothing heard
+            }
+            result.success(text)
+            return
+        }
         if (requestCode != REQUEST_PICK_FILE) return
         val result = pendingFileResult ?: return
         pendingFileResult = null
@@ -552,7 +601,8 @@ class MainActivity : FlutterActivity() {
             pendingCloudLoginResult,
             pendingSniffResult,
             pendingSafCreateResult,
-            pendingSafOpenResult
+            pendingSafOpenResult,
+            pendingVoiceResult
         )
         pendingFileResult = null
         pendingCloudLoginResult = null
@@ -560,6 +610,7 @@ class MainActivity : FlutterActivity() {
         pendingSafCreateResult = null
         pendingSafCreateText = null
         pendingSafOpenResult = null
+        pendingVoiceResult = null
         for (pending in pendings) {
             try {
                 pending.error("destroyed", "页面已关闭，操作已取消", null)
@@ -597,6 +648,7 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_SNIFF = 4713
         private const val REQUEST_SAF_CREATE = 4714
         private const val REQUEST_SAF_OPEN = 4715
+        private const val REQUEST_VOICE_SEARCH = 4716
 
         /** 32 MiB text cap for SAF import (config JSON / log). */
         private const val MAX_SAF_TEXT_BYTES = 32 * 1024 * 1024

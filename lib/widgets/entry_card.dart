@@ -98,8 +98,9 @@ Future<void> _resolveThenOpen(
         externalSubtitleHeaders: externalSubtitleHeaders);
   } catch (e) {
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('已搜寻其它源仍失败：${humanizeNetworkError(e)}')));
+    final msg = '已搜寻其它源仍失败：${humanizeNetworkError(e)}';
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
   }
 }
 

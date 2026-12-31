@@ -152,6 +152,28 @@ bool isNonContentSite(VodSite site) {
 bool isKnownCrashSuspectSite(VodSite site) =>
     site.api.toLowerCase().contains('ainewguanying');
 
+/// Whether a manual 梳理 run should (re-)check a site
+/// (v0.28.49). Screening now deep-verifies playback, so a
+/// hasContent verdict that never went through the deep chain
+/// (quick home-only, or browsing) is NOT done — it queues for
+/// deep verification. Fresh playable / noResource verdicts are
+/// reused; stale ones expire (hasContent/pending 24h,
+/// playable 7d) instead of standing forever — verdicts used
+/// to never age out, so 梳理 results drifted from reality.
+bool screeningNeedsCheck(SiteHealth h, DateTime now, {bool force = false}) {
+  if (force || h.restored) return true;
+  final at = h.checkedAt;
+  if (at == null || h.status == SiteHealthStatus.unknown) return true;
+  final age = now.difference(at);
+  return switch (h.effectiveLevel) {
+    SiteHealthLevel.pending => true,
+    SiteHealthLevel.hasContent =>
+      h.depth != SiteCheckDepth.deep || age > const Duration(hours: 24),
+    SiteHealthLevel.playable => age > const Duration(days: 7),
+    SiteHealthLevel.noResource => false,
+  };
+}
+
 class SiteHealth {
   const SiteHealth({
     this.status = SiteHealthStatus.unknown,
@@ -1055,6 +1077,12 @@ class SiteContentValidator {
 
   /// Entries sampled downstream before a site is judged empty.
   final int maxSamples;
+
+  /// Home entries from the quick phase, reused by the deep
+  /// phase of the same screening run (v0.28.49): deep used to
+  /// re-walk home→detail→resolve, paying a third serial jar
+  /// call per site for entries quick had just fetched.
+  final Map<String, (List<MediaEntry>, DateTime)> _homeCache = {};
   final DateTime Function() _now;
 
   Future<SiteHealth> validate(
@@ -1092,22 +1120,28 @@ class SiteContentValidator {
     // budget × 99 sites was the half-hour 梳理). Deep keeps the
     // generous code budgets.
     final quick = depth == SiteCheckDepth.quick;
+    // v0.28.49 budgets: quick code sites get 8s/6s (4s first
+    // request misjudged slow-but-playable Guard homes as 待测）;
+    // deep code sites cap at 30s total / 15s stage (was
+    // 45/20/25 — one dead site stalled the serial jar lane).
     final siteTotal = quick
-        ? (totalTimeout < const Duration(seconds: 6)
-              ? totalTimeout
-              : const Duration(seconds: 6))
-        : codeSite && totalTimeout < const Duration(seconds: 45)
-        ? const Duration(seconds: 45)
+        ? (codeSite
+              ? const Duration(seconds: 8)
+              : (totalTimeout < const Duration(seconds: 6)
+                    ? totalTimeout
+                    : const Duration(seconds: 6)))
+        : codeSite && totalTimeout < const Duration(seconds: 30)
+        ? const Duration(seconds: 30)
         : totalTimeout;
     final siteStage = quick
-        ? const Duration(seconds: 5)
-        : codeSite && stageTimeout < const Duration(seconds: 20)
-        ? const Duration(seconds: 20)
+        ? const Duration(seconds: 6)
+        : codeSite && stageTimeout < const Duration(seconds: 15)
+        ? const Duration(seconds: 15)
         : stageTimeout;
     final siteFirst = quick
-        ? const Duration(seconds: 4)
+        ? (codeSite ? const Duration(seconds: 6) : const Duration(seconds: 4))
         : codeSite
-        ? const Duration(seconds: 25)
+        ? const Duration(seconds: 15)
         : effectiveFirstTimeout;
     Future<T> capped<T>(Future<T> future, Duration cap) {
       final remaining = siteTotal - watch.elapsed;
@@ -1150,13 +1184,27 @@ class SiteContentValidator {
     onStage?.call(SiteCheckStage.list);
     List<MediaEntry> entries = const [];
     Object? listError;
-    try {
-      entries = (await withRetry(
-        () => client.list(page: 1),
-        firstCap: siteFirst,
-      )).items;
-    } catch (e) {
-      listError = e;
+    final cachedHome = _homeCache[site.fingerprint];
+    if (!quick &&
+        cachedHome != null &&
+        cachedHome.$1.isNotEmpty &&
+        _now().difference(cachedHome.$2) < const Duration(minutes: 15)) {
+      // Deep phase of the same run: quick just proved home and
+      // fetched these entries — go straight to detail sampling.
+      entries = cachedHome.$1;
+    } else {
+      try {
+        entries = (await withRetry(
+          () => client.list(page: 1),
+          firstCap: siteFirst,
+        )).items;
+      } catch (e) {
+        listError = e;
+      }
+      if (entries.isNotEmpty) {
+        _homeCache[site.fingerprint] = (entries, _now());
+        if (_homeCache.length > 512) _homeCache.clear();
+      }
     }
     if (entries.isEmpty && listError != null) {
       // v0.19 fast judgement: a list error is already an answer
@@ -1436,6 +1484,7 @@ class SiteContentValidator {
         .toList();
     SiteHealth? inconclusive;
     SiteHealth? dead;
+    var probeAntiHotlink = false;
     for (final line in lines) {
       var result = await _probeOnce(line, headers, capped);
       if (result.isDead && _isRetryableDead(result)) {
@@ -1456,6 +1505,12 @@ class SiteContentValidator {
           reason: result.reason ?? '播放地址不可达',
         );
       } else {
+        if (result.statusCode == 401 ||
+            result.statusCode == 403 ||
+            (result.reason ?? '').contains('403') ||
+            (result.reason ?? '').contains('401')) {
+          probeAntiHotlink = true;
+        }
         inconclusive = verdict(
           SiteHealthLevel.hasContent,
           stage: SiteCheckStage.probe,
@@ -1463,11 +1518,13 @@ class SiteContentValidator {
         );
       }
     }
-    // v0.28.5: a resolved direct address is playable evidence by
-    // itself — pan CDN links often refuse Range probes (403)
-    // while mpv plays them with the same headers. Only a
-    // definitive dead probe overrides it.
-    if (inconclusive != null && dead == null) {
+    // v0.28.49: only an anti-hotlink refusal (401/403) still
+    // counts as playable evidence — pan CDN links refuse Range
+    // probes while mpv plays them with the same headers. A
+    // probe timeout / 5xx is NOT evidence the stream plays;
+    // calling it playable was a false-positive source, so it
+    // stays hasContent 未验播.
+    if (inconclusive != null && dead == null && probeAntiHotlink) {
       return verdict(SiteHealthLevel.playable, stage: SiteCheckStage.probe);
     }
     return inconclusive ?? dead!;
@@ -1772,7 +1829,7 @@ class SiteHealthService extends ChangeNotifier {
   }) {
     final cached = healthOf(site);
     // v0.28.19 timeout circuit: a code-exec site that just
-    // timed out is not retried for 30 minutes, even under
+    // timed out is not retried for 5 minutes, even under
     // screening force — the wedged Guard thread may still be
     // running underneath and re-entry stacks native state
     // (switch/screening crash exposure). Manual browsing is
@@ -1780,7 +1837,7 @@ class SiteHealthService extends ChangeNotifier {
     if (isCodeExecSite(site) &&
         (cached.reason ?? '').contains('超时') &&
         cached.checkedAt != null &&
-        _now().difference(cached.checkedAt!) < const Duration(minutes: 30)) {
+        _now().difference(cached.checkedAt!) < const Duration(minutes: 5)) {
       return Future.value(cached);
     }
     if (!force && _satisfies(cached, depth)) return Future.value(cached);
@@ -1814,9 +1871,11 @@ class SiteHealthService extends ChangeNotifier {
         timeoutOverride ??
         (depth == SiteCheckDepth.deep ? (deepTimeout ?? timeout) : timeout);
     if (isCodeExecSite(site)) {
+      // v0.28.49: floors aligned to validator budgets (was
+      // 60/30s, which silently overrode every plan cap).
       final floor = depth == SiteCheckDepth.deep
-          ? const Duration(seconds: 60)
-          : const Duration(seconds: 30);
+          ? const Duration(seconds: 35)
+          : const Duration(seconds: 12);
       if (cap < floor) cap = floor;
     }
     SiteHealth result;

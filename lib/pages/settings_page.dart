@@ -256,9 +256,9 @@ class SettingsPage extends StatelessWidget {
                 ),
                 _textSetting(
                   context,
-                  title: '代理（播放与抓取）',
+                  title: '代理（播放与抓取，可选）',
                   value: s.proxy,
-                  hint: 'http://127.0.0.1:7890',
+                  hint: '留空=播放直连（推荐）',
                   onSave: (v) => update(s.copyWith(proxy: v)),
                 ),
                 _slider(

@@ -1898,98 +1898,177 @@ Future<CrossSiteMatch?> searchAcrossSites({
   required List<VodSite> sites,
   required SiteClient Function(VodSite site) clientFactory,
   String excludeSiteKey = '',
-  int maxSites = 12,
-  int concurrency = 4,
-  Duration perSiteTimeout = const Duration(seconds: 8),
+  int maxSites = 20,
+  int concurrency = 6,
+  Duration perSiteTimeout = const Duration(seconds: 6),
+
+  /// Overall wall-clock budget for search+detail (v0.28.48).
+  /// Null = unbounded (legacy). Callers behind a foreground
+  /// dialog pass a deadline so 5 batches x 20 sites can never
+  /// stack into a minute-long spinner again.
+  Duration? overallTimeout,
+  int Function(VodSite site)? rankOf,
   void Function(VodSite site, Object error)? onSiteError,
 }) async {
-  final candidates = sites
+  final pool = sites
       // Auto 换源 respects the changeable tri-state: locked
       // (0, 配置中心） and user-closed (2) sites are skipped.
       .where((s) => s.key != excludeSiteKey && s.searchable && s.isChangeable)
-      .take(maxSites)
       .toList();
+  if (rankOf != null) {
+    final indexed = pool.asMap().entries.toList()
+      ..sort((a, b) {
+        final r = rankOf(a.value).compareTo(rankOf(b.value));
+        return r != 0 ? r : a.key.compareTo(b.key);
+      });
+    pool
+      ..clear()
+      ..addAll(indexed.map((e) => e.value));
+  }
+  final candidates = pool.take(maxSites).toList();
   if (candidates.isEmpty || title.trim().isEmpty) return null;
 
-  // Search phase: collect (score, site order, entry) hits.
-  final hits = <({int score, int order, VodSite site, MediaEntry entry})>[];
-  for (var i = 0; i < candidates.length; i += concurrency) {
-    final chunk = candidates.skip(i).take(concurrency).toList();
-    await Future.wait([
-      for (var j = 0; j < chunk.length; j++)
-        () async {
-          final site = chunk[j];
-          try {
-            final page = await clientFactory(site)
-                .search(title)
-                .timeout(perSiteTimeout);
-            for (final entry in page.items) {
-              final score = titleMatchScore(title, entry.title);
-              if (score > 0) {
-                hits.add((
-                  score: score,
-                  order: i + j,
-                  site: site,
-                  entry: entry,
-                ));
-              }
-            }
-          } catch (e) {
-            onSiteError?.call(site, e);
-          }
-        }(),
-    ]);
+  final deadline = overallTimeout == null
+      ? null
+      : DateTime.now().add(overallTimeout);
+  Duration budgetFor(Duration want) {
+    if (deadline == null) return want;
+    final left = deadline.difference(DateTime.now());
+    if (left <= Duration.zero) return Duration.zero;
+    return left < want ? left : want;
   }
+
+  // Search phase (v0.28.48 worker pool, was chunked Future.wait):
+  // a hung site no longer barriers its whole chunk — each worker
+  // pulls the next site as soon as it frees. An exact-title hit
+  // stops workers pulling NEW sites (in-flight ones finish
+  // inside their per-site timeout), then detail runs at once.
+  final hits = <({int score, int order, VodSite site, MediaEntry entry})>[];
+  var next = 0;
+  var exactFound = false;
+  final exactSignal = Completer<void>();
+  Future<void> worker() async {
+    while (!exactFound && next < candidates.length) {
+      final budget = budgetFor(perSiteTimeout);
+      if (budget <= Duration.zero) return;
+      final i = next++;
+      final site = candidates[i];
+      try {
+        final page = await clientFactory(site).search(title).timeout(budget);
+        for (final entry in page.items) {
+          final score = titleMatchScore(title, entry.title);
+          if (score > 0) {
+            hits.add((score: score, order: i, site: site, entry: entry));
+            if (score >= 2 && !exactFound) {
+              exactFound = true;
+              if (!exactSignal.isCompleted) exactSignal.complete();
+            }
+          }
+        }
+      } catch (e) {
+        onSiteError?.call(site, e);
+      }
+    }
+  }
+
+  final workers = concurrency.clamp(1, candidates.length);
+  // Exact hit: go to detail without waiting for in-flight
+  // searches on other sites (they stop pulling new sites and
+  // finish in background inside their timeout).
+  await Future.any([
+    Future.wait([for (var i = 0; i < workers; i++) worker()]),
+    exactSignal.future,
+  ]);
   if (hits.isEmpty) return null;
+  return _detailPhase(
+    hits,
+    title,
+    episodeName,
+    episodeIndex,
+    clientFactory,
+    perSiteTimeout,
+    onSiteError,
+    deadline: deadline,
+  );
+}
+
+/// Detail phase (v0.28.48 waves of 2, was strictly sequential
+/// up to 6 hits x perSiteTimeout = 90s worst case): each wave
+/// runs concurrently and the best-ordered success in the wave
+/// wins, so ordering preference is kept without serial waits.
+Future<CrossSiteMatch?> _detailPhase(
+  List<({int score, int order, VodSite site, MediaEntry entry})> hits,
+  String title,
+  String episodeName,
+  int episodeIndex,
+  SiteClient Function(VodSite site) clientFactory,
+  Duration perSiteTimeout,
+  void Function(VodSite site, Object error)? onSiteError, {
+  DateTime? deadline,
+}) async {
   hits.sort((a, b) {
     final s = b.score.compareTo(a.score);
     return s != 0 ? s : a.order.compareTo(b.order);
   });
-
-  // Detail phase: best hit first; a hit whose detail has no matching
-  // episode falls through to the next hit instead of giving up.
-  for (final hit in hits.take(6)) {
-    try {
-      final client = clientFactory(hit.site);
-      var entry = hit.entry;
-      if (entry.episodes.isEmpty) {
-        entry = await client.detail(entry).timeout(perSiteTimeout);
-      }
-      final picked = pickMatchingEpisode(
-        entry.playableEpisodes,
-        episodeIndex: episodeIndex,
-        episodeName: episodeName,
-      );
-      if (picked == null || picked.episode.url.trim().isEmpty) continue;
-      // Guarantee the entry points back at its site so the player's
-      // resolve chain can find the site engine for play().
-      if (entry.siteKey.isEmpty) {
-        entry = MediaEntry(
-          id: entry.id,
-          title: entry.title,
-          url: entry.url,
-          kind: entry.kind,
-          poster: entry.poster,
-          group: entry.group,
-          sourceId: entry.sourceId,
-          description: entry.description,
-          year: entry.year,
-          rating: entry.rating,
-          tvgId: entry.tvgId,
-          headers: entry.headers,
-          episodes: entry.episodes,
-          remoteId: entry.remoteId,
-          siteKey: hit.site.key,
-        );
-      }
-      return CrossSiteMatch(
-        site: hit.site,
-        entry: entry,
-        episode: picked.episode,
-        episodeIndex: picked.index,
-      );
-    } catch (e) {
-      onSiteError?.call(hit.site, e);
+  final top = hits.take(6).toList();
+  for (var i = 0; i < top.length; i += 2) {
+    var budget = perSiteTimeout;
+    if (deadline != null) {
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) return null;
+      if (left < budget) budget = left;
+    }
+    final wave = top.skip(i).take(2).toList();
+    final results = await Future.wait([
+      for (final hit in wave)
+        () async {
+          try {
+            final client = clientFactory(hit.site);
+            var entry = hit.entry;
+            if (entry.episodes.isEmpty) {
+              entry = await client.detail(entry).timeout(budget);
+            }
+            final picked = pickMatchingEpisode(
+              entry.playableEpisodes,
+              episodeIndex: episodeIndex,
+              episodeName: episodeName,
+            );
+            if (picked == null || picked.episode.url.trim().isEmpty) {
+              return null;
+            }
+            if (entry.siteKey.isEmpty) {
+              entry = MediaEntry(
+                id: entry.id,
+                title: entry.title,
+                url: entry.url,
+                kind: entry.kind,
+                poster: entry.poster,
+                group: entry.group,
+                sourceId: entry.sourceId,
+                description: entry.description,
+                year: entry.year,
+                rating: entry.rating,
+                tvgId: entry.tvgId,
+                headers: entry.headers,
+                episodes: entry.episodes,
+                remoteId: entry.remoteId,
+                siteKey: hit.site.key,
+              );
+            }
+            return CrossSiteMatch(
+              site: hit.site,
+              entry: entry,
+              episode: picked.episode,
+              episodeIndex: picked.index,
+            );
+          } catch (e) {
+            onSiteError?.call(hit.site, e);
+            return null;
+          }
+        }(),
+    ]);
+    for (final r in results) {
+      if (r != null) return r;
     }
   }
   return null;

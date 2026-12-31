@@ -579,7 +579,7 @@ void main() {
       expect(probes, 1); // explicit 404 is definitive, never retried
     });
 
-    test('probe inconclusive/timeout: resolved address counts playable (v0.28.5)', () async {
+    test('probe 403 counts playable, probe timeout does not (v0.28.49)', () async {
       final client = FakeSiteClient(
         items: [
           entry('1', episodes: [direct]),
@@ -596,7 +596,8 @@ void main() {
         client,
         probe: (_, _) async => throw TimeoutException('slow'),
       ).validate(site('s1', 'S'));
-      expect(timedOut.effectiveLevel, SiteHealthLevel.playable);
+      // v0.28.49: a probe timeout is not evidence of playback.
+      expect(timedOut.effectiveLevel, SiteHealthLevel.hasContent);
       expect(timedOut.stage, SiteCheckStage.probe);
     });
 

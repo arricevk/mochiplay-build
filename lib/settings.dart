@@ -48,7 +48,7 @@ extension ScreeningSpeedParams on ScreeningSpeed {
   };
 
   String get description => switch (this) {
-    ScreeningSpeed.fast => '只测首页、增量缓存，大源推荐',
+    ScreeningSpeed.fast => '首页+验播、增量缓存，大源推荐',
     ScreeningSpeed.balanced => '速度与耗电折中',
     ScreeningSpeed.eco => '并发最低、最省电，大源会慢一些',
   };
@@ -353,6 +353,7 @@ class AppSettings {
   /// order is recency order for the size cap in [withSkipMark].
   final Map<String, SkipMark> skipMarksByShow;
 
+
   /// Accent picker palette (v0.17 softened with the themes): clay /
   /// mist tones instead of the old saturated pairs. Both gradient
   /// ends keep >= 3.5 contrast against the white bold button text
@@ -652,6 +653,9 @@ class AppSettings {
     'skipMarksByShow': {
       for (final e in skipMarksByShow.entries) e.key: e.value.toJson(),
     },
+    // v0.28.49: AI removed; marker keeps the playback proxy
+    // as stored (see fromJson migration).
+    'proxyDirectMigrated': true,
   };
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
@@ -676,6 +680,15 @@ class AppSettings {
       return b(key, false) || ls(approvedKey).isEmpty;
     }
 
+    // v0.28.48 moved a Clash address the user had put in the
+    // playback proxy (for the since-removed AI) out and cleared
+    // playback to direct. v0.28.49 drops AI entirely: settings
+    // already migrated (legacy AI-proxy key or the v49 marker)
+    // keep the playback proxy exactly as stored; pre-v48
+    // settings still get the one-time clear, playback direct.
+    final proxyMigrated =
+        j.containsKey('aiProxy') || b('proxyDirectMigrated', false);
+    final legacyProxy = t('proxy', '');
     return AppSettings(
       themeStyle: ThemeStyle.values.firstWhere(
         (v) => v.name == j['themeStyle'],
@@ -692,7 +705,7 @@ class AppSettings {
       userAgent: t('userAgent', ''),
       referer: t('referer', ''),
       cookie: t('cookie', ''),
-      proxy: t('proxy', ''),
+      proxy: proxyMigrated ? legacyProxy : '',
       timeoutSeconds: i('timeoutSeconds', 25),
       retries: i('retries', 2),
       skipIntroSeconds: i('skipIntroSeconds', 0),

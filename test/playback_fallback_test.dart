@@ -571,6 +571,30 @@ void main() {
       expect(match?.episodeIndex, 1);
     });
 
+
+    test('rankOf puts proven sites in the capped batch first', () async {
+      final clients = {
+        'bad': _FakeSiteClient(searchItems: [_entry('某剧')]),
+        'good': _FakeSiteClient(
+          searchItems: [
+            _entry('某剧',
+                episodes: const [Episode(name: '播放', url: 'https://g/v.m3u8')]),
+          ],
+        ),
+      };
+      final match = await searchAcrossSites(
+        title: '某剧',
+        episodeName: '播放',
+        episodeIndex: 0,
+        sites: [_site('bad'), _site('good')],
+        clientFactory: (s) => clients[s.key]!,
+        maxSites: 1,
+        rankOf: (s) => s.key == 'good' ? 0 : 3,
+      );
+      expect(match?.site.key, 'good');
+      expect(clients['bad']!.searchCalls, 0);
+    });
+
     test('no same-title hit returns null', () async {
       final match = await searchAcrossSites(
         title: '不存在的剧',
