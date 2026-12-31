@@ -69,51 +69,9 @@ dependencies {
     implementation("org.jsoup:jsoup:1.18.1")
 }
 
-// v0.28.53: bundled offline Chinese ASR model (sherpa-onnx
-// streaming Zipformer zh-14M int8, Apache-2.0, ~25 MB). The
-// binary model files cannot ride the text snapshot push, so
-// the build downloads them from Hugging Face into Android
-// assets; MainActivity copies them to filesDir on first use.
-val asrModelFiles = mapOf(
-    "encoder.int8.onnx" to
-        ("encoder-epoch-99-avg-1.int8.onnx" to 21621684L),
-    // Upstream zh-14M config: encoder/joiner int8, decoder
-    // float32. Size 0 = no exact check (float decoder).
-    "decoder.onnx" to
-        ("decoder-epoch-99-avg-1.onnx" to 0L),
-    "joiner.int8.onnx" to
-        ("joiner-epoch-99-avg-1.int8.onnx" to 1795562L),
-    "tokens.txt" to ("tokens.txt" to 48697L)
-)
-val downloadAsrModel = tasks.register("downloadAsrModel") {
-    doLast {
-        val dir = file("src/main/assets/asr")
-        dir.mkdirs()
-        val base = "https://huggingface.co/csukuangfj/" +
-            "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" +
-            "/resolve/main/"
-        for ((local, remoteAndSize) in asrModelFiles) {
-            val (remote, size) = remoteAndSize
-            val dest = File(dir, local)
-            if (dest.exists() &&
-                (if (size > 0) dest.length() == size
-                 else dest.length() > 1000000)) continue
-            println("Downloading ASR model $remote")
-            val conn = URI(base + remote).toURL()
-                .openConnection() as HttpURLConnection
-            conn.setRequestProperty("User-Agent", "MochiPlay-CI")
-            conn.inputStream.use { input ->
-                dest.outputStream().use { input.copyTo(it) }
-            }
-            check(
-                if (size > 0) dest.length() == size
-                else dest.length() > 1000000
-            ) {
-                "ASR model $local size mismatch: ${dest.length()} != $size"
-            }
-        }
-    }
-}
+// v0.28.55: SenseVoiceSmall int8 (239 MB) is downloaded on
+// first voice use instead of bundled, so no ASR model assets
+// ride the APK; only sherpa native libs are fetched here.
 val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
     doLast {
         val dir = file("src/main/jniLibs/arm64-v8a")
@@ -153,7 +111,6 @@ val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
     }
 }
 tasks.named("preBuild") {
-    dependsOn(downloadAsrModel)
     dependsOn(downloadSherpaLibs)
 }
 

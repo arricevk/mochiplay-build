@@ -503,39 +503,15 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun copyAsrModelAssets(): String {
-        val dir = File(filesDir, "asr")
-        dir.mkdirs()
-        // Exact sizes where known; decoder is float32 upstream
-        // (encoder/joiner int8), size checked as a floor only.
-        val expected = mapOf(
-            "encoder.int8.onnx" to 21621684L,
-            "decoder.onnx" to -1000000L,
-            "joiner.int8.onnx" to 1795562L,
-            "tokens.txt" to 48697L
-        )
-        for ((name, size) in expected) {
-            val dest = File(dir, name)
-            val ok = if (size > 0) {
-                dest.exists() && dest.length() == size
-            } else {
-                dest.exists() && dest.length() > -size
-            }
-            if (ok) continue
-            // Atomic copy: a crash mid-copy must not leave a
-            // truncated model that sherpa aborts on next time.
-            val tmp = File(dir, "$name.tmp")
-            assets.open("asr/$name").use { input ->
-                tmp.outputStream().use { input.copyTo(it) }
-            }
-            val tmpOk = if (size > 0) {
-                tmp.length() == size
-            } else {
-                tmp.length() > -size
-            }
-            check(tmpOk) { "$name 大小不对" }
-            if (dest.exists()) dest.delete()
-            check(tmp.renameTo(dest)) { "$name 复制失败" }
+        // v0.28.55: SenseVoice model downloads on first use
+        // (Dart side, resumable); native only provides the
+        // directory and frees the old bundled zh-14M model.
+        try {
+            File(filesDir, "asr").deleteRecursively()
+        } catch (_: Throwable) {
         }
+        val dir = File(filesDir, "asr-sensevoice")
+        dir.mkdirs()
         return dir.absolutePath
     }
 
