@@ -147,6 +147,3 @@ tasks.named("preBuild") {
     dependsOn(downloadSherpaLibs)
 }
 
-tasks.named("preBuild") {
-    doFirst { println("::error title=diag::preBuild reached") }
-}
