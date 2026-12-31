@@ -619,6 +619,16 @@ String normalizeLocalProxyPlayUrl(String url) {
   );
 }
 
+/// Dynamic playback cache (v0.28.61, GPT建议④+①): via the local
+/// proxy the segment bytes already sit in the proxy cache (96MiB
+/// global), so mpv opening with its full forward cache on top
+/// double-resides up to ~240MiB and the demuxer fills it before
+/// the first frame. Open at 32MiB, grow to the plan value once
+/// the first frame lands (see _markFirstFrame). Direct playback
+/// has no proxy copy, so it opens at the full plan.
+int startupCacheMb({required int forwardMb, required bool viaProxy}) =>
+    viaProxy && forwardMb > 32 ? 32 : forwardMb;
+
 /// Whether a live address needs the extensionless-HLS probe
 /// (v0.24): http(s) live URLs whose path gives no format hint
 /// (`live.php?id=…`, `/live/123`) may still serve an HLS playlist;
@@ -2326,6 +2336,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   Duration _lastPositionValue = Duration.zero;
   DateTime? _lastPositionAdvanceAt;
   DateTime? _firstFrameAt;
+  int _cacheGrowMb = 0;
   DateTime? _lastSeekAt;
 
   /// mpv error fingerprints already handled for the current open
@@ -2758,6 +2769,20 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       _appState.siteHealth.recordPlaybackSuccess(playedSite);
     }
     _prewarmNextEpisode();
+    if (_cacheGrowMb > 0) {
+      final growMb = _cacheGrowMb;
+      _cacheGrowMb = 0;
+      // Force next open to re-apply the small startup cache.
+      _lastMpvSignature = null;
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        unawaited(
+          platform
+              .setProperty('demuxer-max-bytes', '${growMb * 1024 * 1024}')
+              .catchError((_) {}),
+        );
+      }
+    }
     if (_playing) {
       _playingSince ??= DateTime.now();
       _positionAtPlayingStart ??= _position;
@@ -4709,6 +4734,11 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       plan.forwardMb,
     );
     final backMb = math.min(plan.backMb, (forwardMb / 2).ceil());
+    final startForwardMb = startupCacheMb(
+      forwardMb: forwardMb,
+      viaProxy: effectiveViaProxy,
+    );
+    _cacheGrowMb = startForwardMb < forwardMb ? forwardMb : 0;
     final referer =
         entry.headers['Referer'] ??
         episode.headers['Referer'] ??
@@ -4730,7 +4760,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // probe for fast format detection.
     final props = <String, String>{
       'cache': 'yes',
-      'demuxer-max-bytes': '${forwardMb * 1024 * 1024}',
+      'demuxer-max-bytes': '${startForwardMb * 1024 * 1024}',
       'demuxer-max-back-bytes': '${backMb * 1024 * 1024}',
       'cache-secs': '${plan.cacheSecs}',
       'demuxer-readahead-secs': '${plan.readaheadSecs}',

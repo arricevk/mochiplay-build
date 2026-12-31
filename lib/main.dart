@@ -91,6 +91,8 @@ Future<void> _main() async {
   PerfProfile.standard.applyToImageCache();
   _startJankWatchdog();
   PerfProfileService.instance.installTrimHandler(HlsProxy.instance.trimCaches);
+  PerfProfileService.instance.isPlaybackActive =
+      () => HlsProxy.instance.playbackDemandActive;
   WidgetsBinding.instance.addObserver(PerfProfileService.instance);
   // Friendly fallback instead of the red error screen. The raw
   // exception/stack goes to the error log only (v0.10) — the page

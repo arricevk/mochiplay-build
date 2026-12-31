@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../app_state.dart';
 import '../settings.dart';
+import '../services/hls_proxy.dart';
 import '../services/perf_profile.dart';
 import '../theme.dart';
 
@@ -263,6 +264,16 @@ class PosterLoadGate {
 
 final posterLoadGate = PosterLoadGate();
 
+/// Unified network scheduling (v0.28.61, GPT建议②): poster
+/// downloads are the one network consumer that did not yield to
+/// playback (screening/health already throttle on
+/// playbackDemandActive, prefetch yields to demand). While mpv
+/// is pulling segments, cap new poster starts at 2 so a grid
+/// still mounted under the player cannot take sockets/pipe
+/// from the stream; full concurrency returns when idle.
+int posterLimitDuringPlayback({required int base, required bool playing}) =>
+    playing && base > 2 ? 2 : base;
+
 class PosterImage extends StatefulWidget {
   const PosterImage({
     super.key,
@@ -339,7 +350,10 @@ class _PosterImageState extends State<PosterImage> {
       _granted = true;
       return;
     }
-    final limit = PerfProfileService.instance.current.posterConcurrency;
+    final limit = posterLimitDuringPlayback(
+      base: PerfProfileService.instance.current.posterConcurrency,
+      playing: HlsProxy.instance.playbackDemandActive,
+    );
     if (posterLoadGate.active < limit) {
       _slotHeld = true;
       _granted = true;

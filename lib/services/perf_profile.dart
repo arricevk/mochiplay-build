@@ -632,6 +632,11 @@ class PerfProfileService extends WidgetsBindingObserver {
   }
 
   void Function(int level)? _onTrim;
+
+  /// Wired in main to HlsProxy.playbackDemandActive: background
+  /// reclaim must not halve caches under live playback
+  /// (backgroundPlay keeps mpv pulling while paused).
+  bool Function()? isPlaybackActive;
   bool _trimHandlerInstalled = false;
 
   /// Cached native snapshot; [DeviceMemoryInfo.unknown] when the
@@ -714,6 +719,17 @@ class PerfProfileService extends WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Background reclaim (v0.28.61, GPT建议⑤): trim only fired
+    // on native memory pressure; a user simply leaving the app
+    // kept poster+proxy caches resident until Android asked.
+    // On pause/hidden with nothing playing, do a severity-1
+    // reclaim (halve caps, drop live images, halve proxy
+    // caches); resume restores full caps below.
+    if ((state == AppLifecycleState.paused ||
+            state == AppLifecycleState.hidden) &&
+        !(isPlaybackActive?.call() ?? false)) {
+      handleTrimMemory(TrimLevel.runningLow);
+    }
     if (state == AppLifecycleState.resumed) {
       // A screening run backgrounded mid-way keeps its halved
       // caps on return (v0.25) — restoring full poster budget
