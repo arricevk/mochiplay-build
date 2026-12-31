@@ -70,9 +70,11 @@ class VoiceSearch {
   /// Listen until endpoint (silence), [finish], [cancel], or
   /// 15 s. [onPartial] receives live text, [onStatus] phases.
   static Future<String?> recognize({
-    required void Function(String partial) onPartial,
-    required void Function(String status) onStatus,
+    void Function(String partial)? onPartial,
+    void Function(String status)? onStatus,
   }) async {
+    onPartial ??= (_) {};
+    onStatus ??= (_) {};
     lastError = null;
     if (_pending != null) {
       lastError = '语音识别已打开';
