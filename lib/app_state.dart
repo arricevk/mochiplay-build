@@ -2066,50 +2066,6 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  /// Detail prefetch (v0.28.57 详情预取): warm the detail cache
-  /// before the tap lands so openPlayer joins an in-flight fetch
-  /// (or hits the cache) instead of starting cold behind the
-  /// 获取播放地址 dialog. Two callers: pointer-down on a card
-  /// (interactive intent, [idle] false) and home idle prefetch
-  /// of the first site-home entry ([idle] true, runs in the
-  /// background zone so jar work yields to interactive calls
-  /// and caps at 10s — never queues ahead of the user).
-  /// Bounded: one prefetch at a time, duplicates/cache hits are
-  /// no-ops via [resolveSiteEntry]'s in-flight join, failures
-  /// are swallowed (the real tap retries through cross-source).
-  bool _detailPrefetchBusy = false;
-
-  void prefetchEntryDetail(MediaEntry entry, {bool idle = false}) {
-    if (entry.hasPlayableAddress ||
-        entry.isLive ||
-        entry.isAction ||
-        entry.siteKey.isEmpty ||
-        entry.episodes.isNotEmpty) {
-      return;
-    }
-    if (_detailPrefetchBusy) return;
-    final key = _detailCacheKey(entry);
-    if (_detailInFlight.containsKey(key)) return;
-    final cached = _detailCache[key];
-    if (cached != null &&
-        DateTime.now().difference(cached.at) < detailCacheTtl) {
-      return;
-    }
-    _detailPrefetchBusy = true;
-    Future<void> run() async {
-      try {
-        await resolveSiteEntry(entry);
-      } catch (_) {
-        // Prefetch is speculative; the tap path owns errors.
-      } finally {
-        _detailPrefetchBusy = false;
-      }
-    }
-
-    // ignore: unawaited_futures
-    idle ? CodeExecGuards.runBackground(run) : run();
-  }
-
   /// Resolve, and on ANY failure (detail error / timeout / no
   /// lines — v0.28.42 user rule: 影片无法播放一律搜寻其它源）
   /// aggregate-search other sources for the same title and
