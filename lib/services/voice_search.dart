@@ -73,8 +73,8 @@ class VoiceSearch {
     void Function(String partial)? onPartial,
     void Function(String status)? onStatus,
   }) async {
-    onPartial ??= (_) {};
-    onStatus ??= (_) {};
+    final onPartialFn = onPartial ?? (_) {};
+    final onStatusFn = onStatus ?? (_) {};
     lastError = null;
     if (_pending != null) {
       lastError = '语音识别已打开';
@@ -92,11 +92,11 @@ class VoiceSearch {
         _pending = null;
         return null;
       }
-      final recognizer = await _ensureRecognizer(onStatus);
+      final recognizer = await _ensureRecognizer(onStatusFn);
       if (_pending != completer) return await completer.future;
       final stream = recognizer.createStream();
       _stream = stream;
-      onStatus('正在听…说出片名');
+      onStatusFn('正在听…说出片名');
       _sub = _audio.receiveBroadcastStream().listen(
         (event) {
           if (_pending != completer) return;
@@ -113,7 +113,7 @@ class VoiceSearch {
           final text = recognizer.getResult(stream).text.trim();
           if (text != _partial) {
             _partial = text;
-            onPartial(text);
+            onPartialFn(text);
           }
           if (text.isNotEmpty && recognizer.isEndpoint(stream)) {
             _complete(text);
