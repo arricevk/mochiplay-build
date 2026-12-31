@@ -1983,7 +1983,7 @@ class AppState extends ChangeNotifier {
   /// [_detailCache], so the retry the timeout message asks for
   /// usually opens instantly rather than queueing a second
   /// serial jar call behind the first.
-  static const resolveSiteEntryTimeout = Duration(seconds: 10);
+  static const resolveSiteEntryTimeout = Duration(seconds: 6);
 
   /// Detail-result cache (same entry re-tap = instant open, no
   /// spider queue at all). 10min TTL: detail lines are share
@@ -2087,7 +2087,7 @@ class AppState extends ChangeNotifier {
       // Foreground deadline (v0.28.48): detail already burned
       // up to 10s; cross-source gets 25s more across ALL
       // batches, so the dialog can never stack to a minute.
-      final crossDeadline = DateTime.now().add(const Duration(seconds: 25));
+      final crossDeadline = DateTime.now().add(const Duration(seconds: 12));
       for (var batch = 0; batch < 5; batch++) {
         final left = crossDeadline.difference(DateTime.now());
         if (left <= const Duration(seconds: 2)) break;
@@ -2110,7 +2110,7 @@ class AppState extends ChangeNotifier {
             // (v0.28.42 screenshot: cross-source looked untriggered).
             // 2 workers + 15s matches aggregate search.
             concurrency: 3,
-            perSiteTimeout: const Duration(seconds: 10),
+            perSiteTimeout: const Duration(seconds: 6),
             overallTimeout: left,
             rankOf: (s) => siteHealthTier(
               siteHealth.healthOf(s),

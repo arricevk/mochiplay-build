@@ -254,7 +254,7 @@ void main() {
 
   group('ANR v0.28.29', () {
     test('resolveSiteEntry 总超时 10s (v0.28.48 首帧优先)', () {
-      expect(AppState.resolveSiteEntryTimeout, const Duration(seconds: 10));
+      expect(AppState.resolveSiteEntryTimeout, const Duration(seconds: 6));
     });
 
     test('ensureBeforeSpiderCallAsync isolate 落盘 + 节流', () async {
