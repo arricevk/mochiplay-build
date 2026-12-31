@@ -549,28 +549,25 @@ packages:
     source: path
     version: "2.0.4"
   sherpa_onnx_android_armeabi:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_android_armeabi
-      sha256: bd7750930cfa8248eae0249ef360b93e4ca59f1f783ebb08d11205078ea9f12c
-      url: "https://pub.dev"
-    source: hosted
+      path: "local_plugins/sherpa_onnx_android_armeabi"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_android_x86:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_android_x86
-      sha256: "74559bcf881a3643e05c36043f48de6a329a3c061d1e1935c622129b019db3a0"
-      url: "https://pub.dev"
-    source: hosted
+      path: "local_plugins/sherpa_onnx_android_x86"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_android_x86_64:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_android_x86_64
-      sha256: "9492bc2c14f1ad28bc338786371312ab852e0ddf9cea5f0bd21744f6d1dcca8e"
-      url: "https://pub.dev"
-    source: hosted
+      path: "local_plugins/sherpa_onnx_android_x86_64"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_ios:
     dependency: transitive

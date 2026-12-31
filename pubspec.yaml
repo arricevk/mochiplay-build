@@ -33,6 +33,12 @@ dependency_overrides:
   # AGP 9; local stub + Gradle-downloaded native libs instead.
   sherpa_onnx_android_arm64:
     path: local_plugins/sherpa_onnx_android_arm64
+  sherpa_onnx_android_armeabi:
+    path: local_plugins/sherpa_onnx_android_armeabi
+  sherpa_onnx_android_x86_64:
+    path: local_plugins/sherpa_onnx_android_x86_64
+  sherpa_onnx_android_x86:
+    path: local_plugins/sherpa_onnx_android_x86
 
 flutter:
   uses-material-design: true
