@@ -4310,11 +4310,11 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     var playable = await _resolvePlayableUrl(effectiveUrl);
     if (proxyFuture != null) {
       // Foreground cap (v0.28.48 首帧优先）: proxy prepare that
-      // has not answered in 6s loses to direct open instead of
+      // has not answered in 2s loses to direct open instead of
       // holding first frame hostage; the session is released
       // when it eventually lands so prefetch stops competing.
       _proxyPlayback = await proxyFuture.timeout(
-        const Duration(seconds: 6),
+        const Duration(seconds: 2),
         onTimeout: () {
           unawaited(
             proxyFuture.then(
@@ -4350,7 +4350,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     // Live/VOD start watchdog: some dead lines never emit an mpv error,
     // they just buffer forever. After 12s without first frame, treat
     // as failure so backup lines / reconnect logic kicks in.
-    _watchdog = Timer(const Duration(seconds: 12), () {
+    _watchdog = Timer(const Duration(seconds: 9), () {
       // Only for the open that armed it, and never after the
       // recovery round has given up (v0.23).
       if (mounted &&
@@ -4359,7 +4359,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           _errorText == null &&
           !_recovering &&
           !_recovery.exhausted) {
-        _handlePlaybackError('failed to open (起播超时 12 秒)');
+        _handlePlaybackError('failed to open (起播超时 9 秒)');
       }
     });
     // Resume / 片头 target is known before opening: point the
@@ -4735,7 +4735,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       'cache-secs': '${plan.cacheSecs}',
       'demuxer-readahead-secs': '${plan.readaheadSecs}',
       'cache-pause-initial': 'no',
-      'cache-pause-wait': smooth ? '0.5' : '1',
+      'cache-pause-wait': smooth ? '0.3' : '0.5',
       'hr-seek': live ? 'no' : 'yes',
       'force-seekable': 'no',
       'demuxer-seekable-cache': live ? 'no' : 'yes',

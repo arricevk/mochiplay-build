@@ -192,12 +192,12 @@ void main() {
       expect(plan.interfaces.map((p) => p.name), isNot(contains('bad')));
     });
 
-    test('defaults are single-digit requests inside ~18s', () {
+    test('defaults are single-digit requests inside ~12s', () {
       final chain = PlaybackFallbackChain();
       expect(chain.parseMaxAttempts, 8);
-      expect(chain.parseBudget, const Duration(seconds: 18));
+      expect(chain.parseBudget, const Duration(seconds: 12));
       expect(kParseMaxAttempts, lessThan(10));
-      expect(kParseBudget.inSeconds, inInclusiveRange(15, 20));
+      expect(kParseBudget.inSeconds, inInclusiveRange(10, 15));
     });
   });
 

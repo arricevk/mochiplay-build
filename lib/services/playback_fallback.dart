@@ -462,7 +462,7 @@ typedef WebViewSniffer = Future<List<ScrapeHit>?> Function(String pageUrl);
 /// attempt. Now at most [kParseMaxAttempts] real requests, inside
 /// [kParseBudget] total, however large the config is.
 const kParseMaxAttempts = 8;
-const kParseBudget = Duration(seconds: 18);
+const kParseBudget = Duration(seconds: 12);
 
 /// How the planned interfaces are launched, derived from the
 /// aggregate markers present in the config (v0.25).
@@ -528,9 +528,9 @@ class PlaybackFallbackChain {
     this.parseResolver,
     this.scrapePage,
     this.webViewSniff,
-    this.sitePlayTimeout = const Duration(seconds: 45),
-    this.parseTimeout = const Duration(seconds: 8),
-    this.scrapeTimeout = const Duration(seconds: 15),
+    this.sitePlayTimeout = const Duration(seconds: 15),
+    this.parseTimeout = const Duration(seconds: 5),
+    this.scrapeTimeout = const Duration(seconds: 8),
     this.webViewTimeout = const Duration(seconds: 120),
     this.parseBudget = kParseBudget,
     this.parseMaxAttempts = kParseMaxAttempts,
