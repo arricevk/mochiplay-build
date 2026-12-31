@@ -1435,6 +1435,19 @@ int prefetchStartLimit({
   return yielded < 2 ? 2 : yielded;
 }
 
+/// Startup ramp (v0.28.61): before mpv has been served its first
+/// segment, cap prefetch starts at 2. prepare() used to fire the
+/// full window at concurrency 8-12 the moment playback was tapped:
+/// the first segment (the one the first frame waits on) shared the
+/// pipe with 7+ later segments, so the speed graph burst then
+/// sagged and the picture arrived late; once demand took over it
+/// steadied. Two in flight still warms connections and covers the
+/// next segment; full concurrency resumes after first serve.
+int startupPrefetchLimit({required int limit, required int demandServed}) {
+  if (demandServed > 0) return limit;
+  return limit < 2 ? limit : 2;
+}
+
 /// Byte-bounded prefetch window （网络/内存复查）: the count window
 /// (16, adaptive to 24) assumed small segments. With large
 /// segments the window's bytes exceed the cache cap — e.g.
@@ -1725,6 +1738,10 @@ class _Session {
   /// prefetch starts are capped low so the segment playback is
   /// waiting for gets the pipe first (v0.20 head-of-line fix).
   int _demandInFlight = 0;
+
+  /// Segments actually served to mpv (hit or miss); gates the
+  /// startup prefetch ramp (see [startupPrefetchLimit]).
+  int _demandServed = 0;
 
   /// Tier change mid-session: resize the cache and drop queued
   /// prefetch past the new window (in-flight downloads finish —
@@ -2298,6 +2315,7 @@ class _Session {
     if (cached != null) {
       // Cache hit: zero upstream wait, serve from memory.
       _hits++;
+      _demandServed++;
       await _writeBytes(request, cached, originUri);
       _scheduleWindow(_windowAfter(originUri));
       return;
@@ -2317,6 +2335,7 @@ class _Session {
       await request.response.close();
       return;
     }
+    _demandServed++;
     await _writeBytes(request, body, originUri);
     _scheduleWindow(_windowAfter(originUri));
   }
@@ -2366,10 +2385,13 @@ class _Session {
     // While mpv is blocked on a demand miss, start at most 2 new
     // prefetches: the waited-on segment gets the pipe first.
     // Live is exempt (see prefetchStartLimit).
-    final limit = prefetchStartLimit(
-      concurrency: _concurrency,
-      demandInFlight: _demandInFlight,
-      isLive: isLive,
+    final limit = startupPrefetchLimit(
+      limit: prefetchStartLimit(
+        concurrency: _concurrency,
+        demandInFlight: _demandInFlight,
+        isLive: isLive,
+      ),
+      demandServed: _demandServed,
     );
     while (_prefetchRunning < limit && _prefetchQueue.isNotEmpty && !closed) {
       // Byte gate: queued far segments (queued before the
@@ -2851,7 +2873,8 @@ class _Session {
   }
 
   void _pumpFilePrefetch() {
-    while (_filePrefetchRunning < _profile.filePrefetchBlocks &&
+    final fileLimit = _demandServed > 0 ? _profile.filePrefetchBlocks : 1;
+    while (_filePrefetchRunning < fileLimit &&
         _filePrefetchQueue.isNotEmpty &&
         !closed) {
       final start = _filePrefetchQueue.removeAt(0);
