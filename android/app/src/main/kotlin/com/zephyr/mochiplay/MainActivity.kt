@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
