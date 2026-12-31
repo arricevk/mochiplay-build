@@ -173,23 +173,145 @@ class _SearchPageState extends State<SearchPage> {
     }
   }
 
-  /// Voice search (v0.28.49): system recognizer → fill the
-  /// box → search immediately.
+  /// Voice search (v0.28.53): bundled offline Chinese ASR
+  /// (sherpa-onnx zh-14M) with our own native bottom sheet —
+  /// no Google/system recognizer UI, no network.
   Future<void> _voiceSearch() async {
     if (_listening) return;
     setState(() => _listening = true);
-    final text = await VoiceSearch.recognize();
+    final partial = ValueNotifier<String>('');
+    final status = ValueNotifier<String>('正在准备离线语音模型…');
+    final sheet = showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141414),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(24, 14, 24, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(height: 22),
+              TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0.92, end: 1.08),
+                duration: const Duration(milliseconds: 700),
+                curve: Curves.easeInOut,
+                builder: (context, scale, child) =>
+                    Transform.scale(scale: scale, child: child),
+                child: Container(
+                  width: 76,
+                  height: 76,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFFE50914),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.mic_rounded,
+                    color: Colors.white,
+                    size: 38,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              ValueListenableBuilder<String>(
+                valueListenable: partial,
+                builder: (context, text, _) => Text(
+                  text.isEmpty ? '说出片名' : text,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: text.isEmpty ? Colors.white54 : Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              ValueListenableBuilder<String>(
+                valueListenable: status,
+                builder: (context, text, _) => Text(
+                  text,
+                  style: const TextStyle(
+                    color: Colors.white54,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 22),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: () {
+                        VoiceSearch.cancel();
+                        Navigator.of(sheetContext).pop();
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white70,
+                        side: const BorderSide(color: Colors.white24),
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      child: const Text('取消'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: () => VoiceSearch.finish(),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFE50914),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(vertical: 13),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      child: const Text('说完了'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    var sheetOpen = true;
+    sheet.then((_) {
+      sheetOpen = false;
+      VoiceSearch.cancel();
+    });
+    final text = await VoiceSearch.recognize(
+      onPartial: (t) => partial.value = t,
+      onStatus: (t) => status.value = t,
+    );
+    if (mounted && sheetOpen) Navigator.of(context).pop();
+    await sheet;
+    partial.dispose();
+    status.dispose();
     if (!mounted) return;
     setState(() => _listening = false);
     if (text == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            VoiceSearch.lastError ?? '没听清，可打字搜索',
+      if (VoiceSearch.lastError != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(VoiceSearch.lastError!),
+            duration: const Duration(seconds: 6),
           ),
-          duration: const Duration(seconds: 6),
-        ),
-      );
+        );
+      }
       return;
     }
     _ctrl.text = text;

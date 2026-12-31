@@ -66,3 +66,83 @@ dependencies {
     implementation("org.jsoup:jsoup:1.18.1")
 }
 
+// v0.28.53: bundled offline Chinese ASR model (sherpa-onnx
+// streaming Zipformer zh-14M int8, Apache-2.0, ~25 MB). The
+// binary model files cannot ride the text snapshot push, so
+// the build downloads them from Hugging Face into Android
+// assets; MainActivity copies them to filesDir on first use.
+val asrModelFiles = mapOf(
+    "encoder.int8.onnx" to
+        ("encoder-epoch-99-avg-1.int8.onnx" to 21621684L),
+    "decoder.int8.onnx" to
+        ("decoder-epoch-99-avg-1.int8.onnx" to 1888682L),
+    "joiner.int8.onnx" to
+        ("joiner-epoch-99-avg-1.int8.onnx" to 1795562L),
+    "tokens.txt" to ("tokens.txt" to 48697L)
+)
+val downloadAsrModel = tasks.register("downloadAsrModel") {
+    doLast {
+        val dir = file("src/main/assets/asr")
+        dir.mkdirs()
+        val base = "https://huggingface.co/csukuangfj/" +
+            "sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23" +
+            "/resolve/main/"
+        for ((local, remoteAndSize) in asrModelFiles) {
+            val (remote, size) = remoteAndSize
+            val dest = File(dir, local)
+            if (dest.exists() && dest.length() == size) continue
+            println("Downloading ASR model $remote")
+            val conn = java.net.URI(base + remote).toURL()
+                .openConnection() as java.net.HttpURLConnection
+            conn.setRequestProperty("User-Agent", "MochiPlay-CI")
+            conn.inputStream.use { input ->
+                dest.outputStream().use { input.copyTo(it) }
+            }
+            check(dest.length() == size) {
+                "ASR model $local size mismatch: ${dest.length()} != $size"
+            }
+        }
+    }
+}
+val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
+    doLast {
+        val dir = file("src/main/jniLibs/arm64-v8a")
+        dir.mkdirs()
+        val libs = listOf(
+            "libsherpa-onnx-c-api.so",
+            "libsherpa-onnx-cxx-api.so",
+            "libonnxruntime.so"
+        )
+        if (libs.all { File(dir, it).exists() && File(dir, it).length() > 0 }) {
+            return@doLast
+        }
+        val archive = File(dir, "sherpa-arm64.tar.gz")
+        println("Downloading sherpa-onnx Android arm64 native libs")
+        val conn = java.net.URI(
+            "https://pub.dev/api/archives/" +
+                "sherpa_onnx_android_arm64-2.0.4.tar.gz"
+        ).toURL().openConnection() as java.net.HttpURLConnection
+        conn.setRequestProperty("User-Agent", "MochiPlay-CI")
+        conn.inputStream.use { input ->
+            archive.outputStream().use { input.copyTo(it) }
+        }
+        val proc = ProcessBuilder(
+            "tar", "xzf", archive.absolutePath,
+            "-C", dir.absolutePath,
+            "--strip-components=5",
+            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-c-api.so",
+            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-cxx-api.so",
+            "android/src/main/jniLibs/arm64-v8a/libonnxruntime.so"
+        ).redirectErrorStream(true).start()
+        val output = proc.inputStream.readBytes().decodeToString()
+        check(proc.waitFor() == 0) { "tar extract failed: $output" }
+        archive.delete()
+        for (lib in libs) {
+            check(File(dir, lib).length() > 0) { "missing $lib" }
+        }
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(downloadAsrModel)
+    dependsOn(downloadSherpaLibs)
+}
