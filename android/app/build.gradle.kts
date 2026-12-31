@@ -101,4 +101,44 @@ val downloadAsrModel = tasks.register("downloadAsrModel") {
         }
     }
 }
-tasks.named("preBuild") { dependsOn(downloadAsrModel) }
+val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
+    doLast {
+        val dir = file("src/main/jniLibs/arm64-v8a")
+        dir.mkdirs()
+        val libs = listOf(
+            "libsherpa-onnx-c-api.so",
+            "libsherpa-onnx-cxx-api.so",
+            "libonnxruntime.so"
+        )
+        if (libs.all { File(dir, it).exists() && File(dir, it).length() > 0 }) {
+            return@doLast
+        }
+        val archive = File(layout.buildDirectory.get().asFile, "sherpa-arm64.tar.gz")
+        archive.parentFile.mkdirs()
+        println("Downloading sherpa-onnx Android arm64 native libs")
+        java.net.URI(
+            "https://pub.dev/api/archives/" +
+                "sherpa_onnx_android_arm64-2.0.4.tar.gz"
+        ).toURL().openStream().use { input ->
+            archive.outputStream().use { input.copyTo(it) }
+        }
+        copy {
+            from(tarTree(resources.gzip(archive)))
+            include("android/src/main/jniLibs/arm64-v8a/*.so")
+            into(layout.buildDirectory.dir("sherpa-extract").get().asFile)
+        }
+        val extracted = File(
+            layout.buildDirectory.get().asFile,
+            "sherpa-extract/android/src/main/jniLibs/arm64-v8a"
+        )
+        for (lib in libs) {
+            val src = File(extracted, lib)
+            check(src.exists() && src.length() > 0) { "missing $lib" }
+            src.copyTo(File(dir, lib), overwrite = true)
+        }
+    }
+}
+tasks.named("preBuild") {
+    dependsOn(downloadAsrModel)
+    dependsOn(downloadSherpaLibs)
+}

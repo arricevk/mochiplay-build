@@ -542,12 +542,11 @@ packages:
     source: hosted
     version: "2.0.4"
   sherpa_onnx_android_arm64:
-    dependency: transitive
+    dependency: "direct overridden"
     description:
-      name: sherpa_onnx_android_arm64
-      sha256: "8aab5f9db91711210e61eb059ac9f15d674101f595136a96aa07fc9feab84e92"
-      url: "https://pub.dev"
-    source: hosted
+      path: "local_plugins/sherpa_onnx_android_arm64"
+      relative: true
+    source: path
     version: "2.0.4"
   sherpa_onnx_android_armeabi:
     dependency: transitive
