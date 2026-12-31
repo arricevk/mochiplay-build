@@ -8,6 +8,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../services/crash_marker.dart';
 import '../services/error_log.dart';
+import '../services/hls_proxy.dart';
 import '../services/perf_profile.dart';
 import '../services/maccms.dart';
 import '../services/pan_host_client.dart';
@@ -1595,6 +1596,9 @@ class _VodTabState extends State<VodTab> {
     unawaited(
       state.siteHealth.retestPendingIncrementally(
         state.allSites.where(state.siteSupported).toList(),
+        playbackActive: () => HlsProxy.instance.playbackDemandActive,
+        concurrency:
+            PerfProfileService.instance.current.backgroundConcurrency,
       ),
     );
     if (chosen != null && mounted) {

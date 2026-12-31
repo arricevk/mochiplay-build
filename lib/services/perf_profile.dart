@@ -99,6 +99,7 @@ class PerfProfile {
     required this.backgroundConcurrency,
     required this.deepBackgroundConcurrency,
     required this.maxConnectionsPerHost,
+    required this.posterConcurrency,
     required this.listCacheExtent,
   });
 
@@ -144,6 +145,12 @@ class PerfProfile {
 
   final int maxConnectionsPerHost;
 
+  /// Max poster downloads in flight at once (v0.28.56).
+  /// Image.network otherwise fires every visible+cacheExtent
+  /// poster simultaneously, competing with playback/detail
+  /// calls for sockets and decode CPU on scroll.
+  final int posterConcurrency;
+
   /// Scroll cacheExtent for long lists/grids (live channels, VOD
   /// grid): how much off-screen content stays built (and keeps
   /// its decoded posters alive). Flutter's default is 250; both
@@ -170,6 +177,7 @@ class PerfProfile {
     backgroundConcurrency: 4,
     deepBackgroundConcurrency: 2,
     maxConnectionsPerHost: 16,
+    posterConcurrency: 6,
     listCacheExtent: 160,
   );
 
@@ -190,6 +198,7 @@ class PerfProfile {
     backgroundConcurrency: 2,
     deepBackgroundConcurrency: 1,
     maxConnectionsPerHost: 8,
+    posterConcurrency: 3,
     listCacheExtent: 120,
   );
 

@@ -224,7 +224,47 @@ void notePosterFailure(String url, {DateTime? now}) {
   }
 }
 
-class PosterImage extends StatelessWidget {
+
+/// Poster download concurrency gate (v0.28.56): a fast scroll
+/// used to fire every visible + cacheExtent poster at once,
+/// competing with playback/detail traffic for sockets and
+/// decode CPU. At most [PerfProfile.posterConcurrency]
+/// network posters load at once; the rest show the placeholder
+/// and start as slots free. Cache hits bypass the gate.
+class PosterLoadGate {
+  int _active = 0;
+  final List<Completer<void>> _waiters = [];
+
+  int get active => _active;
+  int get waiting => _waiters.length;
+
+  Future<void> acquire(int limit) {
+    if (_active < limit) {
+      _active++;
+      return Future.value();
+    }
+    final c = Completer<void>();
+    _waiters.add(c);
+    return c.future;
+  }
+
+  void release() {
+    if (_waiters.isNotEmpty) {
+      // Hand the slot straight to the next waiter.
+      _waiters.removeAt(0).complete();
+    } else if (_active > 0) {
+      _active--;
+    }
+  }
+
+  /// Drop a queued waiter (widget disposed before its turn).
+  /// Returns true when it was still queued.
+  bool cancel(Completer<void> waiter) => _waiters.remove(waiter);
+}
+
+final posterLoadGate = PosterLoadGate();
+
+class PosterImage extends StatefulWidget {
   const PosterImage({
     super.key,
     required this.url,
@@ -239,11 +279,107 @@ class PosterImage extends StatelessWidget {
   final int decodeWidth;
 
   @override
+  State<PosterImage> createState() => _PosterImageState();
+}
+
+class _PosterImageState extends State<PosterImage> {
+  bool _slotHeld = false;
+  bool _granted = false;
+  Completer<void>? _waiter;
+
+  int get _cacheWidth {
+    final profile = PerfProfileService.instance.current;
+    return widget.decodeWidth > 400
+        ? profile.heroDecodeWidth
+        : (widget.decodeWidth < profile.posterDecodeWidth
+              ? widget.decodeWidth
+              : profile.posterDecodeWidth);
+  }
+
+  ImageProvider get _provider =>
+      ResizeImage(NetworkImage(widget.url!), width: _cacheWidth);
+
+  bool get _needsNetwork {
+    final url = widget.url;
+    if (url == null || url.isEmpty) return false;
+    if (posterRecentlyFailed(url)) return false;
+    return !PaintingBinding.instance.imageCache.containsKey(_provider);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _requestSlot();
+  }
+
+  @override
+  void didUpdateWidget(PosterImage old) {
+    super.didUpdateWidget(old);
+    if (old.url != widget.url) {
+      _releaseSlot();
+      _granted = false;
+      _requestSlot();
+    }
+  }
+
+  void _requestSlot() {
+    if (!_needsNetwork) {
+      _granted = true;
+      return;
+    }
+    final limit = PerfProfileService.instance.current.posterConcurrency;
+    if (posterLoadGate.active < limit) {
+      _slotHeld = true;
+      _granted = true;
+      // Take the slot synchronously via acquire's fast path.
+      posterLoadGate.acquire(limit);
+      return;
+    }
+    final waiter = Completer<void>();
+    _waiter = waiter;
+    posterLoadGate._waiters.add(waiter);
+    waiter.future.then((_) {
+      if (!mounted) {
+        posterLoadGate.release();
+        return;
+      }
+      setState(() {
+        _slotHeld = true;
+        _granted = true;
+      });
+    });
+  }
+
+  void _releaseSlot() {
+    final waiter = _waiter;
+    if (waiter != null) {
+      posterLoadGate.cancel(waiter);
+      _waiter = null;
+    }
+    if (_slotHeld) {
+      _slotHeld = false;
+      posterLoadGate.release();
+    }
+  }
+
+  void _onLoaded() {
+    // Release after the frame so the next poster starts
+    // without rebuilding this one mid-build.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _releaseSlot());
+  }
+
+  @override
+  void dispose() {
+    _releaseSlot();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final smooth = context.select<AppState, bool>(
       (s) => smoothVisualsEnabled(s.settings),
     );
-    final pair = MochiColors.pairFor(title);
+    final pair = MochiColors.pairFor(widget.title);
     final placeholder = DecoratedBox(
       decoration: BoxDecoration(
         color: smooth ? pair.$1 : null,
@@ -257,7 +393,7 @@ class PosterImage extends StatelessWidget {
       ),
       child: Center(
         child: Text(
-          title.isEmpty ? 'M' : title.characters.first,
+          widget.title.isEmpty ? 'M' : widget.title.characters.first,
           style: const TextStyle(
             fontSize: 36,
             fontWeight: FontWeight.w700,
@@ -266,25 +402,26 @@ class PosterImage extends StatelessWidget {
         ),
       ),
     );
-    if (url == null || url!.isEmpty) return placeholder;
-    if (posterRecentlyFailed(url!)) return placeholder;
-    return Image.network(
-      url!,
+    if (widget.url == null || widget.url!.isEmpty) return placeholder;
+    if (posterRecentlyFailed(widget.url!)) return placeholder;
+    if (!_granted) return placeholder;
+    return Image(
+      image: _provider,
       fit: BoxFit.cover,
-      // Decode posters at thumbnail size: less memory, faster scroll.
-      cacheWidth: decodeWidth > 400
-          ? PerfProfileService.instance.current.heroDecodeWidth
-          : (decodeWidth < PerfProfileService.instance.current.posterDecodeWidth
-                ? decodeWidth
-                : PerfProfileService.instance.current.posterDecodeWidth),
       gaplessPlayback: true,
       filterQuality: FilterQuality.low,
       errorBuilder: (_, _, _) {
-        notePosterFailure(url!);
+        notePosterFailure(widget.url!);
+        _onLoaded();
         return placeholder;
       },
-      loadingBuilder: (context, child, progress) =>
-          progress == null ? child : placeholder,
+      loadingBuilder: (context, child, progress) {
+        if (progress == null) {
+          _onLoaded();
+          return child;
+        }
+        return placeholder;
+      },
     );
   }
 }

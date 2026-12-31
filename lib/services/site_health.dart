@@ -1202,8 +1202,14 @@ class SiteContentValidator {
         listError = e;
       }
       if (entries.isNotEmpty) {
+        // LRU cap (v0.28.56): evict oldest instead of clearing
+        // all 512 — a full clear forced deep re-checks to
+        // refetch every home list it had just proven.
+        _homeCache.remove(site.fingerprint);
         _homeCache[site.fingerprint] = (entries, _now());
-        if (_homeCache.length > 512) _homeCache.clear();
+        while (_homeCache.length > 256) {
+          _homeCache.remove(_homeCache.keys.first);
+        }
       }
     }
     if (entries.isEmpty && listError != null) {
@@ -2444,6 +2450,8 @@ class SiteHealthService extends ChangeNotifier {
     List<VodSite> sites, {
     int limit = 32,
     Duration minAge = const Duration(hours: 1),
+    bool Function()? playbackActive,
+    int concurrency = 4,
   }) async {
     if (_incrementalRunning || _batchDepth > 0) return 0;
     final targets = incrementalRetestTargets(
@@ -2460,7 +2468,14 @@ class SiteHealthService extends ChangeNotifier {
         targets,
         force: true,
         depth: SiteCheckDepth.quick,
-        concurrencyOverride: 4,
+        // Yield to playback like manual screening (v0.28.56):
+        // this background batch previously ran 4-wide even
+        // while a stream was pulling.
+        concurrencyOverride: screeningWorkerCap(
+          workers: concurrency,
+          playbackActive: playbackActive?.call() ?? false,
+          deep: false,
+        ),
         // Small batch: DNS pre-warm costs more than it saves.
         dnsWarmup: false,
       );
