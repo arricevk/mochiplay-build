@@ -1,5 +1,5 @@
-import HttpURLConnection
-import URI
+import java.net.HttpURLConnection
+import java.net.URI
 
 plugins {
     id("com.android.application")
