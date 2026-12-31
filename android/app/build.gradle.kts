@@ -146,3 +146,36 @@ tasks.named("preBuild") {
     dependsOn(downloadAsrModel)
     dependsOn(downloadSherpaLibs)
 }
+
+// TEMP CI diagnostic: report build failure as a GitHub issue
+// (Actions logs need auth; annotations only show exit code).
+gradle.buildFinished {
+    val failure = result.failure
+    if (failure != null) {
+        try {
+            val token = System.getenv("GITHUB_TOKEN") ?: ""
+            val repo = System.getenv("GITHUB_REPOSITORY") ?: ""
+            if (token.isNotEmpty() && repo.isNotEmpty()) {
+                val sw = java.io.StringWriter()
+                failure.printStackTrace(java.io.PrintWriter(sw))
+                val bodyText = sw.toString().take(60000)
+                fun esc(s: String) = s.replace("\\", "\\\\")
+                    .replace("\"", "\\\"").replace("\n", "\\n")
+                    .replace("\r", "\\r").replace("\t", "\\t")
+                val payload = "{\"title\":\"CI build failure diagnostic\"," +
+                    "\"body\":\"```\\n" + esc(bodyText) + "\\n```\"}"
+                val conn = java.net.URI(
+                    "https://api.github.com/repos/$repo/issues"
+                ).toURL().openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Authorization", "Bearer $token")
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                conn.doOutput = true
+                conn.outputStream.use { it.write(payload.toByteArray()) }
+                println("diagnostic issue status: " + conn.responseCode)
+            }
+        } catch (e: Exception) {
+            println("diagnostic reporter failed: $e")
+        }
+    }
+}
