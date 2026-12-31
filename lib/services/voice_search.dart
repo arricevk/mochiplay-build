@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -28,15 +27,8 @@ class VoiceSearch {
   static Timer? _maxTimer;
   static String _partial = '';
 
-  static const _modelFiles = <String, int>{
-    'encoder.int8.onnx': 21621684,
-    'decoder.int8.onnx': 1888682,
-    'joiner.int8.onnx': 1795562,
-    'tokens.txt': 48697,
-  };
-
-  /// Copy bundled model assets to filesDir/asr once (sherpa
-  /// needs real file paths) and create the recognizer.
+  /// Native copies bundled model assets to filesDir/asr once
+  /// (sherpa needs real file paths); create the recognizer.
   static Future<sherpa.OnlineRecognizer> _ensureRecognizer(
     void Function(String status) onStatus,
   ) async {
@@ -44,22 +36,9 @@ class VoiceSearch {
     if (cached != null) return cached;
     onStatus('正在准备离线语音模型…');
     final dirPath =
-        await _channel.invokeMethod<String>('modelDir') ?? '';
+        await _channel.invokeMethod<String>('copyModel') ?? '';
     if (dirPath.isEmpty) {
-      throw StateError('无法获取模型目录');
-    }
-    final dir = Directory(dirPath);
-    await dir.create(recursive: true);
-    for (final entry in _modelFiles.entries) {
-      final file = File('$dirPath/${entry.key}');
-      if (await file.exists() && await file.length() == entry.value) {
-        continue;
-      }
-      final data = await rootBundle.load('assets/asr/${entry.key}');
-      await file.writeAsBytes(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-        flush: true,
-      );
+      throw StateError('无法准备离线语音模型');
     }
     if (!_bindingsReady) {
       sherpa.initBindings();

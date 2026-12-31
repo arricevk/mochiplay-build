@@ -40,4 +40,4 @@ OpenList 为 AGPL-3.0；上表借鉴同样限于互操作接口事实（域名�
   `sherpa_onnx` 2.0.4 及其 Android arm64 原生库，随包分发。
 - 中文流式模型 `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`
   int8 版（encoder/decoder/joiner/tokens，约 25 MB，Apache-2.0），
-  置于 `assets/asr/`，首次使用复制到应用 filesDir 后离线运行。
+  构建时下载至 Android assets/asr/，首次使用复制到应用 filesDir 后离线运行。

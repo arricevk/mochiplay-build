@@ -52,3 +52,5 @@ dist/
 
 # Offline ASR model binaries (fetched by tools/restore_assets.py)
 assets/asr/
+
+android/app/src/main/assets/asr/

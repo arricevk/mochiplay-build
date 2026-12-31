@@ -209,9 +209,22 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "ensurePermission" -> ensureRecordPermission(result)
-                "modelDir" -> result.success(
-                    File(filesDir, "asr").absolutePath
-                )
+                "copyModel" -> {
+                    Thread {
+                        try {
+                            val dir = copyAsrModelAssets()
+                            mainHandler.post { result.success(dir) }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                result.error(
+                                    "model_copy_failed",
+                                    "离线语音模型准备失败：${e.message}",
+                                    null
+                                )
+                            }
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
                 "startRecording" -> {
                     startVoiceRecording()
                     result.success(null)
@@ -446,6 +459,26 @@ class MainActivity : FlutterActivity() {
         result.success(
             grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
         )
+    }
+
+    private fun copyAsrModelAssets(): String {
+        val dir = File(filesDir, "asr")
+        dir.mkdirs()
+        val expected = mapOf(
+            "encoder.int8.onnx" to 21621684L,
+            "decoder.int8.onnx" to 1888682L,
+            "joiner.int8.onnx" to 1795562L,
+            "tokens.txt" to 48697L
+        )
+        for ((name, size) in expected) {
+            val dest = File(dir, name)
+            if (dest.exists() && dest.length() == size) continue
+            assets.open("asr/$name").use { input ->
+                dest.outputStream().use { input.copyTo(it) }
+            }
+            check(dest.length() == size) { "$name 大小不对" }
+        }
+        return dir.absolutePath
     }
 
     private fun startVoiceRecording() {
