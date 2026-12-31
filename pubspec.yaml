@@ -1,7 +1,7 @@
 name: mochiplay
 description: "MochiPlay — a cute, glassy open-source player for your own subscriptions and web streams."
 publish_to: 'none'
-version: 0.28.55+2083
+version: 0.28.56+2084
 
 environment:
   sdk: ^3.14.4
@@ -20,25 +20,12 @@ dependencies:
   shared_preferences: ^2.5.6
   xml: ^7.4.0
   fast_gbk: ^1.0.0
-  # Offline Chinese ASR (bundled sherpa-onnx zh-14M int8 model)
-  sherpa_onnx: ^2.0.4
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
 
-dependency_overrides:
-  # Upstream plugin build script is AGP 7-era and fails under
-  # AGP 9; local stub + Gradle-downloaded native libs instead.
-  sherpa_onnx_android_arm64:
-    path: local_plugins/sherpa_onnx_android_arm64
-  sherpa_onnx_android_armeabi:
-    path: local_plugins/sherpa_onnx_android_armeabi
-  sherpa_onnx_android_x86_64:
-    path: local_plugins/sherpa_onnx_android_x86_64
-  sherpa_onnx_android_x86:
-    path: local_plugins/sherpa_onnx_android_x86
 
 flutter:
   uses-material-design: true

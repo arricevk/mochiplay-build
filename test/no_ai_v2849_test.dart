@@ -1,6 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mochiplay/services/header_retry.dart';
-import 'package:mochiplay/services/voice_search.dart';
 import 'package:mochiplay/settings.dart';
 
 void main() {
@@ -40,11 +39,6 @@ void main() {
       final refilled = migrated.copyWith(proxy: 'http://127.0.0.1:1080');
       final round = AppSettings.fromJson(refilled.toJson());
       expect(round.proxy, 'http://127.0.0.1:1080');
-    });
-    test('voice query normalization strips punctuation', () {
-      expect(normalizeVoiceQuery('云初令。'), '云初令');
-      expect(normalizeVoiceQuery('  沙丘3！ '), '沙丘3');
-      expect(normalizeVoiceQuery(''), '');
     });
     test('v48 settings keep playback proxy as stored', () {
       final s = AppSettings.fromJson({

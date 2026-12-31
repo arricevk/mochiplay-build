@@ -1,7 +1,5 @@
 package com.zephyr.mochiplay
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
@@ -17,15 +15,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
-import android.speech.RecognizerIntent
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Bundle
 import android.util.Rational
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.PrintWriter
@@ -42,10 +35,6 @@ class MainActivity : FlutterActivity() {
     private var pendingSafCreateResult: MethodChannel.Result? = null
     private var pendingSafCreateText: String? = null
     private var pendingSafOpenResult: MethodChannel.Result? = null
-    private var pendingVoiceResult: MethodChannel.Result? = null
-    private var voiceAudioSink: EventChannel.EventSink? = null
-    @Volatile private var voiceRecording = false
-    private var voiceRecordThread: Thread? = null
     private var perfChannel: MethodChannel? = null
 
     /** SAF / file-picker IO off the main thread (v0.24): reading a
@@ -107,7 +96,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         installNativeCrashLog()
-        checkVoiceStageMarker()
+        cleanupRemovedVoiceFiles()
         logPreviousExitReason()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "mochiplay/pip")
             .setMethodCallHandler { call, result ->
@@ -200,80 +189,6 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
-        // v0.28.53: offline voice search. Dart runs the bundled
-        // sherpa-onnx zh-14M model; native only handles the mic
-        // permission, the model directory, and streaming 16 kHz
-        // mono PCM16 to Dart. No system recognizer (the phone
-        // has no domestic RecognitionService and Google speech
-        // needs a VPN), no native dialog.
-        MethodChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            "mochiplay/voice_search"
-        ).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "ensurePermission" -> ensureRecordPermission(result)
-                "stage" -> {
-                    // Breadcrumb before each native-risky voice
-                    // step; a sherpa abort cannot be caught in
-                    // Dart, so the marker names the crash stage
-                    // on next launch (see checkVoiceStageMarker).
-                    val stage = call.arguments as? String ?: ""
-                    try {
-                        val f = File(filesDir, "voice_stage.txt")
-                        if (stage.isEmpty()) f.delete()
-                        else f.writeText(stage)
-                    } catch (_: Throwable) {
-                    }
-                    if (stage.isNotEmpty()) {
-                        NativeErrorLog.append(
-                            codeCacheDir, "VoiceStage", stage
-                        )
-                    }
-                    result.success(null)
-                }
-                "copyModel" -> {
-                    Thread {
-                        try {
-                            val dir = copyAsrModelAssets()
-                            mainHandler.post { result.success(dir) }
-                        } catch (e: Exception) {
-                            mainHandler.post {
-                                result.error(
-                                    "model_copy_failed",
-                                    "离线语音模型准备失败：${e.message}",
-                                    null
-                                )
-                            }
-                        }
-                    }.apply { isDaemon = true; start() }
-                }
-                "startRecording" -> {
-                    startVoiceRecording()
-                    result.success(null)
-                }
-                "stopRecording" -> {
-                    stopVoiceRecording()
-                    result.success(null)
-                }
-                else -> result.notImplemented()
-            }
-        }
-        EventChannel(
-            flutterEngine.dartExecutor.binaryMessenger,
-            "mochiplay/voice_audio"
-        ).setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(
-                arguments: Any?,
-                events: EventChannel.EventSink?
-            ) {
-                voiceAudioSink = events
-            }
-
-            override fun onCancel(arguments: Any?) {
-                voiceAudioSink = null
-                stopVoiceRecording()
-            }
-        })
         // v0.18: SAF file export/import/share (config JSON, error
         // log) so large payloads never ride the clipboard.
         MethodChannel(
@@ -447,137 +362,17 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /**
-     * Offline voice search (v0.28.53): permission + raw PCM
-     * capture for the bundled sherpa-onnx model in Dart.
-     */
-    private fun ensureRecordPermission(result: MethodChannel.Result) {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            result.success(true)
-            return
-        }
-        if (pendingVoiceResult != null) {
-            result.success(false)
-            return
-        }
-        pendingVoiceResult = result
-        requestPermissions(
-            arrayOf(Manifest.permission.RECORD_AUDIO),
-            REQUEST_RECORD_AUDIO
-        )
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_RECORD_AUDIO) return
-        val result = pendingVoiceResult ?: return
-        pendingVoiceResult = null
-        result.success(
-            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        )
-    }
-
-    /** If the previous process died mid-voice (native abort in
-     * sherpa/recording), the stage marker survives; log it so
-     * 设置 → 错误日志 names the exact crash stage. */
-    private fun checkVoiceStageMarker() {
-        try {
-            val f = File(filesDir, "voice_stage.txt")
-            val stage = if (f.exists()) f.readText().trim() else ""
-            if (stage.isNotEmpty()) {
-                NativeErrorLog.append(
-                    codeCacheDir,
-                    "VoiceCrashStage",
-                    "上次语音闪退阶段=$stage"
-                )
-                f.delete()
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun copyAsrModelAssets(): String {
-        // v0.28.55: SenseVoice model downloads on first use
-        // (Dart side, resumable); native only provides the
-        // directory and frees the old bundled zh-14M model.
-        try {
-            File(filesDir, "asr").deleteRecursively()
-        } catch (_: Throwable) {
-        }
-        val dir = File(filesDir, "asr-sensevoice")
-        dir.mkdirs()
-        return dir.absolutePath
-    }
-
-    // Permission is checked in Dart flow via ensurePermission.
-    @SuppressLint("MissingPermission")
-    private fun startVoiceRecording() {
-        if (voiceRecording) return
-        voiceRecording = true
-        voiceRecordThread = Thread {
-            val sampleRate = 16000
-            val minBuffer = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            )
-            val recorder = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuffer, sampleRate * 2)
-                )
-            } catch (_: Exception) {
-                null
-            }
-            if (recorder == null ||
-                recorder.state != AudioRecord.STATE_INITIALIZED
-            ) {
-                recorder?.release()
-                voiceRecording = false
-                mainHandler.post {
-                    voiceAudioSink?.error(
-                        "record_failed", "麦克风初始化失败", null
-                    )
-                }
-                return@Thread
-            }
+    /** v0.28.56: voice search removed; free the downloaded
+     * SenseVoice model (~228 MB) and old ASR files once. */
+    private fun cleanupRemovedVoiceFiles() {
+        ioExecutor.execute {
             try {
-                recorder.startRecording()
-                val buffer = ByteArray(3200) // 100 ms of PCM16
-                while (voiceRecording) {
-                    val read = recorder.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        val chunk = buffer.copyOf(read)
-                        mainHandler.post { voiceAudioSink?.success(chunk) }
-                    } else if (read < 0) {
-                        break
-                    }
-                }
-            } catch (_: Exception) {
-                // Stopped or mic taken by another app; Dart times out.
-            } finally {
-                try {
-                    recorder.stop()
-                } catch (_: Exception) {
-                }
-                recorder.release()
-                voiceRecording = false
+                File(filesDir, "asr-sensevoice").deleteRecursively()
+                File(filesDir, "asr").deleteRecursively()
+                File(filesDir, "voice_stage.txt").delete()
+            } catch (_: Throwable) {
             }
-        }.apply { isDaemon = true; start() }
-    }
-
-    private fun stopVoiceRecording() {
-        voiceRecording = false
-        voiceRecordThread = null
+        }
     }
 
     private fun pickFile(result: MethodChannel.Result) {
@@ -713,18 +508,6 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
-        if (requestCode == REQUEST_VOICE_SEARCH) {
-            val result = pendingVoiceResult ?: return
-            pendingVoiceResult = null
-            val text = if (resultCode == Activity.RESULT_OK && data != null) {
-                data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                    ?.firstOrNull()
-            } else {
-                null // cancelled / nothing heard
-            }
-            result.success(text)
-            return
-        }
         if (requestCode != REQUEST_PICK_FILE) return
         val result = pendingFileResult ?: return
         pendingFileResult = null
@@ -784,8 +567,7 @@ class MainActivity : FlutterActivity() {
             pendingCloudLoginResult,
             pendingSniffResult,
             pendingSafCreateResult,
-            pendingSafOpenResult,
-            pendingVoiceResult
+            pendingSafOpenResult
         )
         pendingFileResult = null
         pendingCloudLoginResult = null
@@ -793,8 +575,6 @@ class MainActivity : FlutterActivity() {
         pendingSafCreateResult = null
         pendingSafCreateText = null
         pendingSafOpenResult = null
-        pendingVoiceResult = null
-        stopVoiceRecording()
         for (pending in pendings) {
             try {
                 pending.error("destroyed", "页面已关闭，操作已取消", null)
@@ -832,8 +612,6 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_SNIFF = 4713
         private const val REQUEST_SAF_CREATE = 4714
         private const val REQUEST_SAF_OPEN = 4715
-        private const val REQUEST_VOICE_SEARCH = 4716
-        private const val REQUEST_RECORD_AUDIO = 4717
 
         /** 32 MiB text cap for SAF import (config JSON / log). */
         private const val MAX_SAF_TEXT_BYTES = 32 * 1024 * 1024

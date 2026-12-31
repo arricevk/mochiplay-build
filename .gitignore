@@ -50,10 +50,3 @@ dist/
 
 /android/build/
 
-# Offline ASR model binaries (fetched by tools/restore_assets.py)
-assets/asr/
-
-android/app/src/main/assets/asr/
-
-android/app/src/main/jniLibs/arm64-v8a/libsherpa-onnx-*.so
-android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so

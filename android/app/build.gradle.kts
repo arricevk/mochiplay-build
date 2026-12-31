@@ -1,6 +1,3 @@
-import java.net.HttpURLConnection
-import java.net.URI
-
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -67,50 +64,5 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jsoup:jsoup:1.18.1")
-}
-
-// v0.28.55: SenseVoiceSmall int8 (239 MB) is downloaded on
-// first voice use instead of bundled, so no ASR model assets
-// ride the APK; only sherpa native libs are fetched here.
-val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
-    doLast {
-        val dir = file("src/main/jniLibs/arm64-v8a")
-        dir.mkdirs()
-        val libs = listOf(
-            "libsherpa-onnx-c-api.so",
-            "libsherpa-onnx-cxx-api.so",
-            "libonnxruntime.so"
-        )
-        if (libs.all { File(dir, it).exists() && File(dir, it).length() > 0 }) {
-            return@doLast
-        }
-        val archive = File(dir, "sherpa-arm64.tar.gz")
-        println("Downloading sherpa-onnx Android arm64 native libs")
-        val conn = URI(
-            "https://pub.dev/api/archives/" +
-                "sherpa_onnx_android_arm64-2.0.4.tar.gz"
-        ).toURL().openConnection() as HttpURLConnection
-        conn.setRequestProperty("User-Agent", "MochiPlay-CI")
-        conn.inputStream.use { input ->
-            archive.outputStream().use { input.copyTo(it) }
-        }
-        val proc = ProcessBuilder(
-            "tar", "xzf", archive.absolutePath,
-            "-C", dir.absolutePath,
-            "--strip-components=5",
-            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-c-api.so",
-            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-cxx-api.so",
-            "android/src/main/jniLibs/arm64-v8a/libonnxruntime.so"
-        ).redirectErrorStream(true).start()
-        val output = proc.inputStream.readBytes().decodeToString()
-        check(proc.waitFor() == 0) { "tar extract failed: $output" }
-        archive.delete()
-        for (lib in libs) {
-            check(File(dir, lib).length() > 0) { "missing $lib" }
-        }
-    }
-}
-tasks.named("preBuild") {
-    dependsOn(downloadSherpaLibs)
 }
 
