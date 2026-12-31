@@ -92,7 +92,10 @@ val downloadAsrModel = tasks.register("downloadAsrModel") {
             val dest = File(dir, local)
             if (dest.exists() && dest.length() == size) continue
             println("Downloading ASR model $remote")
-            java.net.URI(base + remote).toURL().openStream().use { input ->
+            val conn = java.net.URI(base + remote).toURL()
+                .openConnection() as java.net.HttpURLConnection
+            conn.setRequestProperty("User-Agent", "MochiPlay-CI")
+            conn.inputStream.use { input ->
                 dest.outputStream().use { input.copyTo(it) }
             }
             check(dest.length() == size) {
@@ -113,28 +116,29 @@ val downloadSherpaLibs = tasks.register("downloadSherpaLibs") {
         if (libs.all { File(dir, it).exists() && File(dir, it).length() > 0 }) {
             return@doLast
         }
-        val archive = File(layout.buildDirectory.get().asFile, "sherpa-arm64.tar.gz")
-        archive.parentFile.mkdirs()
+        val archive = File(dir, "sherpa-arm64.tar.gz")
         println("Downloading sherpa-onnx Android arm64 native libs")
-        java.net.URI(
+        val conn = java.net.URI(
             "https://pub.dev/api/archives/" +
                 "sherpa_onnx_android_arm64-2.0.4.tar.gz"
-        ).toURL().openStream().use { input ->
+        ).toURL().openConnection() as java.net.HttpURLConnection
+        conn.setRequestProperty("User-Agent", "MochiPlay-CI")
+        conn.inputStream.use { input ->
             archive.outputStream().use { input.copyTo(it) }
         }
-        copy {
-            from(tarTree(resources.gzip(archive)))
-            include("android/src/main/jniLibs/arm64-v8a/*.so")
-            into(layout.buildDirectory.dir("sherpa-extract").get().asFile)
-        }
-        val extracted = File(
-            layout.buildDirectory.get().asFile,
-            "sherpa-extract/android/src/main/jniLibs/arm64-v8a"
-        )
+        val proc = ProcessBuilder(
+            "tar", "xzf", archive.absolutePath,
+            "-C", dir.absolutePath,
+            "--strip-components=5",
+            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-c-api.so",
+            "android/src/main/jniLibs/arm64-v8a/libsherpa-onnx-cxx-api.so",
+            "android/src/main/jniLibs/arm64-v8a/libonnxruntime.so"
+        ).redirectErrorStream(true).start()
+        val output = proc.inputStream.readBytes().decodeToString()
+        check(proc.waitFor() == 0) { "tar extract failed: $output" }
+        archive.delete()
         for (lib in libs) {
-            val src = File(extracted, lib)
-            check(src.exists() && src.length() > 0) { "missing $lib" }
-            src.copyTo(File(dir, lib), overwrite = true)
+            check(File(dir, lib).length() > 0) { "missing $lib" }
         }
     }
 }
