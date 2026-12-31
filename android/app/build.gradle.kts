@@ -147,34 +147,3 @@ tasks.named("preBuild") {
     dependsOn(downloadSherpaLibs)
 }
 
-// TEMP CI diagnostic: commit build failure to ci-diagnostic.txt
-// (Actions logs need auth; annotations only show exit code).
-gradle.buildFinished {
-    val failure = result.failure
-    if (failure != null) {
-        try {
-            val token = System.getenv("GITHUB_TOKEN") ?: ""
-            val repo = System.getenv("GITHUB_REPOSITORY") ?: ""
-            if (token.isNotEmpty() && repo.isNotEmpty()) {
-                val sw = java.io.StringWriter()
-                failure.printStackTrace(java.io.PrintWriter(sw))
-                val text = sw.toString().take(60000)
-                val b64 = java.util.Base64.getEncoder()
-                    .encodeToString(text.toByteArray())
-                val payload = "{\"message\":\"ci diagnostic\"," +
-                    "\"content\":\"" + b64 + "\"}"
-                val conn = java.net.URI(
-                    "https://api.github.com/repos/$repo/contents/ci-diagnostic.txt"
-                ).toURL().openConnection() as java.net.HttpURLConnection
-                conn.requestMethod = "PUT"
-                conn.setRequestProperty("Authorization", "Bearer $token")
-                conn.setRequestProperty("Accept", "application/vnd.github+json")
-                conn.doOutput = true
-                conn.outputStream.use { it.write(payload.toByteArray()) }
-                println("diagnostic status: " + conn.responseCode)
-            }
-        } catch (e: Exception) {
-            println("diagnostic reporter failed: $e")
-        }
-    }
-}
