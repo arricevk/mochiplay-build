@@ -369,6 +369,7 @@ Map<String, String> pan139PersonalHeaders({
   String? randStr,
   bool family = false,
   Pan139AuthorizationForm form = Pan139AuthorizationForm.openListBase64,
+  String mcloudClient = pan139McloudClient,
 }) {
   final sign = pan139SignBody(bodyJson, now: now, randStr: randStr);
   return <String, String>{
@@ -378,7 +379,7 @@ Map<String, String> pan139PersonalHeaders({
     'Cms-Device': 'default',
     'Content-Type': 'application/json;charset=UTF-8',
     'Mcloud-Channel': pan139McloudChannel,
-    'Mcloud-Client': pan139McloudClient,
+    'Mcloud-Client': mcloudClient,
     'Mcloud-Route': '001',
     'Mcloud-Sign': sign.headerValue,
     'Mcloud-Version': pan139WebVersion,
@@ -407,6 +408,7 @@ Map<String, String> pan139LegacyHeaders({
   String? randStr,
   bool family = false,
   Pan139AuthorizationForm form = Pan139AuthorizationForm.openListBase64,
+  String mcloudClient = pan139McloudClient,
 }) {
   final sign = pan139SignBody(bodyJson, now: now, randStr: randStr);
   return <String, String>{
@@ -415,7 +417,7 @@ Map<String, String> pan139LegacyHeaders({
     'Authorization': pan139AuthorizationHeader(credential, form: form),
     'Content-Type': 'application/json;charset=UTF-8',
     'mcloud-channel': pan139McloudChannel,
-    'mcloud-client': pan139McloudClient,
+    'mcloud-client': mcloudClient,
     'mcloud-sign': sign.headerValue,
     'mcloud-version': pan139WebVersion,
     'Origin': 'https://yun.139.com',
@@ -1196,3 +1198,38 @@ int _asInt(Object? v) {
   if (v is num) return v.toInt();
   return int.tryParse(v?.toString() ?? '') ?? 0;
 }
+
+// ------------------------------------------------------------ 邮箱 Cookie
+
+/// 139 mail-cookie channel (v0.28.63, frontier report):
+/// SmartStrm's maintained 139 login is the mail SSO cookie
+/// (`RMKEY` + `Os_SSo_Sid` from mail.10086.cn) exchanged for
+/// the drive authorization. The exchange itself needs the
+/// official login flow, so the host-side step is recognition
+/// and preservation: extract the mail pair verbatim from any
+/// harvested/pasted cookie string so it is never dropped by
+/// normalization, and let callers tell "mail cookie only"
+/// (needs official-page exchange) from "no credential".
+/// Returns '' when either segment is missing. Values are
+/// credentials — log lengths only, never the string.
+String pan139MailCookie(String credential) {
+  String? rmkey;
+  String? sid;
+  for (final part in credential.split(';')) {
+    final eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    final name = part.substring(0, eq).trim();
+    final value = part.substring(eq + 1).trim();
+    if (value.isEmpty) continue;
+    if (name == 'RMKEY') rmkey ??= value;
+    if (name == 'Os_SSo_Sid') sid ??= value;
+  }
+  if (rmkey == null || sid == null) return '';
+  return 'RMKEY=$rmkey; Os_SSo_Sid=$sid';
+}
+
+/// Whether [credential] carries only the mail SSO pair and no
+/// drive authorization segment (exchange still required).
+bool pan139MailCookieOnly(String credential) =>
+    pan139MailCookie(credential).isNotEmpty &&
+    !credential.toLowerCase().contains('authorization=');

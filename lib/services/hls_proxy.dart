@@ -1453,8 +1453,26 @@ int startupPrefetchLimit({
   required int limit,
   required int demandServed,
   int demandInFlight = 0,
+  bool firstByteSeen = false,
+  bool demandJoinedPrefetch = false,
 }) {
   if (demandServed > 0) return limit;
+  // 2-in-flight pipeline (v0.28.63, frontier report): once the
+  // first segment's first byte has landed (tee started, pipe
+  // proven), pre-issue exactly one more segment so its TTFB /
+  // slow-start overlaps the first segment's tail instead of
+  // opening an idle gap at the segment boundary — the dip
+  // before the picture stabilizes. Before first byte the
+  // first segment still owns the pipe alone (v0.28.62), so
+  // first frame is not delayed. Cap counts prefetch-started
+  // downloads: a demand that joined the first prefetch may
+  // start one extra (cap 2); a demand downloading on its own
+  // may start one prefetch beside it (cap 1). Total in flight
+  // is 2 either way.
+  if (firstByteSeen) {
+    final cap = demandJoinedPrefetch ? 2 : 1;
+    return limit < cap ? limit : cap;
+  }
   if (demandInFlight > 0) return 0;
   return limit < 1 ? limit : 1;
 }
@@ -1849,6 +1867,14 @@ class _Session {
   /// Segments actually served to mpv (hit or miss); gates the
   /// startup prefetch ramp (see [startupPrefetchLimit]).
   int _demandServed = 0;
+
+  /// First segment's first byte reached mpv (v0.28.63): opens
+  /// the 2-in-flight startup pipeline (see startupPrefetchLimit).
+  bool _firstByteSeen = false;
+
+  /// The first demand joined an in-flight prefetch (vs starting
+  /// its own download); sizes the pipeline cap.
+  bool _firstDemandJoinedPrefetch = false;
 
   /// Tier change mid-session: resize the cache and drop queued
   /// prefetch past the new window (in-flight downloads finish —
@@ -2442,6 +2468,9 @@ class _Session {
     // stream would need the full body anyway, and segment
     // Range reads are rare (seek probes).
     final hasRange = request.headers.value(HttpHeaders.rangeHeader) != null;
+    if (isFirstDemand) {
+      _firstDemandJoinedPrefetch = _inflight.containsKey(key);
+    }
     _demandInFlight++;
     try {
       final download = _fetchSegmentStream(originUri, demand: true);
@@ -2521,6 +2550,15 @@ class _Session {
         await response.flush();
         if (!wroteFirst) {
           wroteFirst = true;
+          if (traceFirst && !isLive) {
+            // Open the 2-in-flight pipeline: queue the window
+            // now (not after this segment fully serves) so the
+            // second segment's request/TTFB overlaps this
+            // segment's tail. The pump cap still allows only
+            // one extra download until first serve.
+            _firstByteSeen = true;
+            _scheduleWindow(_windowAfter(originUri));
+          }
           if (traceFirst) {
             StartupTrace.mark('first-seg-first-byte');
             if (isLive) {
@@ -2611,6 +2649,8 @@ class _Session {
       ),
       demandServed: _demandServed,
       demandInFlight: _demandInFlight,
+      firstByteSeen: _firstByteSeen,
+      demandJoinedPrefetch: _firstDemandJoinedPrefetch,
     );
     while (_prefetchRunning < limit && _prefetchQueue.isNotEmpty && !closed) {
       // Byte gate: queued far segments (queued before the

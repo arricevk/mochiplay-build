@@ -277,3 +277,48 @@ String? pan123MyPanHostDrive({String typeId = '', String name = ''}) {
   }
   return null;
 }
+
+// ------------------------------------------------------------ OAuth
+
+/// 123 OAuth2 third-party-mount token channel (v0.28.63,
+/// frontier report): SmartStrm/v123pan prove an OAuth2 channel
+/// exists beside the web sign-in, but their embedded client
+/// credentials must never be copied — a real authorization
+/// redirect needs the user's own client. What the host can do
+/// today is accept the resulting tokens: a pasted JSON object
+/// (`access_token`/`accessToken`, optional `refresh_token`)
+/// or a bare access token is recognized here and stored by
+/// Pan123Driver, which then uses it as the Bearer credential
+/// on the same signed API. Returns null when [credential] is
+/// an account name (phone/email) for the password flow.
+({String accessToken, String refreshToken})? pan123OAuthTokens(
+  String credential,
+) {
+  final text = credential.trim();
+  if (text.isEmpty) return null;
+  if (text.startsWith('{')) {
+    try {
+      final j = jsonDecode(text);
+      if (j is Map) {
+        final access =
+            '${j['access_token'] ?? j['accessToken'] ?? j['token'] ?? ''}'
+                .trim();
+        if (access.isEmpty) return null;
+        return (
+          accessToken: access,
+          refreshToken:
+              '${j['refresh_token'] ?? j['refreshToken'] ?? ''}'.trim(),
+        );
+      }
+    } catch (_) {}
+    return null;
+  }
+  // Bare token: long, no @, no spaces (phone/email/password
+  // account names never look like this).
+  if (text.length >= 32 &&
+      !text.contains('@') &&
+      !text.contains(RegExp(r'\s'))) {
+    return (accessToken: text, refreshToken: '');
+  }
+  return null;
+}

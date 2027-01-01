@@ -110,12 +110,15 @@ extension CloudKindInfo on CloudKind {
       '百度官方开放平台需开发者 app key，本应用不内置；'
           '请粘贴登录 pan.baidu.com 后的完整 Cookie（需含 BDUSS 与 STOKEN）。'
           '原画直链受百度限速策略影响。',
-    CloudKind.pan123 => '输入 123 云盘账号与密码，应用直接调用其登录接口换取 token（只存本机）。',
+    CloudKind.pan123 =>
+      '输入 123 云盘账号与密码，应用直接调用其登录接口换取 token（只存本机）；'
+          '也可粘贴 OAuth 授权得到的 access_token（JSON 或裸 token）。',
     CloudKind.mobile139 =>
       '推荐用上方官方登录页。手动粘贴时贴登录 yun.139.com 后的完整 '
           'Cookie（必须含 authorization=Basic… 一段），或只贴 '
           'authorization 的值（Basic 后面的 pc:… 部分也可以）。'
-          '只有 Os_SSo_Sid/RMKEY 等邮箱 Cookie 无法调用云盘接口。',
+          '邮箱 Cookie（Os_SSo_Sid/RMKEY）会随完整 Cookie 一并保留，'
+          '但单独只有邮箱 Cookie 时仍需走上方官方登录页换取 authorization。',
     CloudKind.xunlei =>
       '推荐用上方官方登录页。在电脑浏览器登录 pan.xunlei.com 后，'
           '按 F12 → 网络，复制任意 api-pan 请求的完整 Cookie 与 '
@@ -1879,6 +1882,22 @@ class Pan123Driver extends CloudDriver {
 
   @override
   Future<CloudAccount> login() async {
+    // OAuth2 token channel (v0.28.63): a pasted access_token
+    // JSON / bare token from a third-party-mount authorization
+    // is stored as the Bearer credential; no embedded client
+    // secret is used or copied.
+    final oauth = pan123OAuthTokens(account.credential);
+    if (oauth != null && account.password.isEmpty) {
+      account = account.copyWith(
+        extra: {
+          ...account.extra,
+          'token': oauth.accessToken,
+          if (oauth.refreshToken.isNotEmpty)
+            'refreshToken': oauth.refreshToken,
+          'authChannel': 'oauth',
+        },
+      );
+    }
     if (_token.isNotEmpty && account.password.isEmpty) {
       // Verify a pasted/web token against user/info (v0.28.28),
       // not list: list conflated interface 404s with dead tokens.
