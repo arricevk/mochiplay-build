@@ -308,10 +308,15 @@ class SpiderJarService {
         // could not identify/disable the suspect. An existing
         // marker (interactive site-load) is preserved.
         final siteKey = arguments['siteKey']?.toString() ?? '';
-        final marked =
-            method == 'call' &&
-            siteKey.isNotEmpty &&
-            CrashMarker.peek() == null;
+        // v0.28.65: always mark the call actually executing.
+        // The old peek()==null guard let a stale/interactive
+        // marker for site A mask a background crash inside
+        // site B, so startup disabled A and B stayed eligible
+        // to crash again. Jar calls are serial, so save the
+        // previous marker, overwrite with this call, and
+        // restore it afterwards.
+        final previousMarker = CrashMarker.peek();
+        final marked = method == 'call' && siteKey.isNotEmpty;
         if (marked) {
           CrashMarker.begin(
             'site',
@@ -333,7 +338,17 @@ class SpiderJarService {
           }
           rethrow;
         } finally {
-          if (marked) CrashMarker.end('site', siteKey);
+          if (marked) {
+            CrashMarker.end('site', siteKey);
+            if (previousMarker != null) {
+              CrashMarker.begin(
+                previousMarker.kind,
+                previousMarker.id,
+                previousMarker.name,
+                previousMarker.stage,
+              );
+            }
+          }
         }
       },
       key: _jarKey(method, arguments),

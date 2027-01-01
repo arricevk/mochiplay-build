@@ -2009,7 +2009,13 @@ class SiteHealthService extends ChangeNotifier {
       for (final site in sites)
         // 配置中心/公告 pseudo-sites carry no catalogue; screening
         // them only burns jar-serial time and skews counts.
-        if (!isNonContentSite(site) && seen.add(site.fingerprint)) site,
+        // v0.28.65: known SIGSEGV suspects are never executed
+        // by automatic paths — checkAll backs manual 测速 too,
+        // and force:true used to re-run AiNewGuanYing anyway.
+        if (!isNonContentSite(site) &&
+            !isKnownCrashSuspectSite(site) &&
+            seen.add(site.fingerprint))
+          site,
     ];
     // Playable skip (deep only): a verified site is not
     // re-walked even on 重新梳理； it still counts as done.
