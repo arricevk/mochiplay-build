@@ -64,5 +64,11 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
     implementation("org.jsoup:jsoup:1.18.1")
+    // Media3 second playback engine (native ExoPlayer activity,
+    // opt-in via settings playerEngine; mpv stays the default).
+    // All Media3 modules must share one version.
+    implementation("androidx.media3:media3-exoplayer:1.8.0")
+    implementation("androidx.media3:media3-exoplayer-hls:1.8.0")
+    implementation("androidx.media3:media3-ui:1.8.0")
 }
 

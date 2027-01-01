@@ -8,7 +8,6 @@ import '../app_state.dart';
 import '../models.dart';
 import '../services/crash_marker.dart';
 import '../services/error_log.dart';
-import '../services/hls_proxy.dart';
 import '../services/perf_profile.dart';
 import '../services/maccms.dart';
 import '../services/pan_host_client.dart';
@@ -1078,6 +1077,72 @@ class VodHeaderIconButton extends StatelessWidget {
   }
 }
 
+/// Browsing-context snapshot taken before opening an entry
+/// from the 点播 tab. Playback / cross-source resolution can
+/// change the effective current site behind the player's back
+/// (a fresh noResource verdict makes [AppState.currentSite]
+/// fall back to another site; a rebuild under the player then
+/// reloads that site and the category the user was browsing
+/// is gone). The snapshot is restored verbatim when the
+/// player / resolve dialog returns, so a failed playback
+/// lands back on the same site, category, keyword and page.
+class VodBrowseSnapshot {
+  VodBrowseSnapshot({
+    required this.siteKey,
+    required this.loadedSiteKey,
+    required this.categoryId,
+    required List<MacCmsCategory> categories,
+    required List<MediaEntry> items,
+    required this.page,
+    required this.pageCount,
+    required this.keyword,
+    required this.siteMode,
+    required this.group,
+    required this.sourceId,
+    required this.siteError,
+  }) : categories = List.of(categories),
+       items = List.of(items);
+
+  /// Effective current site at tap time (null in local mode
+  /// with no browsable site).
+  final String? siteKey;
+
+  /// Site whose list is currently loaded; restoring it keeps
+  /// the lazy-load guard from reloading (and clearing) the
+  /// restored grid.
+  final String? loadedSiteKey;
+  final String? categoryId;
+  final List<MacCmsCategory> categories;
+  final List<MediaEntry> items;
+  final int page;
+  final int pageCount;
+  final String keyword;
+  final bool siteMode;
+
+  /// Local-mode grouping, restored alongside the site context.
+  final String? group;
+  final String? sourceId;
+  final String? siteError;
+}
+
+/// Whether the live browsing context drifted away from
+/// [snapshot] while an entry was open (site switched by
+/// cross-source / health fallback, category or keyword
+/// cleared, loaded marker lost). Pure for unit tests.
+bool vodBrowseNeedsRestore(
+  VodBrowseSnapshot snapshot, {
+  required String? currentSiteKey,
+  required String? loadedSiteKey,
+  required String? categoryId,
+  required String keyword,
+  required bool siteMode,
+}) =>
+    snapshot.siteKey != currentSiteKey ||
+    snapshot.loadedSiteKey != loadedSiteKey ||
+    snapshot.categoryId != categoryId ||
+    snapshot.keyword != keyword ||
+    snapshot.siteMode != siteMode;
+
 /// VOD tab. When the user's TVBox source carries browsable sites
 /// (采集/远程/XPath/JS规则/探测 — everything except spider jars),
 /// this browses the current site for real: categories, paged poster
@@ -1147,6 +1212,15 @@ class _VodTabState extends State<VodTab> {
   DateTime? _autoSwitchCooldownUntil;
   String _keyword = '';
   final _scroll = ScrollController();
+
+  /// Entries currently open above this tab (resolve dialog /
+  /// player). While > 0 the lazy site load must not fire from
+  /// a rebuild under the player: a health-verdict change can
+  /// move [AppState.currentSite] mid-playback, and reloading
+  /// then would clear the category grid (and compete with
+  /// playback for the serial jar queue). The snapshot taken
+  /// at tap time is restored when the entry closes.
+  int _entryOpenDepth = 0;
 
   /// 类型/地区/年份/排序 content filter (v0.20), shared by site
   /// and local mode; committed from the filter sheet or cleared
@@ -1463,33 +1537,139 @@ class _VodTabState extends State<VodTab> {
     }
   }
 
+  VodBrowseSnapshot _captureBrowseSnapshot(AppState state) => VodBrowseSnapshot(
+    siteKey: state.currentSite?.key,
+    loadedSiteKey: _loadedSiteKey,
+    categoryId: _categoryId,
+    categories: _categories,
+    items: _items,
+    page: _page,
+    pageCount: _pageCount,
+    keyword: _keyword,
+    siteMode: _siteMode,
+    group: _group,
+    sourceId: _sourceId,
+    siteError: _siteError,
+  );
+
+  /// Run [open] (resolve dialog and/or player) with the
+  /// browsing context snapshotted first and restored after,
+  /// however it ends — success, playback failure, cancel.
+  Future<void> _openWithBrowseRestore(
+    AppState state,
+    Future<void> Function() open,
+  ) async {
+    final snapshot = _captureBrowseSnapshot(state);
+    _entryOpenDepth++;
+    try {
+      await open();
+    } finally {
+      try {
+        await _restoreBrowseSnapshot(state, snapshot);
+      } finally {
+        _entryOpenDepth--;
+        // Let build re-evaluate the lazy load now the guard
+        // is down (only fires when the snapshot itself had
+        // nothing loaded yet).
+        if (mounted) setState(() {});
+      }
+    }
+  }
+
+  Future<void> _restoreBrowseSnapshot(
+    AppState state,
+    VodBrowseSnapshot snapshot,
+  ) async {
+    if (!mounted) return;
+    // The snapshot site left the catalog while playing
+    // (source removed): keep whatever is current instead of
+    // resurrecting a dead grid.
+    VodSite? site;
+    if (snapshot.siteKey != null) {
+      site = state.allSites.where((s) => s.key == snapshot.siteKey).firstOrNull;
+      if (site == null) return;
+    }
+    final drifted = vodBrowseNeedsRestore(
+      snapshot,
+      currentSiteKey: state.currentSite?.key,
+      loadedSiteKey: _loadedSiteKey,
+      categoryId: _categoryId,
+      keyword: _keyword,
+      siteMode: _siteMode,
+    );
+    // Supersede any load a rebuild under the player started;
+    // its late completion must not overwrite the restore.
+    _siteLoadGen++;
+    if (site != null && state.currentSite?.key != site.key) {
+      // Session override, not persist: the site may have been
+      // dropped as current by a fresh noResource verdict, in
+      // which case re-persisting the same key still falls
+      // back in the currentSite getter. The override pins
+      // the site the user was browsing for this session; a
+      // manual pick later clears it as usual.
+      _manualSiteKey = site.key;
+      await state.selectSite(site, persist: false);
+      if (!mounted) return;
+    }
+    setState(() {
+      _siteMode = snapshot.siteMode;
+      _group = snapshot.group;
+      _sourceId = snapshot.sourceId;
+      _categoryId = snapshot.categoryId;
+      _categories = List.of(snapshot.categories);
+      _items = List.of(snapshot.items);
+      _page = snapshot.page;
+      _pageCount = snapshot.pageCount;
+      _keyword = snapshot.keyword;
+      // Restored loaded marker == restored site: build's
+      // lazy-load guard stays quiet, no reload, no clearing.
+      _loadedSiteKey = snapshot.loadedSiteKey;
+      _siteError = snapshot.siteError;
+      _loadingSite = false;
+      _loadingSiteKey = null;
+      _loadingMore = false;
+      _filterAutoLoads = 0;
+    });
+    if (drifted) {
+      ErrorLog.breadcrumb(
+        'browse-restore',
+        '播放返回后恢复点播上下文 site=${snapshot.siteKey} '
+            'category=${snapshot.categoryId} keyword=${snapshot.keyword}',
+      );
+    }
+  }
+
   Future<void> _openSiteEntry(AppState state, MediaEntry entry) async {
     // 配置中心 card (Vod action): never detail/playback — hand
     // the action string to spider.action() (TVBox contract).
+    // Its list result intentionally replaces the grid, so no
+    // browse snapshot/restore wraps it.
     if (entry.isAction) {
       await _openActionEntry(state, entry);
       return;
     }
-    if (entry.hasPlayableAddress) {
-      openPlayer(context, entry);
-      return;
-    }
-    // Cancellable (v0.28.29): 取消/返回只关弹窗，底层 detail
-    // 结果丢弃，不误 pop 列表页；弹窗先画一帧再解析。
-    try {
-      final full = await showCancellableResolveDialog<MediaEntry>(
-        context,
-        label: '正在获取播放地址，失败将搜寻其它源…',
-        task: () => state.resolveEntryWithCrossSource(entry),
-      );
-      if (!mounted || full == null) return;
-      openPlayer(context, full);
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已搜寻其它源仍失败：${humanizeNetworkError(e)}')),
-      );
-    }
+    await _openWithBrowseRestore(state, () async {
+      if (entry.hasPlayableAddress) {
+        await openPlayer(context, entry);
+        return;
+      }
+      // Cancellable (v0.28.29): 取消/返回只关弹窗，底层 detail
+      // 结果丢弃，不误 pop 列表页；弹窗先画一帧再解析。
+      try {
+        final full = await showCancellableResolveDialog<MediaEntry>(
+          context,
+          label: '正在获取播放地址，失败将搜寻其它源…',
+          task: () => state.resolveEntryWithCrossSource(entry),
+        );
+        if (!mounted || full == null) return;
+        await openPlayer(context, full);
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已搜寻其它源仍失败：${humanizeNetworkError(e)}')),
+        );
+      }
+    });
   }
 
   /// spider.action() dispatch for a 配置中心 card. Result
@@ -1577,10 +1757,6 @@ class _VodTabState extends State<VodTab> {
     // loaded before the sheet's first frame so it opens already
     // positioned (remembered spot, else at the current site).
     await SitePickerSession.ensureLoaded();
-    // Incremental 待测 retest (v0.28): one bounded background
-    // batch per picker open chips away at the pending backlog
-    // without a full manual 梳理; verdicts land in the cache
-    // and the list re-sorts as they arrive.
     if (!mounted) return;
     final chosen = await showModalBottomSheet<VodSite>(
       context: context,
@@ -1590,17 +1766,8 @@ class _VodTabState extends State<VodTab> {
       useSafeArea: true,
       builder: (_) => _SitePickerSheet(state: state),
     );
-    // Background pending-retest starts only after the sheet
-    // closes (v0.28.38): spider calls + health regroups while
-    // the user scrolls the picker were a main jank source.
-    unawaited(
-      state.siteHealth.retestPendingIncrementally(
-        state.allSites.where(state.siteSupported).toList(),
-        playbackActive: () => HlsProxy.instance.playbackDemandActive,
-        concurrency:
-            PerfProfileService.instance.current.backgroundConcurrency,
-      ),
-    );
+    // No automatic probing on picker open/close: site checks
+    // run only from the explicit 测速 tap inside the picker.
     if (chosen != null && mounted) {
       _manualSiteKey = chosen.key;
       // Supersede any in-flight load now (v0.28.11): its late
@@ -1624,12 +1791,20 @@ class _VodTabState extends State<VodTab> {
     final state = context.watch<AppState>();
     final site = state.currentSite;
     final hasSites = state.allSites.isNotEmpty;
-    if (hasSites && _siteMode && site != null && _loadedSiteKey != site.key) {
+    if (hasSites &&
+        _siteMode &&
+        site != null &&
+        _entryOpenDepth == 0 &&
+        _loadedSiteKey != site.key) {
       // Lazy: only the current site is requested, on first view.
       // (_loadingSite guard: auto-fallback changes the current site
-      // mid-load and drives the next attempt itself.)
+      // mid-load and drives the next attempt itself. The
+      // _entryOpenDepth guard keeps a rebuild under the player
+      // from reloading — and clearing — the browsed category
+      // when playback moves the effective current site.)
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted &&
+            _entryOpenDepth == 0 &&
             _loadedSiteKey != site.key &&
             _loadingSiteKey != site.key) {
           _loadSite(state, site);
@@ -1715,59 +1890,6 @@ class _VodTabState extends State<VodTab> {
           VodFilterChipsRow(
             filter: _contentFilter,
             onChanged: _commitContentFilter,
-          ),
-        if (_siteMode)
-          ValueListenableBuilder<SiteScreeningProgress?>(
-            valueListenable: state.screeningNotifier,
-            builder: (_, progress, _) => progress == null
-                ? const SizedBox.shrink()
-                : SizedBox(
-                    height: 28,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      child: Row(
-                        children: [
-                          if (progress.running) ...[
-                            const SizedBox(
-                              width: 13,
-                              height: 13,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            const SizedBox(width: 7),
-                          ],
-                          Expanded(
-                            child: Text(
-                              '${progress.label}'
-                              '（${progress.sourceName}）',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          if (progress.running)
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                ),
-                                textStyle: const TextStyle(fontSize: 12),
-                              ),
-                              onPressed: state.cancelScreening,
-                              child: const Text('取消梳理'),
-                            )
-                          else
-                            VodHeaderIconButton(
-                              icon: Icons.close_rounded,
-                              onPressed: state.dismissScreening,
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
           ),
         if (!_suspectNoticeDismissed &&
             state.crashSuspectSiteName != null &&
@@ -2309,7 +2431,10 @@ class _VodTabState extends State<VodTab> {
                     context,
                     state,
                     cards[i],
-                    open: (entry) async => openPlayer(context, entry),
+                    open: (entry) => _openWithBrowseRestore(
+                      state,
+                      () => openPlayer(context, entry),
+                    ),
                   ),
                 ),
         ),
@@ -2424,7 +2549,8 @@ String sitePickerDisplayName(String name) {
   for (final rune in name.runes) {
     if (rune >= 0x1F000 || // emoji planes
         (rune >= 0x2600 && rune <= 0x27BF) || // dingbats/symbols
-        rune == 0xFE0F || rune == 0x200D) {
+        rune == 0xFE0F ||
+        rune == 0x200D) {
       continue;
     }
     buf.writeCharCode(rune);
@@ -2754,9 +2880,9 @@ class SitePickerSession {
 /// approve + select, no settings detour); with 自动屏蔽不可用 on,
 /// locked jar/JS and confirmed-dead sites fold into 「已屏蔽」
 /// (view/restore/unlock there) and leave the available count.
-/// v0.16: opening/scrolling the picker never probes — verdicts
-/// from the last manual 梳理 persist and simply render. Probing
-/// happens only from 重新梳理 / 测速 taps. Two-tier row extents
+/// Opening/scrolling the picker never probes — verdicts from
+/// the last manual 测速 persist and simply render. Probing
+/// happens only from the 测速 tap. Two-tier row extents
 /// (name wraps to two lines, chips below it) + slivers keep
 /// large lists scrollable; long-press a row for full name /
 /// type / interface domain / health. Search is debounced and auto-expands
@@ -3098,12 +3224,12 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
 
   /// Restore a shielded no-resource site (v0.16): the restore
   /// persists across restarts and does not probe by itself; the
-  /// site shows as 待测 until the next manual 梳理 re-evaluates it.
+  /// site shows as 待测 until the next manual 测速 re-evaluates it.
   void _restore(VodSite site) {
     widget.state.siteHealth.restore(site);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text('已恢复「${site.name}」，下次手动梳理时重新评估')));
+      ..showSnackBar(SnackBar(content: Text('已恢复「${site.name}」，下次测速时重新评估')));
   }
 
   /// Batch check of the currently listed available sites
@@ -3117,46 +3243,20 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
   }) async {
     if (_speedTesting) return;
     final state = widget.state;
-    final cap = depth == SiteCheckDepth.deep ? 60 : 120;
-    final targets = available.where(state.siteSupported).take(cap).toList();
-    if (targets.isEmpty) return;
+    if (available.where(state.siteSupported).isEmpty) return;
     setState(() => _speedTesting = true);
-    // Measure into the current environment bucket with the
-    // settings concurrency/timeout (v0.18).
-    await state.refreshNetworkEnvironment();
-    await state.siteHealth.checkAll(
-      targets,
-      force: true,
-      depth: depth,
-      // Explicit 深度验证 tap: code sites may deep-verify.
-      deepCodeSites: depth == SiteCheckDepth.deep,
-      concurrencyOverride: state.screeningConcurrency,
-      timeoutOverride: state.screeningTimeout,
-    );
+    final r = await state.speedTestSites(available, depth: depth);
     if (!mounted) return;
     setState(() => _speedTesting = false);
-    var playable = 0, hasContent = 0, removed = 0, pending = 0;
-    for (final s in targets) {
-      switch (state.siteHealth.healthOf(s).effectiveLevel) {
-        case SiteHealthLevel.playable:
-          playable++;
-        case SiteHealthLevel.hasContent:
-          hasContent++;
-        case SiteHealthLevel.noResource:
-          removed++;
-        case SiteHealthLevel.pending:
-          pending++;
-      }
-    }
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(
             '${depth == SiteCheckDepth.deep ? '深度验证' : '快速测速'}完成：'
-            '能播 $playable · 有资源未验播 $hasContent · '
-            '无资源 $removed · 待测 $pending（共测 ${targets.length} 个'
-            '${available.length > targets.length ? '，列表前 ${targets.length} 个' : ''}）',
+            '能播 ${r.playable} · 有资源未验播 ${r.hasContent} · '
+            '无资源 ${r.removed} · 待测 ${r.pending}（共测 ${r.tested} 个'
+            '${r.total > r.tested ? '，列表前 ${r.tested} 个' : ''}）',
           ),
         ),
       );
@@ -3318,8 +3418,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
       final health = state.siteHealth.healthOf(site);
       return _SiteRowData(
         usable: site.supported || isUnlockableJarSite(site),
-        disabledJar:
-            isUnlockableJarSite(site) && !state.siteSupported(site),
+        disabledJar: isUnlockableJarSite(site) && !state.siteSupported(site),
         isCurrent: state.currentSite?.key == site.key,
         dead:
             health.isNoResource &&
@@ -3450,9 +3549,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                       data.favorite
                           ? Icons.star_rounded
                           : Icons.star_border_rounded,
-                      color: data.favorite
-                          ? const Color(0xFFFFB340)
-                          : muted,
+                      color: data.favorite ? const Color(0xFFFFB340) : muted,
                     ),
                   ),
                 ),
@@ -3766,19 +3863,6 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      OutlinedButton.icon(
-                        onPressed: state.screeningRunning
-                            ? state.cancelScreening
-                            : () => state.startManualScreeningAll(),
-                        icon: Icon(
-                          state.screeningRunning
-                              ? Icons.stop_circle_outlined
-                              : Icons.cleaning_services_rounded,
-                          size: 16,
-                        ),
-                        label: Text(state.screeningRunning ? '取消梳理' : '重新梳理'),
-                      ),
-                      const SizedBox(width: 8),
                       PopupMenuButton<SiteCheckDepth>(
                         enabled: !_speedTesting,
                         tooltip: '测速深度',
@@ -3814,24 +3898,12 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                   ),
                 ),
               ),
-              ValueListenableBuilder<SiteScreeningProgress?>(
-                valueListenable: state.screeningNotifier,
-                builder: (_, progress, _) {
-                  final last = state.lastScreeningRecord;
-                  final text = progress != null && progress.running
-                      ? '${progress.label}（${progress.sourceName}）'
-                      : last != null
-                      ? '上次梳理 ${last.timeLabel}：${last.summary}'
-                            '（结果已保存，不会自动重新梳理）'
-                      : '尚未梳理：点「重新梳理」手动筛选站点';
-                  return Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
-                    child: Text(
-                      text,
-                      style: TextStyle(fontSize: 12, color: muted),
-                    ),
-                  );
-                },
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
+                child: Text(
+                  '点「测速」检测站点可用性，结果保存在列表中，不会自动测速',
+                  style: TextStyle(fontSize: 12, color: muted),
+                ),
               ),
               Expanded(
                 child: NotificationListener<ScrollNotification>(
@@ -3924,7 +3996,7 @@ class _SitePickerSheetState extends State<_SitePickerSheet> {
                           child: Center(
                             child: Text(
                               _onlyPlayable
-                                  ? '还没有已验证能播的站点\n点「重新梳理」手动筛选'
+                                  ? '还没有已验证能播的站点\n点「测速」选深度验证检测'
                                   : '没有找到站点，换个关键词试试',
                               textAlign: TextAlign.center,
                             ),

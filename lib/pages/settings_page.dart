@@ -15,7 +15,6 @@ import '../services/hls_proxy.dart';
 import '../services/perf_profile.dart';
 import '../services/playback_fallback.dart';
 import '../services/site_engine.dart';
-import '../services/site_health.dart' show ScreeningSpeedPlan;
 import '../services/site_diagnostics.dart';
 import '../services/spider_jar.dart';
 import '../widgets/glass.dart';
@@ -282,6 +281,35 @@ class SettingsPage extends StatelessWidget {
                 ),
               ]),
               _section(context, '播放', [
+                _label('播放内核'),
+                const SizedBox(height: 5),
+                Wrap(
+                  spacing: 6,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('mpv（默认）'),
+                      selected: s.playerEngine != 'media3',
+                      onSelected: (_) =>
+                          update(s.copyWith(playerEngine: 'mpv')),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Media3 第二引擎'),
+                      selected: s.playerEngine == 'media3',
+                      onSelected: (_) =>
+                          update(s.copyWith(playerEngine: 'media3')),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  'Media3 为原生 ExoPlayer，仅播首个可播集的直链/HLS；选集、进度、倍速记忆、字幕、跨源续播等仍以 mpv 为主，Media3 启动失败会自动回退 mpv。',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: Theme.of(context).colorScheme.onSurface
+                        .withValues(alpha: 0.7),
+                  ),
+                ),
+                const SizedBox(height: 8),
                 _label('播放器外观'),
                 const SizedBox(height: 5),
                 Row(
@@ -649,7 +677,7 @@ class SettingsPage extends StatelessWidget {
                 const SizedBox(height: 3),
                 Text(
                   '流畅模式为低内存机型降低图片/代理/mpv 缓存、海报解码尺寸、'
-                  '预取与后台梳理并发；自动档仅在检测到低内存设备时开启，'
+                  '预取与后台测速并发；自动档仅在检测到低内存设备时开启，'
                   '不会覆盖你手动选的清晰度。',
                   style: TextStyle(
                     fontSize: 11.5,
@@ -781,47 +809,6 @@ class SettingsPage extends StatelessWidget {
                       SiteEngine.resetDrpyClients();
                     }
                     update(s.copyWith(spiderJsEnabled: v));
-                  },
-                ),
-                const SizedBox(height: 5),
-                _label('源梳理速度（站点筛选）'),
-                const SizedBox(height: 5),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final speed in ScreeningSpeed.values)
-                      ChoiceChip(
-                        label: Text(speed.label),
-                        selected: s.screeningSpeed == speed,
-                        onSelected: (_) =>
-                            update(s.copyWith(screeningSpeed: speed)),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 3),
-                Builder(
-                  builder: (context) {
-                    final plan = ScreeningSpeedPlan.forSpeed(s.screeningSpeed);
-                    final perf = PerfProfileService.instance.current;
-                    final effectiveQuick = perf.effectiveScreeningConcurrency(
-                      plan.quickConcurrency,
-                    );
-                    final capped = effectiveQuick < plan.quickConcurrency;
-                    return Text(
-                      '${s.screeningSpeed.description}。'
-                      '先快速筛有资源的站（并发 ${plan.quickConcurrency}'
-                      '${capped ? '，流畅模式实际上限 $effectiveQuick' : ''}，'
-                      '首请求约 ${plan.firstRequestTimeout.inSeconds} 秒判待测不剔除），'
-                      '再后台深度验播（并发 ${perf.effectiveScreeningDeepConcurrency(plan.deepConcurrency)}，'
-                      '单站上限 ${plan.deepTimeout.inSeconds} 秒）。'
-                      '已验证能播的站不重复验；超时/403 只判待测，不会误杀。',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: Theme.of(context).colorScheme.onSurface
-                            .withValues(alpha: 0.7),
-                      ),
-                    );
                   },
                 ),
               ]),
@@ -1261,34 +1248,9 @@ class SettingsPage extends StatelessWidget {
           ),
       ],
     );
-    // Screening state (v0.27): after a 梳理闪退 the report must
-    // say how far the run got — checkpoint done/total per
-    // source + last completed summary. Counts only, no URLs.
-    final screeningLines = <String>[];
-    final liveProgress = state.screeningNotifier.value;
-    if (liveProgress != null && liveProgress.running) {
-      screeningLines.add(
-        '梳理进行中：${liveProgress.done}/${liveProgress.total}'
-        '（${liveProgress.label}）',
-      );
-    }
-    for (final source in state.sources) {
-      final checkpoint = state.screeningCheckpointFor(source.id);
-      final record = state.screeningRecordFor(source.id);
-      if (checkpoint != null) {
-        screeningLines.add(
-          '梳理中断（可断点续梳）：已完成 '
-          '${checkpoint.done}/${checkpoint.total}',
-        );
-      } else if (record != null) {
-        screeningLines.add('上次梳理 ${record.timeLabel}：${record.summary}');
-      }
-    }
-    final screeningSection =
-        '梳理状态：${screeningLines.isEmpty ? '无梳理记录' : '\n${screeningLines.join('\n')}'}';
     final report =
         '$baseReport\n$memorySection\n$proxySection\n'
-        '$screeningSection\n$reconnectSection\n';
+        '$reconnectSection\n';
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1373,8 +1335,8 @@ class SettingsPage extends StatelessWidget {
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: const Text('包含源梳理结果'),
-                subtitle: const Text('导入后恢复剔除/能播判定，不用重新梳理'),
+                title: const Text('包含站点测速结果'),
+                subtitle: const Text('导入后恢复测速判定（能播/无资源），不用重新测速'),
                 value: includeScreening,
                 onChanged: (v) => setState(() => includeScreening = v),
               ),
@@ -1751,7 +1713,7 @@ class SettingsPage extends StatelessWidget {
               const Text(
                 '· 升级不丢订阅：订阅源、收藏、历史、网盘与设置都保存在本机，'
                 '覆盖安装新版后原样保留。\n'
-                '· 旧配置自动迁移：新版新增字段（如流畅模式、梳理并发、'
+                '· 旧配置自动迁移：新版新增字段（如流畅模式、测速并发、'
                 '同名聚合）缺失时用默认值补齐，未知字段忽略，不会因旧配置报错。\n'
                 '· jar/JS 支持默认开启、点选直接使用，可在设置里关闭；'
                 '旧版默认关闭的升级后自动开启。\n'

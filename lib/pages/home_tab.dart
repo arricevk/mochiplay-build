@@ -118,7 +118,7 @@ class _HomeTabState extends State<HomeTab> {
                       final full = await state.resolveEntryWithCrossSource(
                         entry,
                       );
-                      if (context.mounted) openPlayer(context, full);
+                      if (context.mounted) await openPlayer(context, full);
                     } catch (e) {
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -318,7 +318,7 @@ class _HomeTabState extends State<HomeTab> {
     Future<void> Function(MediaEntry entry)? open,
   }) {
     Future<void> openEntry(MediaEntry entry) =>
-        open?.call(entry) ?? Future.sync(() => openPlayer(context, entry));
+        open?.call(entry) ?? openPlayer(context, entry);
     return PosterCard(
       entry: agg.cardEntry,
       onTap: () async {
@@ -556,7 +556,7 @@ class _HomeTabState extends State<HomeTab> {
       child: GlassCard(
         padding: EdgeInsets.zero,
         radius: MochiRadius.card,
-        onTap: () => openPlayer(context, entry),
+        onTap: () async => openPlayer(context, entry),
         child: SizedBox(
           height: 148,
           child: Stack(

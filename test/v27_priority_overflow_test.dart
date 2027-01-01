@@ -88,13 +88,16 @@ void main() {
         '"type":3,"api":"csp_X","flag":"mgtv"}]}',
         sourceId: 's',
       );
-      expect(parsed.sites.single.vipFlags, containsAll(['qq', 'youku', 'mgtv']));
+      expect(
+        parsed.sites.single.vipFlags,
+        containsAll(['qq', 'youku', 'mgtv']),
+      );
       final round = parsed.sites.single.toJson();
       expect(round['vipFlags'], containsAll(['qq', 'youku', 'mgtv']));
     });
   });
 
-  testWidgets('screening speed chips wrap at 320dp large font', (tester) async {
+  testWidgets('speed-test chips wrap at 320dp large font', (tester) async {
     tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -110,7 +113,7 @@ void main() {
                 runSpacing: 6,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  const Text('梳理速度', style: TextStyle(fontSize: 12)),
+                  const Text('站点测速', style: TextStyle(fontSize: 12)),
                   for (final label in ['快速', '均衡', '省电'])
                     ChoiceChip(
                       label: Text(label),

@@ -151,7 +151,7 @@ class _SearchPageState extends State<SearchPage> {
   Future<void> _openSiteResult(MediaEntry entry) async {
     final state = context.read<AppState>();
     if (entry.hasPlayableAddress) {
-      openPlayer(context, entry);
+      await openPlayer(context, entry);
       return;
     }
     // Cancellable (v0.28.29): see vod_tab — 取消/返回只关弹窗，
@@ -163,7 +163,7 @@ class _SearchPageState extends State<SearchPage> {
         task: () => state.resolveEntryWithCrossSource(entry),
       );
       if (!mounted || full == null) return;
-      openPlayer(context, full);
+      await openPlayer(context, full);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)

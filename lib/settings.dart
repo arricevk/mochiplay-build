@@ -200,6 +200,7 @@ class AppSettings {
     this.screeningTimeoutSeconds = 6,
     this.aggregateByTitle = false,
     this.hideNoPosterOrDead = false,
+    this.playerEngine = 'mpv',
     this.skipMarksByShow = const {},
   });
 
@@ -345,6 +346,13 @@ class AppSettings {
   /// Home/VOD: hide entries without poster or from dead sources.
   final bool hideNoPosterOrDead;
 
+  /// Playback kernel: 'mpv' (default, media_kit PlayerPage —
+  /// episode selection/progress/subtitles/cross-source live
+  /// there) or 'media3' (native ExoPlayer second engine, one
+  /// direct/HLS episode at a time; launch failure falls back
+  /// to mpv). Any other stored value reads back as 'mpv'.
+  final String playerEngine;
+
   /// Per-show 片头/片尾 marks (v0.21), keyed by
   /// [skipShowKey] (site + normalised title, or title alone
   /// when the entry has no site). Presence of a key means the
@@ -352,7 +360,6 @@ class AppSettings {
   /// legacy global default no longer applies to it. Insertion
   /// order is recency order for the size cap in [withSkipMark].
   final Map<String, SkipMark> skipMarksByShow;
-
 
   /// Accent picker palette (v0.17 softened with the themes): clay /
   /// mist tones instead of the old saturated pairs. Both gradient
@@ -519,6 +526,7 @@ class AppSettings {
     int? screeningTimeoutSeconds,
     bool? aggregateByTitle,
     bool? hideNoPosterOrDead,
+    String? playerEngine,
     Map<String, SkipMark>? skipMarksByShow,
   }) => AppSettings(
     themeStyle: themeStyle ?? this.themeStyle,
@@ -589,6 +597,7 @@ class AppSettings {
             : this.screeningTimeoutSeconds),
     aggregateByTitle: aggregateByTitle ?? this.aggregateByTitle,
     hideNoPosterOrDead: hideNoPosterOrDead ?? this.hideNoPosterOrDead,
+    playerEngine: playerEngine ?? this.playerEngine,
     skipMarksByShow: skipMarksByShow ?? this.skipMarksByShow,
   );
 
@@ -650,6 +659,7 @@ class AppSettings {
     'screeningTimeoutSeconds': screeningTimeoutSeconds,
     'aggregateByTitle': aggregateByTitle,
     'hideNoPosterOrDead': hideNoPosterOrDead,
+    'playerEngine': playerEngine,
     'skipMarksByShow': {
       for (final e in skipMarksByShow.entries) e.key: e.value.toJson(),
     },
@@ -780,6 +790,7 @@ class AppSettings {
           : i('screeningTimeoutSeconds', 12).clamp(3, 60),
       aggregateByTitle: b('aggregateByTitle', false),
       hideNoPosterOrDead: b('hideNoPosterOrDead', false),
+      playerEngine: t('playerEngine', 'mpv') == 'media3' ? 'media3' : 'mpv',
       // Absent on pre-v0.21 settings: empty map, and every show
       // inherits the legacy globals via effectiveSkipMark.
       skipMarksByShow: _skipMarksFromJson(j['skipMarksByShow']),

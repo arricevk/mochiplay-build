@@ -6,8 +6,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../parsers/content_decoder.dart';
 import '../services/perf_profile.dart';
-import '../services/site_health.dart';
-import '../settings.dart' show ScreeningSpeed, ScreeningSpeedParams;
+import '../services/site_health.dart' show SiteCheckDepth;
 import '../theme.dart';
 import '../widgets/glass.dart';
 import '../widgets/mochi_mascot.dart';
@@ -150,44 +149,19 @@ class SourcesTab extends StatelessWidget {
     if (!context.mounted) return;
     // Brief human summary only. The categorised diagnostic detail
     // lives behind the card's 查看详情 — never auto-popped here.
+    // No screening prompt after import: sites stay 待测 until the
+    // user taps 测速 on the card / in the site picker.
+    final siteCount = state.siteCountForSource(source.id);
     messenger.showSnackBar(
       SnackBar(
         content: Text(
           source.lastError != null
               ? '添加失败：${source.lastError}'
-              : '添加成功：${source.summary ?? '解析出 ${source.itemCount} 条'}',
+              : '添加成功：${source.summary ?? '解析出 ${source.itemCount} 条'}'
+                    '${siteCount > 0 ? '（$siteCount 个站点，可在源卡片上测速）' : ''}',
         ),
       ),
     );
-    // v0.16: screening is manual. Ask once after adding a source
-    // that brought sites; skipping leaves them 待测 (visible).
-    if (source.lastError == null && state.siteCountForSource(source.id) > 0) {
-      final run = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(28),
-          ),
-          title: const Text('现在梳理这个源吗？'),
-          content: Text(
-            '「${source.name}」有 ${state.siteCountForSource(source.id)} 个站点。'
-            '梳理会逐个验证能否播放并剔除无资源的站，结果会保存，'
-            '之后打开 App 不会重复梳理。也可以稍后在源卡片上点「梳理源」。',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('稍后'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('开始梳理'),
-            ),
-          ],
-        ),
-      );
-      if (run == true) state.startManualScreening(source.id);
-    }
   }
 }
 
@@ -638,7 +612,7 @@ class _SourceCardState extends State<_SourceCard> {
           ],
           if (state.siteCountForSource(source.id) > 0) ...[
             const SizedBox(height: 8),
-            _screeningRow(context, state),
+            _speedTestRow(context, state),
           ],
           if (source.diagnostic != null)
             Align(
@@ -673,162 +647,83 @@ class _SourceCardState extends State<_SourceCard> {
     if (disabled == null) return;
     final error = await state.setWarehouseSelection(source, disabled);
     messenger.showSnackBar(
-      SnackBar(
-        content: Text(
-          error ??
-              '仓库选择已保存，目录已按启用的仓库重新合并（梳理结果保留，不会自动梳理）',
-        ),
-      ),
+      SnackBar(content: Text(error ?? '仓库选择已保存，目录已按启用的仓库重新合并（测速结果保留，不会自动测速）')),
     );
   }
 
-  /// Manual screening controls (v0.16): 梳理源 button, live
-  /// progress with cancel, and the persisted last-run summary.
-  /// Nothing here runs on its own.
-  Widget _screeningRow(BuildContext context, AppState state) {
-    final record = state.screeningRecordFor(source.id);
-    return ValueListenableBuilder<SiteScreeningProgress?>(
-      valueListenable: state.screeningNotifier,
-      builder: (context, progress, _) {
-        final running =
-            progress != null &&
-            progress.running &&
-            progress.sourceId == source.id;
-        final muted = Theme.of(context).colorScheme.onSurface
-            .withValues(alpha: 0.82);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                OutlinedButton.icon(
-                  onPressed: running
-                      ? state.cancelScreening
-                      : state.screeningRunning
-                      ? null
-                      : () => state.startManualScreening(source.id),
-                  icon: Icon(
-                    running
-                        ? Icons.stop_circle_outlined
-                        : Icons.cleaning_services_rounded,
-                    size: 16,
-                  ),
-                  label: Text(running ? '取消梳理' : '梳理源'),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    running
-                        ? progress.label
-                        : state.hasScreeningCheckpoint(source.id)
-                        ? '梳理中断：已完成 '
-                              '${state.screeningCheckpointFor(source.id)!.done}/'
-                              '${state.screeningCheckpointFor(source.id)!.total}，'
-                              '可断点续梳'
-                        : record != null
-                        ? '上次梳理 ${record.timeLabel}：${record.summary}'
-                        : '尚未梳理（${state.siteCountForSource(source.id)} 个站点）',
-                    style: TextStyle(fontSize: 12, color: muted),
-                  ),
-                ),
-              ],
+  bool _speedTesting = false;
+
+  /// Manual 测速 for this source's sites: quick proves the
+  /// home list has entries,
+  /// deep walks the sampled playback chain. Nothing runs on
+  /// its own; verdicts land in the same store the 点播 site
+  /// picker renders.
+  Widget _speedTestRow(BuildContext context, AppState state) {
+    final muted = Theme.of(context).colorScheme.onSurface
+        .withValues(alpha: 0.82);
+    return Row(
+      children: [
+        PopupMenuButton<SiteCheckDepth>(
+          enabled: !_speedTesting,
+          tooltip: '测速深度',
+          onSelected: (depth) => _speedTest(state, depth: depth),
+          itemBuilder: (_) => const [
+            PopupMenuItem(
+              value: SiteCheckDepth.quick,
+              child: Text('快速测速（只看首页有无条目）'),
             ),
-            if (running) ...[
-              const SizedBox(height: 6),
-              LinearProgressIndicator(
-                value: progress.total == 0
-                    ? null
-                    : progress.done / progress.total,
-                color: MochiColors.coral,
-              ),
-              // Two-phase state (v0.19): 快速阶段/深度验播 + ETA +
-              // failure categories, straight from the service so
-              // it stays live even between progress publishes.
-              ValueListenableBuilder<ScreeningRunState?>(
-                valueListenable: state.siteHealth.runState,
-                builder: (context, run, _) {
-                  if (run == null || !run.running) {
-                    return const SizedBox.shrink();
-                  }
-                  return Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      // Failure categories already ride on
-                      // progress.label above; this line is
-                      // phase + ETA only.
-                      '${run.speed.label}档 · ${run.phase.label} '
-                      '${run.phaseDone}/${run.phaseTotal}'
-                      '${run.etaLabel.isEmpty ? '' : ' · 预计还需${run.etaLabel}'}',
-                      style: TextStyle(fontSize: 11.5, color: muted),
-                    ),
-                  );
-                },
-              ),
-            ] else if (!state.screeningRunning) ...[
-              // Speed tier picker (v0.19), same setting as the
-              // settings page; disabled mid-run by construction.
-              const SizedBox(height: 6),
-              // Wrap, not Row (v0.27): label + 3 chips is ~262dp
-              // of fixed width; inside card+page padding at
-              // 320dp (or large font) it overflowed right by a
-              // few px — the recurring 6.8px RenderFlex error.
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Text('梳理速度', style: TextStyle(fontSize: 12, color: muted)),
-                  for (final speed in ScreeningSpeed.values)
-                    ChoiceChip(
-                      label: Text(speed.label),
-                      selected: state.settings.screeningSpeed == speed,
-                      visualDensity: VisualDensity.compact,
-                      onSelected: (_) => state.updateSettings(
-                        state.settings.copyWith(screeningSpeed: speed),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-            // 断点续梳 / 仅重试失败项 (v0.18): only when there is
-            // something to resume or retry, never while running.
-            if (!running && !state.screeningRunning) ...[
-              if (state.hasScreeningCheckpoint(source.id)) ...[
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: () => state.resumeScreening(source.id),
-                      icon: const Icon(
-                        Icons.play_circle_outline_rounded,
-                        size: 16,
-                      ),
-                      label: Text(
-                        '断点续梳（已完成 '
-                        '${state.screeningCheckpointFor(source.id)!.done}/'
-                        '${state.screeningCheckpointFor(source.id)!.total}）',
-                      ),
-                    ),
-                  ],
-                ),
-              ] else if (state.failedSiteCountForSource(source.id) > 0) ...[
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: () => state.retryFailedScreening(source.id),
-                      icon: const Icon(Icons.restart_alt_rounded, size: 16),
-                      label: Text(
-                        '仅重试失败项（${state.failedSiteCountForSource(source.id)} 个）',
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
+            PopupMenuItem(
+              value: SiteCheckDepth.deep,
+              child: Text('深度验证（抽样走完播放链）'),
+            ),
           ],
-        );
-      },
+          child: IgnorePointer(
+            child: OutlinedButton.icon(
+              onPressed: () {},
+              icon: _speedTesting
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.speed_rounded, size: 16),
+              label: Text(_speedTesting ? '测速中…' : '测速'),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(
+            '${state.siteCountForSource(source.id)} 个站点 · '
+            '测速结果保存在点播站点列表，不会自动测速',
+            style: TextStyle(fontSize: 12, color: muted),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _speedTest(
+    AppState state, {
+    required SiteCheckDepth depth,
+  }) async {
+    if (_speedTesting) return;
+    final sites = state.allSites.where((s) => s.sourceId == source.id).toList();
+    if (sites.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _speedTesting = true);
+    final r = await state.speedTestSites(sites, depth: depth);
+    if (!mounted) return;
+    setState(() => _speedTesting = false);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          '${depth == SiteCheckDepth.deep ? '深度验证' : '快速测速'}完成：'
+          '能播 ${r.playable} · 有资源未验播 ${r.hasContent} · '
+          '无资源 ${r.removed} · 待测 ${r.pending}（共测 ${r.tested} 个'
+          '${r.total > r.tested ? '，前 ${r.tested} 个' : ''}）',
+        ),
+      ),
     );
   }
 
@@ -956,19 +851,15 @@ class _SourceCardState extends State<_SourceCard> {
   }
 }
 
-
 class _WarehousePickerDialog extends StatefulWidget {
   const _WarehousePickerDialog({required this.source});
   final SubscriptionSource source;
   @override
-  State<_WarehousePickerDialog> createState() =>
-      _WarehousePickerDialogState();
+  State<_WarehousePickerDialog> createState() => _WarehousePickerDialogState();
 }
 
 class _WarehousePickerDialogState extends State<_WarehousePickerDialog> {
-  late final Set<String> _disabled = {
-    ...widget.source.disabledWarehouseUrls,
-  };
+  late final Set<String> _disabled = {...widget.source.disabledWarehouseUrls};
   String? _error;
 
   @override

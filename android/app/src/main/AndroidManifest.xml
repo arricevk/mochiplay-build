@@ -51,6 +51,16 @@
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize|stateHidden"/>
+        <!-- Media3 second engine: native ExoPlayer, opt-in via
+             settings playerEngine; mpv stays the default. -->
+        <activity
+            android:name=".Media3PlayerActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:resizeableActivity="true"/>
         <!-- v0.28.19: spider process isolation rolled back (Guard shell hangs in :spider); jar execution back in main process, MisaTV-style. -->
         <service
             android:name=".DownloadService"

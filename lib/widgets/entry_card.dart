@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:provider/provider.dart';
@@ -11,12 +14,19 @@ import '../theme.dart';
 import 'cancellable_resolve_dialog.dart';
 import 'glass.dart';
 
-void openPlayer(
+/// Open [entry] in the player (resolving / cross-source
+/// searching first when it has no playable address yet).
+/// The returned future completes only after the player route
+/// is popped (or resolution fails / is cancelled), so callers
+/// can snapshot browsing context before the tap and restore
+/// it on return — playback failure must not lose the 点播
+/// category the user came from.
+Future<void> openPlayer(
   BuildContext context,
   MediaEntry entry, {
   String? externalSubtitleUrl,
   Map<String, String> externalSubtitleHeaders = const {},
-}) {
+}) async {
   // v0.28.44: EVERY no-address path cross-source searches.
   // Aggregated/catalog cards reach openPlayer directly with
   // empty url+episodes (detail never fetched), bypassing the
@@ -27,7 +37,7 @@ void openPlayer(
       !entry.isLive &&
       !entry.isAction &&
       entry.title.trim().isNotEmpty) {
-    _resolveThenOpen(
+    await _resolveThenOpen(
       context,
       entry,
       externalSubtitleUrl: externalSubtitleUrl,
@@ -40,6 +50,110 @@ void openPlayer(
         .showSnackBar(const SnackBar(content: Text('已搜寻其它源仍失败：该内容没有可播放地址')));
     return;
   }
+  // Media3 second engine (opt-in): one direct/HLS episode in
+  // the native ExoPlayer activity. Anything it cannot own —
+  // resolve/pan lines, external subtitles, launch failure —
+  // falls through to the mpv PlayerPage below.
+  if (_tryOpenMedia3(
+    context,
+    entry,
+    externalSubtitleUrl: externalSubtitleUrl,
+    externalSubtitleHeaders: externalSubtitleHeaders,
+  )) {
+    return;
+  }
+  prewarmEntryPlayback(context, entry);
+  await Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => PlayerPage(
+        entry: entry,
+        externalSubtitleUrl: externalSubtitleUrl,
+        externalSubtitleHeaders: externalSubtitleHeaders,
+      ),
+    ),
+  );
+}
+
+/// Launch the Media3 activity when the user picked that kernel
+/// and a directly playable episode exists. Returns true when a
+/// launch was attempted (async failure then falls back to the
+/// mpv PlayerPage); false means the caller proceeds with mpv.
+bool _tryOpenMedia3(
+  BuildContext context,
+  MediaEntry entry, {
+  String? externalSubtitleUrl,
+  Map<String, String> externalSubtitleHeaders = const {},
+}) {
+  try {
+    final settings = context.read<AppState>().settings;
+    if (settings.playerEngine != 'media3') return false;
+    if (entry.isAction || !entry.hasPlayableAddress) return false;
+    // External subtitles are an mpv PlayerPage feature.
+    if (externalSubtitleUrl != null && externalSubtitleUrl.isNotEmpty) {
+      return false;
+    }
+    Episode? episode;
+    for (final ep in entry.playableEpisodes) {
+      final url = ep.url.trim();
+      // needsResolve / pan-share lines are not direct streams:
+      // only mpv's resolve pipeline can play those.
+      if (url.isEmpty || ep.needsResolve || ep.isPanShare) continue;
+      if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        continue;
+      }
+      episode = ep;
+      break;
+    }
+    if (episode == null) return false;
+    final headers = {
+      ...settings.networkHeaders,
+      ...entry.headers,
+      ...episode.headers,
+    };
+    final epName = episode.name.trim();
+    final title = epName.isEmpty || epName == '播放'
+        ? entry.title
+        : '${entry.title} · $epName';
+    const channel = MethodChannel('mochiplay/media3');
+    channel
+        .invokeMethod<bool>('play', {
+          'url': episode.url.trim(),
+          'title': title,
+          'headers': jsonEncode(headers),
+        })
+        .then((ok) {
+          if (ok == true || !context.mounted) return;
+          _media3Fallback(
+            context,
+            entry,
+            externalSubtitleUrl: externalSubtitleUrl,
+            externalSubtitleHeaders: externalSubtitleHeaders,
+          );
+        })
+        .catchError((Object _) {
+          if (!context.mounted) return;
+          _media3Fallback(
+            context,
+            entry,
+            externalSubtitleUrl: externalSubtitleUrl,
+            externalSubtitleHeaders: externalSubtitleHeaders,
+          );
+        });
+    return true;
+  } catch (_) {
+    // No AppState in this subtree, etc.: mpv path proceeds.
+    return false;
+  }
+}
+
+void _media3Fallback(
+  BuildContext context,
+  MediaEntry entry, {
+  String? externalSubtitleUrl,
+  Map<String, String> externalSubtitleHeaders = const {},
+}) {
+  ScaffoldMessenger.of(context)
+      .showSnackBar(const SnackBar(content: Text('Media3 启动失败，已回退 mpv')));
   prewarmEntryPlayback(context, entry);
   Navigator.of(context).push(
     MaterialPageRoute(
@@ -104,7 +218,7 @@ Future<void> _resolveThenOpen(
           .showSnackBar(const SnackBar(content: Text('已搜寻其它源仍失败：没有可播放地址')));
       return;
     }
-    openPlayer(
+    await openPlayer(
       context,
       full,
       externalSubtitleUrl: externalSubtitleUrl,
@@ -143,7 +257,7 @@ class PosterCard extends StatelessWidget {
       child: GlassCard(
         padding: EdgeInsets.zero,
         radius: MochiRadius.card,
-        onTap: onTap ?? () => openPlayer(context, entry),
+        onTap: onTap ?? () async => openPlayer(context, entry),
         // v0.28.26 Netflix 风二: one single block — the poster fills
         // the whole card; title / subtitle / episode count ride
         // a translucent gradient overlay at the bottom instead of
@@ -269,7 +383,7 @@ class ChannelTile extends StatelessWidget {
       child: GlassCard(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         radius: MochiRadius.card,
-        onTap: onTap ?? () => openPlayer(context, entry),
+        onTap: onTap ?? () async => openPlayer(context, entry),
         child: Row(
           children: [
             ClipRRect(

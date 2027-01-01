@@ -22,3 +22,10 @@
 # MethodChannel handler and by jar code (local proxy starter).
 -keep class com.zephyr.mochiplay.SpiderJarEngine { *; }
 -keep class com.zephyr.mochiplay.fix.** { *; }
+
+# Media3 second engine: the library ships consumer R8 rules, so
+# no blanket keep is needed; pin only our entry activity and the
+# view/player classes it wires up by name from the manifest/code.
+-keep class com.zephyr.mochiplay.Media3PlayerActivity { *; }
+-keep class androidx.media3.ui.PlayerView { *; }
+-keep class androidx.media3.exoplayer.ExoPlayer { *; }

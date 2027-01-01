@@ -105,6 +105,43 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        // Media3 second engine (opt-in): Dart hands over one
+        // direct/HLS url + title + headers JSON; mpv stays default.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "mochiplay/media3")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "play" -> {
+                        val args = call.arguments as? Map<*, *>
+                        val url = (args?.get("url") as? String)?.trim().orEmpty()
+                        if (url.isEmpty()) {
+                            result.error("no_url", "Media3：没有可播放地址", null)
+                        } else {
+                            try {
+                                startActivity(
+                                    Intent(this, Media3PlayerActivity::class.java)
+                                        .putExtra(Media3PlayerActivity.EXTRA_URL, url)
+                                        .putExtra(
+                                            Media3PlayerActivity.EXTRA_TITLE,
+                                            args?.get("title") as? String ?: ""
+                                        )
+                                        .putExtra(
+                                            Media3PlayerActivity.EXTRA_HEADERS,
+                                            args?.get("headers") as? String ?: "{}"
+                                        )
+                                )
+                                result.success(true)
+                            } catch (e: Exception) {
+                                result.error(
+                                    "launch_failed",
+                                    "Media3 启动失败：${e.message ?: e.javaClass.simpleName}",
+                                    null
+                                )
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "mochiplay/app_info")
             .setMethodCallHandler { call, result ->
                 when (call.method) {

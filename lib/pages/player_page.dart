@@ -468,10 +468,19 @@ bool playbackErrorIsNonFatal({
   return now.difference(lastPositionAdvanceAt) <= const Duration(seconds: 5);
 }
 
+/// Seek stall grace (v0.28.64): a manual scrub on a source that
+/// was already playing must never判死/换源 — the seek target may
+/// need a fresh segment window and buffering there is expected,
+/// not proof the source died (user: 拖动进度条卡顿后误换源，
+/// 本来源能播不要换源）. 60s covers slow segment fetch; the
+/// stall timer is delayed to the end of the grace instead of
+/// firing inside it.
+const seekStallGrace = Duration(seconds: 60);
+
 /// Stall counting (v0.24): count buffering false→true transitions
 /// only (pre-v0.24 every repeated `true` event counted, so one
 /// stall could trip the 卡顿 hint alone), and ignore the opening
-/// phase plus the 3s after a seek, when buffering is expected.
+/// phase plus the seek grace, when buffering is expected.
 bool shouldCountStall({
   required bool wasBuffering,
   required bool nowBuffering,
@@ -485,7 +494,7 @@ bool shouldCountStall({
   if (sinceOpen != null && sinceOpen < const Duration(seconds: 3)) {
     return false;
   }
-  if (sinceSeek != null && sinceSeek < const Duration(seconds: 3)) {
+  if (sinceSeek != null && sinceSeek < seekStallGrace) {
     return false;
   }
   return true;
@@ -547,7 +556,7 @@ StallAction stallAction({
   required Duration? sinceSeek,
 }) {
   if (opening || !startedPlaying || userPaused) return StallAction.none;
-  if (sinceSeek != null && sinceSeek < const Duration(seconds: 3)) {
+  if (sinceSeek != null && sinceSeek < seekStallGrace) {
     return StallAction.none;
   }
   if (positionAdvance > const Duration(seconds: 2)) {
@@ -2903,6 +2912,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     if (entry.isLive) return;
     _lastSeekAt = DateTime.now();
     _pendingStartAt = null;
+    // v0.28.64: scrubbing a playing source is not a stall.
+    _bufferStalls.clear();
+    _disarmStallTimer();
     // Never negative, never exact-EOF (see [clampSeekTarget]).
     final t = clampSeekTarget(target, _duration);
     try {
@@ -3750,7 +3762,15 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _bufferingStartPosition = _position;
     _stallTimer?.cancel();
     final seq = _openSeq;
-    _stallTimer = Timer(stallBufferTimeout(isLive: entry.isLive), () {
+    var delay = stallBufferTimeout(isLive: entry.isLive);
+    final sinceSeek = _lastSeekAt == null
+        ? null
+        : DateTime.now().difference(_lastSeekAt!);
+    if (sinceSeek != null && sinceSeek < seekStallGrace) {
+      final rest = seekStallGrace - sinceSeek;
+      if (rest > delay) delay = rest;
+    }
+    _stallTimer = Timer(delay, () {
       if (!mounted || _disposed || seq != _openSeq) return;
       _maybeAutoStallSwitch(continuous: true);
     });

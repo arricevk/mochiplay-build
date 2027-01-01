@@ -295,7 +295,7 @@ class _WebDavBrowsePageState extends State<WebDavBrowsePage> {
     }
   }
 
-  void _play(WebDavEntry entry, List<WebDavEntry> siblings) {
+  Future<void> _play(WebDavEntry entry, List<WebDavEntry> siblings) async {
     final state = context.read<AppState>();
     final subtitle = WebDavClient.matchSubtitle(entry, siblings);
     final media = MediaEntry(
@@ -307,7 +307,7 @@ class _WebDavBrowsePageState extends State<WebDavBrowsePage> {
       headers: {...widget.server.authHeaders, ...state.settings.networkHeaders},
       episodes: [Episode(name: '播放', url: entry.href)],
     );
-    openPlayer(
+    await openPlayer(
       context,
       media,
       externalSubtitleUrl: subtitle?.href,
@@ -422,7 +422,7 @@ class _WebDavBrowsePageState extends State<WebDavBrowsePage> {
         return GlassCard(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           radius: 20,
-          onTap: () {
+          onTap: () async {
             if (e.isDirectory) {
               Navigator.of(context).push(
                 MaterialPageRoute(
@@ -434,7 +434,7 @@ class _WebDavBrowsePageState extends State<WebDavBrowsePage> {
                 ),
               );
             } else if (e.isVideo) {
-              _play(e, siblings);
+              await _play(e, siblings);
             } else {
               ScaffoldMessenger.of(
                 context,

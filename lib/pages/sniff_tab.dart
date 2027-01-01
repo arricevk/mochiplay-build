@@ -312,7 +312,7 @@ class _SniffTabState extends State<SniffTab> {
     return GlassCard(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       radius: 20,
-      onTap: () => openPlayer(context, entry),
+      onTap: () async => openPlayer(context, entry),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -367,7 +367,7 @@ class _SniffTabState extends State<SniffTab> {
                 tooltip: '播放',
                 icon: const Icon(Icons.play_circle_fill_rounded),
                 color: MochiColors.coral,
-                onPressed: () => openPlayer(context, entry),
+                onPressed: () async => openPlayer(context, entry),
               ),
               IconButton(
                 tooltip: '复制链接',

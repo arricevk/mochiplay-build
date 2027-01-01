@@ -688,10 +688,11 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Manually screen one source's sites (v0.16: the ONLY way
-  /// screening starts — subscription-card 梳理源 button, picker
-  /// 重新梳理， or the ask-after-add dialog). Startup, source
-  /// refresh and subscription auto-update never call this.
+  /// Legacy screening engine, retained but unreachable from
+  /// the UI: 梳理 was removed (verdicts kept disagreeing with
+  /// reality) in favour of manual 测速 ([speedTestSites]).
+  /// Nothing calls this — not startup, not source add/refresh,
+  /// not subscription auto-update, no button anywhere.
   /// Without [force], sites with a standing verdict (same
   /// fingerprint) are kept as-is and only new/changed/pending
   /// sites are checked; [force] re-evaluates every supported site.
@@ -719,7 +720,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Picker 重新梳理： manually re-evaluate every source's sites.
+  /// Legacy: re-evaluate every source's sites. No UI entry.
   void startManualScreeningAll({bool force = false}) {
     for (final source in sources) {
       if (siteCountForSource(source.id) > 0) {
@@ -2360,23 +2361,11 @@ class AppState extends ChangeNotifier {
     // switches with a notify when the answer lands.
     // ignore: unawaited_futures
     refreshNetworkEnvironment();
-    // Surface an interrupted run (process was killed mid-梳理） as
-    // resumable progress; the source card offers 断点续梳.
-    if (screeningCheckpoints.isNotEmpty) {
-      final checkpoint = screeningCheckpoints.values.first;
-      screeningNotifier.value = SiteScreeningProgress(
-        sourceId: checkpoint.sourceId,
-        sourceName: sourceName(checkpoint.sourceId),
-        done: checkpoint.done,
-        total: checkpoint.total,
-        kept: 0,
-        removed: 0,
-        pending: checkpoint.total - checkpoint.done,
-        running: false,
-        resumable: true,
-        failureCounts: checkpoint.failureCounts,
-      );
-    }
+    // Screening （梳理） has no UI entry and never auto-starts:
+    // not on startup, not on source add/refresh. Interrupted
+    // checkpoints from older versions are loaded above only so
+    // persisted verdicts keep applying; site checking is the
+    // manual 测速 (speedTestSites) only.
     // Parses-interface rotation stats: load persisted counters and
     // persist every new outcome (fire-and-forget; a lost write only
     // costs ordering quality, never playback).
@@ -2458,8 +2447,8 @@ class AppState extends ChangeNotifier {
           (_sitesBySource[s.id]?.isEmpty ?? true);
       if (emptyCatalog) {
         // Subscription auto-update only refreshes content; it
-        // never triggers screening (v0.16). Standing verdicts
-        // keep applying by fingerprint, new sites read as 待测.
+        // never probes sites. Standing verdicts keep applying
+        // by fingerprint, new sites read as 待测.
         // ignore: unawaited_futures
         refreshSource(s);
       }
@@ -2792,10 +2781,10 @@ class AppState extends ChangeNotifier {
         ),
       );
       ErrorLog.breadcrumb('source-refresh', '「${source.name}」刷新完成：$summary');
-      // v0.16: refresh/update does NOT screen. Previous verdicts
+      // Refresh/update never probes sites. Previous verdicts
       // persist by site fingerprint (removed sites stay removed);
       // new/changed sites show as 待测 until the user manually
-      // taps 梳理源 / 重新梳理.
+      // taps 测速.
     } catch (e) {
       final human = humanizeFetchError(e);
       ErrorLog.breadcrumb('source-refresh', '「${source.name}」刷新失败：$human');
@@ -2935,7 +2924,7 @@ class AppState extends ChangeNotifier {
     // this source's run/queue; verdicts already landed persist.
     _screeningQueue.removeWhere((e) => e.$1 == source.id);
     if (_screeningRunning && screeningNotifier.value?.sourceId == source.id) {
-      ErrorLog.breadcrumb('screening', '仓库切换，取消「${current.name}」梳理');
+      ErrorLog.breadcrumb('screening', '仓库切换，取消「${current.name}」站点检查');
       _screeningCancel = true;
     }
     _replaceSource(updated);
@@ -2997,6 +2986,74 @@ class AppState extends ChangeNotifier {
     sources = [for (final s in sources) s.id == updated.id ? updated : s];
     // ignore: unawaited_futures
     _store.saveSources(sources).catchError((_) => false);
+  }
+
+  /// Manual site speed test （测速）: the only site-checking
+  /// entry left in the UI (梳理 was removed — its verdicts
+  /// kept disagreeing with reality; the underlying screening
+  /// code stays but nothing starts it). Quick proves the
+  /// home list has entries; deep walks the sampled playback
+  /// chain. Capped like the picker always was (120 quick /
+  /// 60 deep) so one tap cannot probe a thousand sites.
+  Future<
+    ({
+      int playable,
+      int hasContent,
+      int removed,
+      int pending,
+      int tested,
+      int total,
+    })
+  >
+  speedTestSites(
+    List<VodSite> sites, {
+    SiteCheckDepth depth = SiteCheckDepth.quick,
+  }) async {
+    final cap = depth == SiteCheckDepth.deep ? 60 : 120;
+    final targets = sites.where(siteSupported).take(cap).toList();
+    if (targets.isEmpty) {
+      return (
+        playable: 0,
+        hasContent: 0,
+        removed: 0,
+        pending: 0,
+        tested: 0,
+        total: sites.length,
+      );
+    }
+    // Measure into the current environment bucket with the
+    // settings concurrency/timeout (v0.18).
+    await refreshNetworkEnvironment();
+    await siteHealth.checkAll(
+      targets,
+      force: true,
+      depth: depth,
+      // Explicit 深度验证 tap: code sites may deep-verify.
+      deepCodeSites: depth == SiteCheckDepth.deep,
+      concurrencyOverride: screeningConcurrency,
+      timeoutOverride: screeningTimeout,
+    );
+    var playable = 0, hasContent = 0, removed = 0, pending = 0;
+    for (final s in targets) {
+      switch (siteHealth.healthOf(s).effectiveLevel) {
+        case SiteHealthLevel.playable:
+          playable++;
+        case SiteHealthLevel.hasContent:
+          hasContent++;
+        case SiteHealthLevel.noResource:
+          removed++;
+        case SiteHealthLevel.pending:
+          pending++;
+      }
+    }
+    return (
+      playable: playable,
+      hasContent: hasContent,
+      removed: removed,
+      pending: pending,
+      tested: targets.length,
+      total: sites.length,
+    );
   }
 
   /// One-tap speed / validity probe for live channels.

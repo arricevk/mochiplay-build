@@ -120,7 +120,8 @@ void main() {
       expect(count(started: false), isFalse);
       expect(count(sinceOpen: const Duration(seconds: 1)), isFalse);
       expect(count(sinceSeek: const Duration(seconds: 1)), isFalse);
-      expect(count(sinceSeek: const Duration(seconds: 4)), isTrue);
+      expect(count(sinceSeek: const Duration(seconds: 30)), isFalse);
+      expect(count(sinceSeek: const Duration(seconds: 61)), isTrue);
     });
   });
 
