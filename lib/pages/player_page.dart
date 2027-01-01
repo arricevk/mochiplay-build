@@ -21,6 +21,7 @@ import '../services/dlna.dart';
 import '../services/download_service.dart';
 import '../services/error_log.dart';
 import '../services/hls_proxy.dart';
+import '../services/startup_trace.dart';
 import '../services/playback_fallback.dart';
 import '../services/pan_share.dart';
 import '../services/perf_profile.dart';
@@ -2757,6 +2758,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _awaitingFirstFrame = false;
     _startedPlaying = true;
     _firstFrameAt = DateTime.now();
+    StartupTrace.mark('first-frame');
     _watchdog?.cancel();
     if (_buffering) _armStallTimer();
     _appState.recordEntryPlaybackResult(entry.id, ok: true);
@@ -3984,6 +3986,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     bool forceProxyRefresh = false,
   }) async {
     final seq = ++_openSeq;
+    // 起播六点打点 (v0.28.62): tap here, prepare-done / mpv-open
+    // below, first-seg bytes in the proxy, first-frame in
+    // _markFirstFrame. Exportable via 设置 → 错误日志.
+    StartupTrace.begin(seq);
     _prewarmNextTimer?.cancel();
     _mpvOps.clear();
     _loadCancelled = false;
@@ -4361,6 +4367,10 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         _probeInfo = '本地代理不可用，已回退直连';
       }
     }
+    StartupTrace.mark(
+      'prepare-done',
+      detail: _proxyPlayback != null ? 'proxy' : 'direct',
+    );
     if (!forceProxyRefresh &&
         previousProxy != null &&
         previousProxy.sessionId != _proxyPlayback?.sessionId) {
@@ -4483,6 +4493,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     ]);
     if (_disposed || seq != _openSeq || !_isActivePlayer) return;
     _everOpened = true;
+    StartupTrace.mark('mpv-open');
     await _player.open(
       Media(playable, httpHeaders: headers, start: startAt),
       play: true,

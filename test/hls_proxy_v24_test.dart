@@ -308,7 +308,11 @@ void main() {
     final playlist = await getText(client, playback.url);
     final (code, _) = await getBytes(client, firstSegLine(playlist));
     expect(code, HttpStatus.badGateway);
-    expect(segHits, 2, reason: 'demand oversized must not retry');
+    expect(
+      segHits,
+      1,
+      reason: 'known oversized: demand 502s without re-download (v62)',
+    );
   });
 
   test('oversized playlist is rejected without retry', () async {

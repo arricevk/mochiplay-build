@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'perf_profile.dart';
 import 'quality.dart';
+import 'startup_trace.dart';
 
 /// Local playback proxy (v0.7 HLS prefetch, v0.8 seek + file Range).
 ///
@@ -1435,17 +1436,27 @@ int prefetchStartLimit({
   return yielded < 2 ? 2 : yielded;
 }
 
-/// Startup ramp (v0.28.61): before mpv has been served its first
-/// segment, cap prefetch starts at 2. prepare() used to fire the
-/// full window at concurrency 8-12 the moment playback was tapped:
-/// the first segment (the one the first frame waits on) shared the
-/// pipe with 7+ later segments, so the speed graph burst then
-/// sagged and the picture arrived late; once demand took over it
-/// steadied. Two in flight still warms connections and covers the
-/// next segment; full concurrency resumes after first serve.
-int startupPrefetchLimit({required int limit, required int demandServed}) {
+/// Startup ramp (v0.28.61 cap 2, v0.28.62 cap 1): before mpv has
+/// been served its first segment, only that segment downloads.
+/// prepare() used to fire the full window at concurrency 8-12 the
+/// moment playback was tapped: the first segment (the one the
+/// first frame waits on) shared the pipe with later segments, so
+/// the speed graph burst then sagged and the picture arrived
+/// late. Even cap 2 left the second segment taking ~half the
+/// pipe from the first (2027-01-01 diagnosis). Before demand
+/// arrives (prepare phase) one prefetch — the first segment —
+/// may run; while mpv is blocked on that first demand, no new
+/// prefetch starts at all (the demand download itself, or the
+/// prefetch it joined, owns the pipe). Full concurrency resumes
+/// after the first segment is served.
+int startupPrefetchLimit({
+  required int limit,
+  required int demandServed,
+  int demandInFlight = 0,
+}) {
   if (demandServed > 0) return limit;
-  return limit < 2 ? limit : 2;
+  if (demandInFlight > 0) return 0;
+  return limit < 1 ? limit : 1;
 }
 
 /// Byte-bounded prefetch window （网络/内存复查）: the count window
@@ -1560,6 +1571,95 @@ class PrefetchAdaptation {
   }
 }
 
+/// One in-flight segment download with tee streaming
+/// (v0.28.62 流式直通）.
+///
+/// Before this, a demand segment was buffered whole before mpv
+/// saw a byte: first frame waited for the entire first segment
+/// download, unlike mainstream players that feed the decoder as
+/// bytes land. Now every upstream chunk is appended to the
+/// buffered prefix
+/// (the cache tee) and pushed to listeners immediately; a demand
+/// request that joins a prefetch mid-flight replays the buffered
+/// prefix, then follows the live tail — no re-download.
+///
+/// Retry boundary: [emittedBytes] > 0 means bytes already went
+/// to mpv, so a mid-stream failure cannot be retried inside this
+/// download (the retry would duplicate the prefix). Failures
+/// before the first byte (403/5xx/header timeout) still retry /
+/// refresh exactly as before, because nothing was emitted.
+class _SegmentDownload {
+  final List<Uint8List> _chunks = [];
+  final StreamController<Uint8List> _live =
+      StreamController<Uint8List>.broadcast();
+  final Completer<Uint8List?> _done = Completer<Uint8List?>();
+  final Completer<int?> _headers = Completer<int?>();
+
+  /// Bytes emitted so far (== buffered bytes).
+  int emittedBytes = 0;
+
+  /// Upstream Content-Length once a 2xx header lands
+  /// (null = unknown / not yet / failed before headers).
+  int? contentLength;
+
+  bool _finished = false;
+
+  /// Whole body on success, null on failure (prefetch path).
+  Future<Uint8List?> get done => _done.future;
+
+  /// Resolves with the content length when 2xx headers land, or
+  /// null when the download failed before any byte. The demand
+  /// path awaits this to choose 200-stream vs 502 without
+  /// waiting for the whole segment.
+  Future<int?> get headers => _headers.future;
+
+  bool get finished => _finished;
+
+  void noteHeaders(int? length) {
+    contentLength = length;
+    if (!_headers.isCompleted) _headers.complete(length);
+  }
+
+  void addChunk(Uint8List chunk) {
+    if (_finished) return;
+    _chunks.add(chunk);
+    emittedBytes += chunk.length;
+    if (!_live.isClosed) _live.add(chunk);
+  }
+
+  void finish(Uint8List? body) {
+    if (_finished) return;
+    _finished = true;
+    if (!_headers.isCompleted) _headers.complete(null);
+    if (!_done.isCompleted) _done.complete(body);
+    unawaited(_live.close());
+  }
+
+  /// Buffered prefix + live tail. Safe to listen after finish:
+  /// replays everything, then closes (body may be null on
+  /// failure — the listener checks [done] for success).
+  Stream<Uint8List> stream() async* {
+    var index = 0;
+    while (true) {
+      while (index < _chunks.length) {
+        yield _chunks[index++];
+      }
+      if (_finished) return;
+      // Wait for the next chunk (or finish). Broadcast stream:
+      // a chunk landing between the checks above and this await
+      // is still delivered because _live buffers per listener
+      // only after listen — so re-check _chunks first via a
+      // microtask race guard: subscribe, then drain again.
+      final next = _live.stream.first.then((_) {}, onError: (_) {});
+      while (index < _chunks.length) {
+        yield _chunks[index++];
+      }
+      if (_finished) return;
+      await next.catchError((_) {});
+    }
+  }
+}
+
 class _Session {
   _Session({
     required this.id,
@@ -1614,7 +1714,7 @@ class _Session {
   );
 
   PerfProfile get _profile => PerfProfileService.instance.current;
-  final Map<String, Future<Uint8List?>> _inflight = {};
+  final Map<String, _SegmentDownload> _inflight = {};
   final Map<String, HttpClientRequest> _inflightRequests = {};
 
   /// Segment keys we aborted ourselves (seek/teardown): their
@@ -1626,6 +1726,13 @@ class _Session {
   /// demand download for retry purposes: the loop consults this
   /// set at failure time, not the flag it started with.
   final Set<String> _demandKeys = {};
+
+  /// Segment keys proven oversized (v0.28.62): with streaming,
+  /// an unknown-length oversized segment reaches mpv as a
+  /// truncated 200 before the cap trips. Once proven, later
+  /// demand/prefetch for the same URL fails fast with 502
+  /// instead of re-downloading and re-truncating it.
+  final Set<String> _oversizedKeys = {};
 
   /// In-flight forced playlist refresh (deduped) + when the last
   /// one ran (segment-403 refreshes are rate-limited by it).
@@ -2311,33 +2418,144 @@ class _Session {
       return;
     }
     final key = originUri.toString();
+    final isFirstDemand = _demandServed == 0;
     final cached = cache.get(key);
     if (cached != null) {
       // Cache hit: zero upstream wait, serve from memory.
       _hits++;
       _demandServed++;
+      if (isFirstDemand) {
+        StartupTrace.mark('first-seg-first-byte', detail: 'cache-hit');
+      }
       await _writeBytes(request, cached, originUri);
+      if (isFirstDemand) {
+        StartupTrace.mark('first-seg-complete', detail: 'cache-hit');
+      }
       _scheduleWindow(_windowAfter(originUri));
       return;
     }
     _misses++;
-    // Joins an in-flight prefetch of the same segment if one exists.
+    // Joins an in-flight prefetch of the same segment if one
+    // exists, streaming its buffered prefix + live tail to mpv
+    // as bytes land (v0.28.62) instead of buffering whole.
+    // A Range request keeps the buffered path: slicing a live
+    // stream would need the full body anyway, and segment
+    // Range reads are rare (seek probes).
+    final hasRange = request.headers.value(HttpHeaders.rangeHeader) != null;
     _demandInFlight++;
-    final Uint8List? body;
     try {
-      body = await _fetchSegment(originUri, demand: true);
+      final download = _fetchSegmentStream(originUri, demand: true);
+      if (hasRange) {
+        final body = await download.done;
+        if (body == null) {
+          request.response.statusCode = HttpStatus.badGateway;
+          await request.response.close();
+          return;
+        }
+        _demandServed++;
+        await _writeBytes(request, body, originUri);
+      } else {
+        final served = await _streamToMpv(
+          request,
+          originUri,
+          download,
+          traceFirst: isFirstDemand,
+        );
+        if (!served) return; // 502 already sent
+        _demandServed++;
+      }
     } finally {
       _demandInFlight--;
       _pumpPrefetch();
     }
-    if (body == null) {
-      request.response.statusCode = HttpStatus.badGateway;
-      await request.response.close();
-      return;
-    }
-    _demandServed++;
-    await _writeBytes(request, body, originUri);
     _scheduleWindow(_windowAfter(originUri));
+  }
+
+  /// Stream one demand segment to mpv chunk by chunk.
+  /// Returns false when a 502 was sent (failure before any
+  /// byte — retry/refresh already exhausted inside the
+  /// download). A failure after bytes were sent truncates the
+  /// response: mpv errors/re-requests, and the partial body is
+  /// never cached, so the re-request downloads fresh.
+  Future<bool> _streamToMpv(
+    HttpRequest request,
+    Uri originUri,
+    _SegmentDownload download, {
+    required bool traceFirst,
+  }) async {
+    // Wait only for 2xx headers (or pre-byte failure), not the
+    // whole segment: this is the first-frame unblock.
+    await download.headers;
+    if (download.finished && download.emittedBytes == 0) {
+      final body = await download.done;
+      if (body == null) {
+        request.response.statusCode = HttpStatus.badGateway;
+        await request.response.close();
+        return false;
+      }
+      // Finished empty/whole before headers raced us: serve
+      // the buffered body normally.
+      await _writeBytes(request, body, originUri);
+      if (traceFirst) {
+        StartupTrace.mark('first-seg-first-byte', detail: 'buffered');
+        StartupTrace.mark('first-seg-complete', detail: 'buffered');
+      }
+      return true;
+    }
+    final response = request.response
+      // bufferOutput=false is load-bearing: dart:io otherwise
+      // accumulates small writes server-side and mpv sees the
+      // segment in one late lump, defeating the stream-through.
+      ..bufferOutput = false
+      ..statusCode = HttpStatus.ok
+      ..headers.contentType = _contentTypeFor(originUri.path)
+      ..headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    final length = download.contentLength;
+    if (length != null && length >= 0) {
+      response.contentLength = length;
+    }
+    var wroteFirst = false;
+    try {
+      await for (final chunk in download.stream()) {
+        response.add(chunk);
+        await response.flush();
+        if (!wroteFirst) {
+          wroteFirst = true;
+          if (traceFirst) {
+            StartupTrace.mark('first-seg-first-byte');
+            if (isLive) {
+              // Live first segment drips at source pace for its
+              // whole duration; holding the startup ramp until
+              // it fully serves would leave the next live
+              // segment unprefetched. First byte proves the
+              // pipe — release the ramp now (VOD keeps it
+              // until the first segment is fully delivered).
+              _demandServed++;
+              _pumpPrefetch();
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // mpv went away (seek/line switch) or socket died: stop
+      // writing; the download itself continues into cache.
+      try {
+        await response.close();
+      } catch (_) {}
+      return true;
+    }
+    final body = await download.done;
+    if (body == null && download.emittedBytes > 0) {
+      // Truncated mid-stream: close without the promised
+      // length so mpv treats it as a failed segment.
+      try {
+        await response.close();
+      } catch (_) {}
+      return true;
+    }
+    if (traceFirst) StartupTrace.mark('first-seg-complete');
+    await response.close();
+    return true;
   }
 
   /// The next [HlsProxy.prefetchAhead] segments after [current].
@@ -2392,6 +2610,7 @@ class _Session {
         isLive: isLive,
       ),
       demandServed: _demandServed,
+      demandInFlight: _demandInFlight,
     );
     while (_prefetchRunning < limit && _prefetchQueue.isNotEmpty && !closed) {
       // Byte gate: queued far segments (queued before the
@@ -2458,22 +2677,48 @@ class _Session {
   /// and one retry against the fresh URL; prefetch hitting the
   /// same only kicks the refresh in background. Oversized
   /// segments never retry.
-  Future<Uint8List?> _fetchSegment(Uri uri, {bool demand = false}) {
+  Future<Uint8List?> _fetchSegment(Uri uri, {bool demand = false}) =>
+      _fetchSegmentStream(uri, demand: demand).done;
+
+  /// Deduped segment download as a tee stream (v0.28.62): the
+  /// demand path streams chunks to mpv as they land; prefetch
+  /// just awaits [done]. Cache hit returns an already-finished
+  /// download carrying the body.
+  _SegmentDownload _fetchSegmentStream(Uri uri, {bool demand = false}) {
     final key = uri.toString();
+    if (_oversizedKeys.contains(key)) {
+      return _SegmentDownload()..finish(null);
+    }
     final hit = cache.get(key);
-    if (hit != null) return Future.value(hit);
+    if (hit != null) {
+      return _SegmentDownload()
+        ..noteHeaders(hit.length)
+        ..addChunk(hit)
+        ..finish(hit);
+    }
     if (demand) _demandKeys.add(key);
     final existing = _inflight[key];
     if (existing != null) return existing;
-    final future = () async {
+    final download = _SegmentDownload();
+    _inflight[key] = download;
+    unawaited(() async {
       var currentUri = uri;
       var attempt = 0;
       var refreshed = false;
+      Uint8List? outcome;
       try {
         while (true) {
-          final result = await _downloadSegmentOnce(currentUri, key);
-          if (result.body != null) return result.body;
-          if (closed) return null;
+          final result = await _downloadSegmentOnce(currentUri, key, download);
+          if (result.body != null) {
+            outcome = result.body;
+            return;
+          }
+          if (result.oversized) _oversizedKeys.add(key);
+          if (closed) return;
+          // Bytes already streamed to mpv: a retry would
+          // duplicate the prefix. Fail this download; mpv
+          // re-requests and the fresh request retries clean.
+          if (download.emittedBytes > 0) return;
           final isDemand = _demandKeys.contains(key);
           final code = result.statusCode;
           if ((code == 403 || code == 404 || code == 410) &&
@@ -2485,7 +2730,7 @@ class _Session {
                 currentUri = mapped;
                 continue;
               }
-              return null;
+              return;
             }
             if (!isDemand) {
               // Expired table: refresh in background so the next
@@ -2493,7 +2738,7 @@ class _Session {
               // this prefetch.
               unawaited(_refreshForSegment(uri));
             }
-            return null;
+            return;
           }
           if (!shouldRetrySegment(
             attempt: attempt,
@@ -2502,28 +2747,30 @@ class _Session {
             isPrefetch: !isDemand,
             oversized: result.oversized,
           )) {
-            return null;
+            return;
           }
           attempt++;
           if (code == 429) {
             // Rate-limited: back off before the one retry instead
             // of hammering the edge that just said slow down.
             await Future<void>.delayed(const Duration(seconds: 2));
-            if (closed) return null;
+            if (closed) return;
           }
         }
+      } catch (_) {
+        outcome = null;
       } finally {
         _inflight.remove(key);
         _inflightRequests.remove(key);
         _demandKeys.remove(key);
+        download.finish(outcome);
       }
-    }();
-    _inflight[key] = future;
-    return future;
+    }());
+    return download;
   }
 
   Future<({Uint8List? body, int? statusCode, bool abortedByUs, bool oversized})>
-  _downloadSegmentOnce(Uri uri, String key) async {
+  _downloadSegmentOnce(Uri uri, String key, _SegmentDownload download) async {
     final sw = Stopwatch()..start();
     _downloadsInFlight++;
     final concurrent = _downloadsInFlight;
@@ -2572,9 +2819,18 @@ class _Session {
           oversized: true,
         );
       }
+      // 2xx headers landed: demand streaming may start (it
+      // waited only for this, not the whole segment).
+      download.noteHeaders(
+        response.contentLength >= 0 ? response.contentLength : null,
+      );
       final builder = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(timing.stallTimeout)) {
         builder.add(chunk);
+        // Tee to mpv immediately (v0.28.62 流式直通）.
+        download.addChunk(
+          chunk is Uint8List ? chunk : Uint8List.fromList(chunk),
+        );
         if (builder.length > capBytes) {
           // Past the ceiling: abort and fail without retry —
           // buffering further is the OOM path this guards.
